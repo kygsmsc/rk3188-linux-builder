@@ -402,7 +402,13 @@ fix_dns() {
   # （ttl-71 实测：拿到 192.168.0.106 后守护又把 resolv.conf 改成 223.5.5.5，
   #  外网能通但局域网内网域名会解析不到）。只有静态回落时才写阿里 DNS。
   if [ "${DHCP_OK:-0}" = "1" ] && grep -q '^nameserver' /etc/resolv.conf 2>/dev/null; then
-    log "resolv.conf 保留 DHCP 下发的 $(grep -m1 '^nameserver' /etc/resolv.conf 2>/dev/null)"
+    # ttl-72 实测：这段原来每 20 秒打一条，一小时 180 条，把 dmesg 刷满。
+    # 现在只在首个 nameserver 真的变了（续租换 DNS）时打一次。
+    _cur=$(awk '/^nameserver/{print $2; exit}' /etc/resolv.conf 2>/dev/null)
+    if [ "$_cur" != "${DNS_LOGGED:-}" ]; then
+      log "resolv.conf 保留 DHCP 下发的 nameserver $_cur"
+      DNS_LOGGED="$_cur"
+    fi
     return 0
   fi
   if ! grep -q "$DNS1" /etc/resolv.conf 2>/dev/null; then
