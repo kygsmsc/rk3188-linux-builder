@@ -443,10 +443,24 @@ DHCP_FAIL=0
 DHCP_OK=0
 RENEW_TICK=0
 
-# ttl-68 实测：开机 20.2s 时守护就调了 dhclient，87 毫秒就返回失败。
-# 不是超时，是起得太早（链路刚 up、地址还没就绪），dhclient 直接抱错退出，
-# 于是白丢一次机会、直接回落静态。修法：先等 carrier=1，再多等 3 秒，
-# 并且保证 /var/lib/dhcp 存在（缺这个目录 ISC dhclient 会立刻退出）。
+# ttl-68/69 实测：守卫调 dhclient 后 45~125 毫秒就返回失败，远短于 -t 12 的超时，
+# 说明它根本没发出包，是启动阶段就报错退出（缺共享库 / 缺 script / 参数不被认）。
+# 所以现在把它的 stderr 留下来，失败时直接写进 dmesg，下一轮不用再猜。
+DHCP_LOG=/tmp/dhclient-run.log
+
+dhcp_run() {
+  # 用法：dhcp_run 12 ; 返回 dhclient 的退出码
+  /usr/sbin/dhclient -4 -1 -t "$1" -q eth0 >"$DHCP_LOG" 2>&1
+}
+
+dhcp_reason() {
+  if [ -s "$DHCP_LOG" ]; then
+    tail -2 "$DHCP_LOG" | tr '\n' ' '
+  else
+    echo "无输出(可能是 exec 失败)"
+  fi
+}
+
 wait_carrier() {
   w=0
   while [ "$(get_carrier)" != "1" ] && [ $w -lt 15 ]; do w=$((w+1)); sleep 1; done
@@ -458,12 +472,12 @@ try_dhcp() {
   sleep 3
   mkdir -p /var/lib/dhcp 2>/dev/null || true
   log "dhclient 尝试"
-  if /usr/sbin/dhclient -4 -1 -t 12 -q eth0 >/dev/null 2>&1 && has_ip; then
+  if dhcp_run 12 && has_ip; then
     DHCP_OK=1
     log "DHCP 成功: $($IPCMD -4 -br addr show eth0 2>/dev/null)"
     return 0
   fi
-  log "dhclient 失败"
+  log "dhclient 失败: $(dhcp_reason)"
   return 1
 }
 
@@ -550,10 +564,10 @@ while :; do
       RENEW_TICK=$((RENEW_TICK+1))
       if [ $RENEW_TICK -ge 15 ]; then
         RENEW_TICK=0
-        if /usr/sbin/dhclient -4 -1 -t 12 -q eth0 >/dev/null 2>&1; then
+        if dhcp_run 12; then
           log "DHCP 租约已续期"
         else
-          log "DHCP 续期失败（地址保留）"
+          log "DHCP 续期失败（地址保留）: $(dhcp_reason)"
         fi
       fi
     fi
