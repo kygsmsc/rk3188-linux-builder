@@ -407,6 +407,38 @@ fix_dns() {
   fi
 }
 
+# ---- RTL8201FN RMII 时序固化（第六十二轮实测结论，勿删）----
+# ttl-65 按包长扫证明丢包是「按位错」：62 字节帧丢 50%、1518 字节帧丢 85%，
+# 而同样长度的回包 CRC 全对 -> 采样点踩在跳变沿上，且两端时钟不同源、相位一直漂。
+# ttl-66/67 定案：把 PHY 切成从属模式（RMSR bit12=1，PHY 收 MAC 送来的 50MHz，
+# 不再自己用 25M 晶振倍频输出），再把 RMII RX 延迟从默认 15 档挪到 4 档。
+# 实测四项全通：100 ping 100/100、包长 62~1518 全 0% 丢、200 ping@10ms 0% 丢、
+# DHCP 拿到 192.168.0.103。rx_offset 2~6 五档都是 0% 丢，窗口十几纳秒宽，
+# 所以固定写 4 这一档，对温度漂移和板子个体差异有余量。
+# 关键：RMSR 在 PHY 复位后（掉电 / BMCR 软复位 / 驱动 phy_init_hw）会回默认 0x0FFA，
+# 所以必须在本守护里反复核对，不能只在装机时写一次。
+PHY_RMSR=0x1F4A
+PHY_TUNED=0
+
+phy_tune() {
+  command -v mdio-scan >/dev/null 2>&1 || return 0
+  [ -d /sys/class/net/eth0 ] || return 0
+  n=0
+  while [ $n -lt 3 ]; do
+    cur=$(mdio-scan page 7 >/dev/null 2>&1; mdio-scan rd 0 0x10 2>/dev/null | tail -1)
+    case "$cur" in
+      *1F4A*) mdio-scan page 0 >/dev/null 2>&1; PHY_TUNED=1; return 0 ;;
+    esac
+    mdio-scan page 7 >/dev/null 2>&1
+    mdio-scan set 0 0x10 "$PHY_RMSR" >/dev/null 2>&1
+    mdio-scan page 0 >/dev/null 2>&1
+    n=$((n+1))
+    sleep 1
+  done
+  log "RMSR 写入失败，读回: $cur"
+  return 1
+}
+
 DHCP_FAIL=0
 ensure_ip() {
   has_ip && return 0
@@ -442,10 +474,12 @@ while :; do
   fi
 
   $IPCMD link set eth0 up 2>/dev/null || true
+  [ "$PHY_TUNED" = "1" ] || phy_tune
   C=$(get_carrier)
 
   if [ "$C" != "1" ]; then
     DOWN_CNT=$((DOWN_CNT+1))
+    PHY_TUNED=0
     log "carrier=$C（连续 $DOWN_CNT 次）"
     if [ $DOWN_CNT -ge 3 ]; then
       log "链路持续断开，重启 eth0"
@@ -466,16 +500,19 @@ while :; do
       ensure_ip
     fi
     if [ "$PING_WATCH" = "1" ] && has_ip; then
-      if ping -c1 -W3 "$STATIC_GW" >/dev/null 2>&1; then
+      GWNOW=$($IPCMD route 2>/dev/null | awk '/^default/{print $3; exit}')
+      [ -n "$GWNOW" ] || GWNOW="$STATIC_GW"
+      if ping -c1 -W3 "$GWNOW" >/dev/null 2>&1; then
         PING_FAIL=0
       else
         PING_FAIL=$((PING_FAIL+1))
-        log "ping $STATIC_GW 失败（$PING_FAIL/3）"
+        log "ping $GWNOW 失败（$PING_FAIL/3）"
         if [ $PING_FAIL -ge 3 ]; then
           log "链路 up 但通信不通，重启 eth0"
           $IPCMD link set eth0 down 2>/dev/null || true
           sleep 3
           $IPCMD link set eth0 up 2>/dev/null || true
+          PHY_TUNED=0
           PING_FAIL=0
         fi
       fi
