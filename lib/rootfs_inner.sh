@@ -398,6 +398,13 @@ load_mod() {
 }
 
 fix_dns() {
+  # DHCP 成功时不要覆盖：dhclient-script 已按租约写好路由器下发的 DNS
+  # （ttl-71 实测：拿到 192.168.0.106 后守护又把 resolv.conf 改成 223.5.5.5，
+  #  外网能通但局域网内网域名会解析不到）。只有静态回落时才写阿里 DNS。
+  if [ "${DHCP_OK:-0}" = "1" ] && grep -q '^nameserver' /etc/resolv.conf 2>/dev/null; then
+    log "resolv.conf 保留 DHCP 下发的 $(grep -m1 '^nameserver' /etc/resolv.conf 2>/dev/null)"
+    return 0
+  fi
   if ! grep -q "$DNS1" /etc/resolv.conf 2>/dev/null; then
     # /etc/resolv.conf 在 Ubuntu Base 里是指向 /run/systemd/resolve/... 的悬空符号链接，
     # 直接重定向会 ENOENT，必须先删链接再建普通文件。
@@ -443,14 +450,32 @@ DHCP_FAIL=0
 DHCP_OK=0
 RENEW_TICK=0
 
-# ttl-68/69 实测：守卫调 dhclient 后 45~125 毫秒就返回失败，远短于 -t 12 的超时，
-# 说明它根本没发出包，是启动阶段就报错退出（缺共享库 / 缺 script / 参数不被认）。
-# 所以现在把它的 stderr 留下来，失败时直接写进 dmesg，下一轮不用再猜。
+# ttl-70 定案：失败根本不是时序问题，是参数不存在。
+#   /usr/sbin/dhclient 是 ISC DHCP 4.4.1，它的 usage 里没有 -t：
+#   Usage: dhclient [-4|-6] [-SNTPRI1dvrxi] [-nw] [-p <port>] [-D LL|LLT]
+#   -t <秒> 是 dhcpcd 的参数。dhclient 见到 -t 直接 "Unknown command: -t" 退 1，
+#   连 interface 都没解析，所以 45 毫秒就返回、一个包都没发。
+# 现在：只用 -1（只尝试一轮，拿到就走），超时靠 shell 记时兜底
+# （没有 DHCP 服务器时不能让开机卡一分钟）。
 DHCP_LOG=/tmp/dhclient-run.log
 
 dhcp_run() {
-  # 用法：dhcp_run 12 ; 返回 dhclient 的退出码
-  /usr/sbin/dhclient -4 -1 -t "$1" -q eth0 >"$DHCP_LOG" 2>&1
+  # 用法：dhcp_run <最多等几秒>；返回 dhclient 退出码，124 表示被我们掐掉
+  rm -f "$DHCP_LOG"
+  /usr/sbin/dhclient -4 -1 -q eth0 >"$DHCP_LOG" 2>&1 &
+  _dp=$!
+  _n=0
+  while kill -0 "$_dp" 2>/dev/null && [ $_n -lt "$1" ]; do
+    _n=$((_n+1)); sleep 1
+  done
+  if kill -0 "$_dp" 2>/dev/null; then
+    kill "$_dp" 2>/dev/null; sleep 1; kill -9 "$_dp" 2>/dev/null
+    wait "$_dp" 2>/dev/null
+    echo "dhclient 超过 $1 秒未返回，已终止" >> "$DHCP_LOG" 2>/dev/null
+    return 124
+  fi
+  wait "$_dp"
+  return $?
 }
 
 dhcp_reason() {
@@ -472,7 +497,7 @@ try_dhcp() {
   sleep 3
   mkdir -p /var/lib/dhcp 2>/dev/null || true
   log "dhclient 尝试"
-  if dhcp_run 12 && has_ip; then
+  if dhcp_run 15 && has_ip; then
     DHCP_OK=1
     log "DHCP 成功: $($IPCMD -4 -br addr show eth0 2>/dev/null)"
     return 0
@@ -564,7 +589,7 @@ while :; do
       RENEW_TICK=$((RENEW_TICK+1))
       if [ $RENEW_TICK -ge 15 ]; then
         RENEW_TICK=0
-        if dhcp_run 12; then
+        if dhcp_run 15; then
           log "DHCP 租约已续期"
         else
           log "DHCP 续期失败（地址保留）: $(dhcp_reason)"
