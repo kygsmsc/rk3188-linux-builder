@@ -440,17 +440,43 @@ phy_tune() {
 }
 
 DHCP_FAIL=0
+DHCP_OK=0
+RENEW_TICK=0
+
+# ttl-68 实测：开机 20.2s 时守护就调了 dhclient，87 毫秒就返回失败。
+# 不是超时，是起得太早（链路刚 up、地址还没就绪），dhclient 直接抱错退出，
+# 于是白丢一次机会、直接回落静态。修法：先等 carrier=1，再多等 3 秒，
+# 并且保证 /var/lib/dhcp 存在（缺这个目录 ISC dhclient 会立刻退出）。
+wait_carrier() {
+  w=0
+  while [ "$(get_carrier)" != "1" ] && [ $w -lt 15 ]; do w=$((w+1)); sleep 1; done
+  [ "$(get_carrier)" = "1" ]
+}
+
+try_dhcp() {
+  wait_carrier || { log "carrier 一直不是 1，跳过 dhclient"; return 1; }
+  sleep 3
+  mkdir -p /var/lib/dhcp 2>/dev/null || true
+  log "dhclient 尝试"
+  if /usr/sbin/dhclient -4 -1 -t 12 -q eth0 >/dev/null 2>&1 && has_ip; then
+    DHCP_OK=1
+    log "DHCP 成功: $($IPCMD -4 -br addr show eth0 2>/dev/null)"
+    return 0
+  fi
+  log "dhclient 失败"
+  return 1
+}
+
 ensure_ip() {
   has_ip && return 0
-  if [ "$DHCP_TRY" = "1" ] && [ $DHCP_FAIL -lt 3 ] && [ -x /usr/sbin/dhclient ]; then
-    log "dhclient 尝试"
-    if /usr/sbin/dhclient -4 -1 -t 10 -q eth0 >/dev/null 2>&1 && has_ip; then
-      DHCP_FAIL=0
-      log "DHCP 成功: $($IPCMD -4 -br addr show eth0 2>/dev/null)"
-      return 0
-    fi
+  if [ "$DHCP_TRY" = "1" ] && [ $DHCP_FAIL -lt 2 ] && [ -x /usr/sbin/dhclient ]; then
+    # 一轮里给两次机会，中间隔 5 秒；两次都败才回落静态，避免开机被拖太久
+    if try_dhcp; then DHCP_FAIL=0; return 0; fi
     DHCP_FAIL=$((DHCP_FAIL+1))
-    log "dhclient 失败（$DHCP_FAIL/3）"
+    sleep 5
+    if try_dhcp; then DHCP_FAIL=0; return 0; fi
+    DHCP_FAIL=$((DHCP_FAIL+1))
+    log "dhclient 连续失败（$DHCP_FAIL/2）"
   fi
   has_ip && return 0
   log "回落静态 $STATIC_IP/$STATIC_MASK 网关 $STATIC_GW"
@@ -514,6 +540,20 @@ while :; do
           $IPCMD link set eth0 up 2>/dev/null || true
           PHY_TUNED=0
           PING_FAIL=0
+        fi
+      fi
+    fi
+    # DHCP 租约续期。守护故意不常驻 dhclient —— 那个进程会在链路 down 时把
+    # 地址撤掉（ttl-36 的坑）。所以每 15 轮（LOOP_SEC=20 时约 5 分钟）主动续一次，
+    # 免得租约到期后地址静默失效。续期失败不动已配好的地址。
+    if [ "$DHCP_OK" = "1" ] && has_ip; then
+      RENEW_TICK=$((RENEW_TICK+1))
+      if [ $RENEW_TICK -ge 15 ]; then
+        RENEW_TICK=0
+        if /usr/sbin/dhclient -4 -1 -t 12 -q eth0 >/dev/null 2>&1; then
+          log "DHCP 租约已续期"
+        else
+          log "DHCP 续期失败（地址保留）"
         fi
       fi
     fi
