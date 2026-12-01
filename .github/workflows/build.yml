@@ -180,6 +180,10 @@ jobs:
       MIRROR: ${{ inputs.mirror }}
       DEBIAN_MIRROR: ${{ inputs.debian_mirror }}
       ROOT_PASSWORD: ${{ inputs.root_password }}
+      # Ubuntu Base 的真实版本号（22.04.5）。common.sh 用它拼
+      # ubuntu-base-22.04.5-base-armhf.tar.gz 这个文件名；
+      # 不能传 CODENAME(jammy)，那是目录名不是文件名的一部分。
+      UBUNTU_VERSION: ${{ inputs.ubuntu_version }}
       CUSTOM_MAC: ${{ inputs.custom_mac }}
       MINIMAL_MODE: ${{ inputs.minimal_mode }}
       ROOTFS_SIZE: ${{ inputs.rootfs_size }}
@@ -269,7 +273,12 @@ jobs:
         export ROOTFS_DIR="$PWD/usb_pure_rootfs"
         export TARGET_HOSTNAME="${DEVICE_MODEL}"
         export DISTRO="${DISTRO}"
-        export UBUNTU_VERSION="${CODENAME}"
+        # 版本号与代号是两回事：
+        #   UBUNTU_VERSION=22.04.5  -> 拼下载文件名 ubuntu-base-22.04.5-base-armhf.tar.gz
+        #   UBUNTU_CODENAME=jammy   -> 拼下载路径 .../releases/jammy/release
+        # 原来这里把 VERSION 赋成了 CODENAME，一旦 SHA256SUMS 拉取失败
+        # 回退文件名就变成 ubuntu-base-jammy-base-armhf.tar.gz，必然 404。
+        export UBUNTU_VERSION="${UBUNTU_VERSION:-${CODENAME}}"
         export UBUNTU_ARCH="${UBUNTU_ARCH}"
         export UBUNTU_CODENAME="${CODENAME}"
         export DEBIAN_SUITE="${DEBIAN_SUITE}"
@@ -386,11 +395,12 @@ jobs:
         done
         grep -E "CONFIG_(PARTITION_ADVANCED|CMDLINE_PARTITION)=" .config
 
+        # ========================================================
         # 【第七十六轮：性能优先，不是省电优先】
         # 用户实际负载是 CWNAS，要的是吞吐和响应，不是待机功耗。
         #   HZ=100：tick 少 -> 中断少 -> 更多算力留给应用（CFS 不靠 tick 调度）。
         #   JUMP_LABEL：热路径静态分支变成 nop。
-        #   SLUB_DEBUG 关：去掉 slab 调试元数据。
+        #   SLUB_DEBUG_ON / SLUB_STATS 关：这两个才是 slab 的真开销（见下）。
         #   governor=performance：钉在最高频，配合下面 vdd_cpu 放开后的
         #     1.608GHz，才是"发挥最大性能"。
         #   注意：HZ=100 与 performance governor 不冲突——前者省的是中断，
@@ -404,9 +414,40 @@ jobs:
         grep -q "^CONFIG_NR_CPUS=4" .config || grep -qE "^CONFIG_NR_CPUS=[5-9]|^CONFIG_NR_CPUS=[1-9][0-9]" .config \
           || { echo "❌ CONFIG_NR_CPUS < 4"; exit 1; }
         echo "  ✅ CONFIG_NR_CPUS=$(grep -m1 '^CONFIG_NR_CPUS=' .config | cut -d= -f2)"
-        for sym in CONFIG_HZ_300 CONFIG_SLUB_DEBUG; do
+        if grep -q "^CONFIG_HZ_300=y" .config; then
+          echo "❌ CONFIG_HZ_300 仍为 y（应为 100）"; exit 1
+        fi
+        echo "  ✅ CONFIG_HZ_300 已关闭"
+
+        # ========================================================
+        # 【关于 CONFIG_SLUB_DEBUG：它关不掉，别再试】
+        #
+        # mm/Kconfig.debug 里的定义是：
+        #   config SLUB_DEBUG
+        #       default y
+        #       bool "Enable SLUB debugging support" if EXPERT
+        #       depends on SLUB && SYSFS
+        #
+        # 关键字是 `if EXPERT`：EXPERT 没开时这一项在 menuconfig 里
+        # 根本不可见，defconfig 里写 "# CONFIG_SLUB_DEBUG is not set"
+        # 会被 Kconfig 直接丢弃，olddefconfig 再按 default y 重设。
+        # 这正是上一版构建报 "CONFIG_SLUB_DEBUG 仍为 y" 的原因——
+        # 不是配置写错，是这一项在当前 EXPERT 设置下不可赋值。
+        #
+        # 要真关掉，必须同时开 CONFIG_EXPERT。但 EXPERT 会解锁一批
+        # `if EXPERT` 选项，olddefconfig 重新评估时可能翻动其它内核
+        # 行为。这台机器被"未知变量"坑过太多次（串口、PID1 阻塞），
+        # 为几 MB 去动 EXPERT 不划算。
+        #
+        # 而且 SLUB_DEBUG=y 本身开销接近 0：它只是把调试能力编进去，
+        # 不传 slub_debug 引导参数就不走慢路径。真正有运行期开销的是
+        # 下面这两个，它们必须是 not set：
+        #   SLUB_DEBUG_ON  -> 每个 slab cache 默认开调试（分配/释放全走慢路径）
+        #   SLUB_STATS     -> 每次分配/释放累加统计计数
+        # ========================================================
+        for sym in CONFIG_SLUB_DEBUG_ON CONFIG_SLUB_STATS; do
           if grep -q "^${sym}=y" .config; then
-            echo "❌ ${sym} 仍为 y（与目标冲突）"; exit 1
+            echo "❌ ${sym} 为 y —— 这个才是真开销，必须关"; exit 1
           fi
           echo "  ✅ ${sym} 已关闭"
         done
