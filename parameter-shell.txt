@@ -134,4 +134,4 @@ KERNEL_IMG:0x60408000
 #     exec /sbin/init            ← 手动启动 systemd，看它卡前最后打哪条
 # 若 exec /sbin/init 之后同样静默，把最后几条日志（含时间戳）发我。
 # =====================================================================
-CMDLINE:earlyprintk console=ttyS2,115200 root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/bin/sh maxcpus=1 blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2
+CMDLINE:earlyprintk console=ttyS2,115200 root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/bin/sh blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2
