@@ -300,7 +300,7 @@ jobs:
           export BASE_URL
         fi
 
-        chmod +x build_rootfs.sh lib/*.sh
+        chmod +x build_rootfs.sh rootfs/*.sh
         sudo -E ./build_rootfs.sh
 
     # ============================================================
@@ -315,7 +315,7 @@ jobs:
         tar xf "${KERNEL_TARBALL}"
         cd "linux-${KERNEL_VERSION}"
 
-        cp "$GITHUB_WORKSPACE/configs/rk3188_defconfig" "arch/${ARCH}/configs/rk3188_defconfig"
+        cp "$GITHUB_WORKSPACE/kernel/configs/rk3188_defconfig" "arch/${ARCH}/configs/rk3188_defconfig"
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" rk3188_defconfig
 
         # ========================================================
@@ -471,7 +471,7 @@ jobs:
         # ========================================================
         ETH_MAC="${CUSTOM_MAC:-02:ad:3e:31:88:01}"
         echo "==> 固定 MAC: ${ETH_MAC}"
-        python3 - "$GITHUB_WORKSPACE/dts/${BOARD}.dts" "$ETH_MAC" << 'PY'
+        python3 - "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts" "$ETH_MAC" << 'PY'
         import re, sys
         p, mac = sys.argv[1], sys.argv[2].strip().lower()
         if not re.fullmatch(r'[0-9a-f]{2}(:[0-9a-f]{2}){5}', mac):
@@ -495,7 +495,7 @@ jobs:
         print("  ✅ local-mac-address = [%s]" % arr)
         PY
 
-        cp "$GITHUB_WORKSPACE/dts/"*.dts "arch/${ARCH}/boot/dts/rockchip/"
+        cp "$GITHUB_WORKSPACE/kernel/dts/"*.dts "arch/${ARCH}/boot/dts/rockchip/"
 
         # ========================================================
         # 【第七十四轮：网口主方案从用户态搬到内核】
@@ -513,7 +513,7 @@ jobs:
         # 锚点缺失时以非零码退出，让编译立刻失败，不产出“网口还是坏的”镜像。
         # ========================================================
         echo "==> 打补丁：RTL8201F RMII 主/从 + 采样相位（DTS 属性驱动）"
-        python3 "$GITHUB_WORKSPACE/patch/apply_realtek_rmii.py" drivers/net/phy/realtek.c
+        python3 "$GITHUB_WORKSPACE/kernel/patches/apply_realtek_rmii.py" drivers/net/phy/realtek.c
         grep -q "rtl8201f_rmii_config_init" drivers/net/phy/realtek.c \
           || { echo "❌ realtek.c 补丁未生效"; exit 1; }
         grep -A3 "PHY_ID_MATCH_EXACT(0x001cc816)" drivers/net/phy/realtek.c \
@@ -644,7 +644,7 @@ jobs:
         # 这里在编译期就直接卡死：&pinctrl 里每条 rockchip,pins 必须处在 函数 → group 两层
         # 里（也就是相对 &pinctrl 的 { 之后至少 2 层，深度 >= 3）。
         # ========================================================
-        python3 - "$GITHUB_WORKSPACE/dts/${BOARD}.dts" << 'PY'
+        python3 - "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts" << 'PY'
         import re, sys
         path = sys.argv[1]
         src = open(path, encoding='utf-8').read()
@@ -705,7 +705,7 @@ jobs:
         # 注意这行的 "-"：它告诉 python 从 stdin 读脚本，dts 路径是 argv[1]。
         # 少了这个 "-"，python 会把 .dts 当成 python 脚本执行，报
         #   SyntaxError: invalid character '（' (U+FF08)  ← 注释里的全角括号
-        python3 - "$GITHUB_WORKSPACE/dts/${BOARD}.dts" << 'PY'
+        python3 - "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts" << 'PY'
         import re, sys
         src = open(sys.argv[1], encoding='utf-8').read()
 
@@ -882,7 +882,7 @@ jobs:
         # 两处各写一份，改一处忘一处就出现"头里写了、实机没有"的假象。
         # 现在直接抽取 parameter.txt 的 CMDLINE，两边永远一致。
         # ========================================================
-        CMDLINE_BOOT=$(grep -m1 '^CMDLINE:' "$GITHUB_WORKSPACE/parameter.txt" \
+        CMDLINE_BOOT=$(grep -m1 '^CMDLINE:' "$GITHUB_WORKSPACE/flash/parameter.txt" \
                        | sed -e 's/^CMDLINE:/ /' -e 's/^[[:space:]]*//')
         echo "参数文件 cmdline: ${CMDLINE_BOOT}"
 
@@ -910,9 +910,9 @@ jobs:
         # 这里对全部 parameter*.txt 做一次硬校验：任何一个变体里
         # 还剩 maxcpus，直接失败，避免"主刷删了、debug 版没删"这种事。
         # ========================================================
-        if grep -l "maxcpus" "$GITHUB_WORKSPACE"/parameter*.txt 2>/dev/null | grep -q .; then
+        if grep -l "maxcpus" "$GITHUB_WORKSPACE"/flash/parameter*.txt 2>/dev/null | grep -q .; then
           echo "❌ 以下 parameter 文件仍含 maxcpus，四核会被砍成一核："
-          grep -l "maxcpus" "$GITHUB_WORKSPACE"/parameter*.txt
+          grep -l "maxcpus" "$GITHUB_WORKSPACE"/flash/parameter*.txt
           exit 1
         fi
         echo "  ✅ 7 个 parameter 变体均无 maxcpus（四核全启）"
@@ -926,7 +926,7 @@ jobs:
         #     rootfs  声明 0xA000(20MiB) → 实际 24MiB
         #     blkdevparts @24M = 实际落点 = p1 起点（声明/实际/内核一条线）
         # 校验式：bp 字节数 == (mtdparts 偏移 ×512) + 4MiB，三处漏一处就失败。
-        python3 - "$GITHUB_WORKSPACE/parameter.txt" << 'PYCHK'
+        python3 - "$GITHUB_WORKSPACE/flash/parameter.txt" << 'PYCHK'
         import re, sys
         txt = open(sys.argv[1], encoding='utf-8', errors='replace').read()
         cm = [l for l in txt.splitlines() if l.startswith('CMDLINE:')][0]
@@ -972,7 +972,7 @@ jobs:
         # 之前这里写成"没有就失败"，会逼着仓库多维护一份容易漂移的文件；
         # 救援件本来就是可选的诊断件，改成派生更稳：
         #   parameter-rescue.txt = parameter.txt + 在 init=/sbin/init 后插回 initrd=
-        RESCUE_PARAM="${GITHUB_WORKSPACE}/parameter-rescue.txt"
+        RESCUE_PARAM="${GITHUB_WORKSPACE}/flash/parameter-rescue.txt"
         if [ -f "$RESCUE_PARAM" ]; then
           RESCUE_CMDLINE=$(grep -m1 '^CMDLINE:' "$RESCUE_PARAM" | sed 's/^CMDLINE://')
           case "$RESCUE_CMDLINE" in
@@ -1169,7 +1169,7 @@ jobs:
         # 改为调用仓库里的 tools/mkinitramfs.py：自己写 newc 归档、自己回读校验，
         # 不依赖 runner 上装没装 cpio。
         MKI="$GITHUB_WORKSPACE/tools/mkinitramfs.py"
-        [ -f "$MKI" ] || MKI="$GITHUB_WORKSPACE/mkinitramfs.py"
+        [ -f "$MKI" ] || MKI="$GITHUB_WORKSPACE/tools/mkinitramfs.py"
         [ -f "$MKI" ] || { echo "❌ 仓库里找不到 tools/mkinitramfs.py"; exit 1; }
         python3 "$MKI" --create "$IR" "$FINAL_DIR/initramfs.cpio.gz"
         echo "✅ initramfs.cpio.gz: $(stat -c%s "$FINAL_DIR/initramfs.cpio.gz") 字节"
@@ -1230,21 +1230,21 @@ jobs:
         print('✅ 两个 boot 镜像头校验通过（boot.img 纯内核，boot-rescue.img 带救援 ramdisk）')
         PY
 
-        if [ -f "$GITHUB_WORKSPACE/inspect_rk_img.sh" ]; then
-          chmod +x "$GITHUB_WORKSPACE/inspect_rk_img.sh"
-          "$GITHUB_WORKSPACE/inspect_rk_img.sh" "$FINAL_DIR/boot.img" \
+        if [ -f "$GITHUB_WORKSPACE/tools/inspect_rk_img.sh" ]; then
+          chmod +x "$GITHUB_WORKSPACE/tools/inspect_rk_img.sh"
+          "$GITHUB_WORKSPACE/tools/inspect_rk_img.sh" "$FINAL_DIR/boot.img" \
             | tee "$FINAL_DIR/boot-inspect.txt"
         fi
 
-        cp "$GITHUB_WORKSPACE/parameter.txt" "$FINAL_DIR/parameter.txt"
+        cp "$GITHUB_WORKSPACE/flash/parameter.txt" "$FINAL_DIR/parameter.txt"
         # 救援件配套参数（唯一差别：CMDLINE 保留 initrd=），只给 boot-rescue.img 用。
         # 仓库里有就用仓库的；没有就从 parameter.txt 现派生一份，保证 blkdevparts
         # 与主参数永远一致（避免两份文件各改各的）。
-        if [ -f "$GITHUB_WORKSPACE/parameter-rescue.txt" ]; then
-          cp "$GITHUB_WORKSPACE/parameter-rescue.txt" "$FINAL_DIR/parameter-rescue.txt"
+        if [ -f "$GITHUB_WORKSPACE/flash/parameter-rescue.txt" ]; then
+          cp "$GITHUB_WORKSPACE/flash/parameter-rescue.txt" "$FINAL_DIR/parameter-rescue.txt"
           echo "✅ parameter-rescue.txt（取自仓库）"
         else
-        python3 - "$GITHUB_WORKSPACE/parameter.txt" "$FINAL_DIR/parameter-rescue.txt" << 'PY'
+        python3 - "$GITHUB_WORKSPACE/flash/parameter.txt" "$FINAL_DIR/parameter-rescue.txt" << 'PY'
         import sys
         src, dst = sys.argv[1], sys.argv[2]
         banner = [
