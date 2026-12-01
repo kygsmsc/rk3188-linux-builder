@@ -107,7 +107,16 @@ PKGS="systemd systemd-sysv dbus udev kmod python3 \
   ifupdown isc-dhcp-client iproute2 iputils-ping iputils-arping procps \
   openssh-server ssh sudo e2fsprogs ca-certificates \
   vim-tiny less wget curl cron locales tzdata \
-  file network-manager wpasupplicant iw rfkill iptables systemd-timesyncd"
+  file network-manager wpasupplicant iw rfkill iptables systemd-timesyncd \
+  ethtool net-tools"
+
+# 第七十八轮：补 ethtool 与 net-tools。
+#   起因：装 CWNAS 后"网卡信息无法获取"。CWNAS 读网卡速率/双工/链路
+#   状态走的是 ethtool 和 ifconfig，而 Ubuntu Base 本身不带这两个包，
+#   PKGS 里也没列 —— 等于镜像里根本没有。
+#   体积代价：ethtool 约 200KB（含 libmnl），net-tools 约 900KB，
+#   相对 3.7GB 的 eMMC 可忽略，但对"能不能把网卡信息显示出来"是决定性的。
+#   这属于"瘦身过度导致功能缺失"，与"保障现有功能"的前提冲突，必须补回。
 
 # 第七十五轮：不再装 rsyslog 与 bash-completion。
 #   rsyslog：与 journald 功能完全重复，常驻约 10MB RSS，还额外往 eMMC 双写一份。
@@ -835,7 +844,9 @@ rm -rf /usr/share/consolefonts /usr/share/keymaps 2>/dev/null || true
 rm -f /etc/udev/hwdb.bin 2>/dev/null || true
 
 if [ "${MINIMAL_MODE:-no}" = "yes" ]; then
-    apt-get purge -y htop bash-completion rsyslog net-tools ethtool 2>/dev/null || true
+    # 注意：net-tools / ethtool 不在 purge 列表里。
+    # 它们被 CWNAS 用来读网卡信息，purge 掉会导致"网卡信息无法获取"。
+    apt-get purge -y htop bash-completion rsyslog 2>/dev/null || true
     rm -rf /usr/share/bash-completion 2>/dev/null || true
 fi
 
