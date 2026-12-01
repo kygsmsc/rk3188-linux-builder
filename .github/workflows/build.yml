@@ -519,7 +519,15 @@ jobs:
         grep -A3 "PHY_ID_MATCH_EXACT(0x001cc816)" drivers/net/phy/realtek.c \
           | grep -q "config_init.*rtl8201f_rmii_config_init" \
           || { echo "❌ .config_init 没挂到 RTL8201F 条目上"; exit 1; }
+        # 额外守卫：v6.12 里 genphy_config_init() 已被删除（phylib 重构时移除），
+        # phy_probe() 里已经自动调了 genphy_read_abilities()，所以钩子里
+        # 不需要、也绝不能补任何 genphy 调用。一旦出现就必然是
+        # "implicit declaration of function" 编译错误。
+        if grep -q "genphy_config_init(phydev)" drivers/net/phy/realtek.c; then
+          echo "❌ realtek.c 调用了 v6.12 不存在的 genphy_config_init()"; exit 1
+        fi
         echo "  ✅ realtek.c 已注入 rtl8201f_rmii_config_init() 并挂到 0x001cc816"
+        echo "  ✅ 未误用 v6.12 已移除的 genphy_config_init()"
 
         # ========================================================
         # 【第二十轮 RNG：给内核一份可信启动熵，修纯净启动静默卡死】
