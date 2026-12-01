@@ -468,23 +468,26 @@ blacklist arc_emac
 EMACMOD
 
 cat > /etc/emac-net.conf << 'EMACCONF'
-# emac-net.service 运行参数。改完 `systemctl restart emac-net` 生效，不用重编内核。
+# Runtime parameters for emac-net.service.
+# Apply changes with: systemctl restart emac-net   (no kernel rebuild needed)
 #
-# 第七十九轮：网口的硬件参数全部搬进内核，这个文件只剩"配地址"这一层。
-#   PHY 档位（RMSR = Page7 Reg0x10 = 0x1F4A，RMII 从属 + rx_offset = 4）
-#     -> 内核 drivers/net/phy/realtek.c 的 rtl8201f_rmii_config_init()，
-#        参数来自 DTS 的 realtek,rmii-slave / realtek,rmii-rx-offset
-#   MAC 地址 -> DTS 的 local-mac-address
-# 所以运行时不需要 python、不需要 mdio-scan、不碰任何 PHY 寄存器。
+# Round 79: all PHY hardware setup moved into the kernel, so this file only
+# deals with addressing.
+#   PHY timing (RMSR = Page7 Reg0x10 = 0x1F4A, RMII slave + rx_offset 4)
+#     -> kernel drivers/net/phy/realtek.c, rtl8201f_rmii_config_init(),
+#        driven by the DTS properties realtek,rmii-slave / realtek,rmii-rx-offset
+#   MAC address -> DTS local-mac-address
+# Nothing here touches PHY registers, and no python or mdio-scan is involved.
 DHCP_TRY=1
 STATIC_IP=192.168.0.88
 STATIC_MASK=24
 STATIC_GW=192.168.0.254
 DNS1=223.5.5.5
 DNS2=223.6.6.6
-# 巡检周期。只读 carrier 判断链路，不做 ping 探测，也不 down 链路：
-# 网口一旦被 down/up，EMAC 会重新 open、PHY 被复位，可能把内核写好的 0x1F4A
-# 打回默认 0x0FFA（实测那种状态下 62 字节帧丢 50%、1518 字节帧丢 85%）。
+# Poll period. Only carrier is checked; no ping probe, no link down/up.
+# A down/up reopens EMAC and resets the PHY, which can push RMSR back to the
+# power-on default 0x0FFA - the state that loses 50% of 62B frames and 85% of
+# 1518B frames on this board.
 LOOP_SEC=30
 EMACCONF
 
@@ -532,7 +535,7 @@ fix_dns() {
   if [ "${DHCP_OK:-0}" = "1" ] && grep -q '^nameserver' /etc/resolv.conf 2>/dev/null; then
     _cur=$(awk '/^nameserver/{print $2; exit}' /etc/resolv.conf 2>/dev/null)
     if [ "$_cur" != "${DNS_LOGGED:-}" ]; then
-      log "resolv.conf 保留 DHCP 下发的 nameserver $_cur"
+      log "keep DHCP nameserver $_cur"
       DNS_LOGGED="$_cur"
     fi
     return 0
@@ -577,7 +580,8 @@ dhcp_reason() {
 
 wait_carrier() {
   w=0
-  while [ $w -lt 15 ]; do
+  _lim=${1:-15}
+  while [ $w -lt $_lim ]; do
     _c=""; read -r _c < /sys/class/net/eth0/carrier 2>/dev/null || _c=""
     [ "$_c" = "1" ] && return 0
     w=$((w+1)); sleep 1
@@ -586,16 +590,16 @@ wait_carrier() {
 }
 
 try_dhcp() {
-  wait_carrier || { log "carrier 一直不是 1，跳过 dhclient"; return 1; }
+  wait_carrier || { log "carrier still 0, skip dhclient"; return 1; }
   sleep 3
   mkdir -p /var/lib/dhcp 2>/dev/null || true
-  log "dhclient 尝试"
+  log "dhclient start"
   if dhcp_run 15 && has_ip; then
     DHCP_OK=1
-    log "DHCP 成功: $($IPCMD -4 -br addr show eth0 2>/dev/null)"
+    log "DHCP ok: $($IPCMD -4 -br addr show eth0 2>/dev/null)"
     return 0
   fi
-  log "dhclient 失败: $(dhcp_reason)"
+  log "dhclient failed: $(dhcp_reason)"
   return 1
 }
 
@@ -608,10 +612,10 @@ ensure_ip() {
     sleep 5
     if try_dhcp; then DHCP_FAIL=0; return 0; fi
     DHCP_FAIL=$((DHCP_FAIL+1))
-    log "dhclient 连续失败（$DHCP_FAIL/2）"
+    log "dhclient failed $DHCP_FAIL/2"
   fi
   has_ip && return 0
-  log "回落静态 $STATIC_IP/$STATIC_MASK 网关 $STATIC_GW"
+  log "fallback static $STATIC_IP/$STATIC_MASK gw $STATIC_GW"
   $IPCMD -4 addr add "$STATIC_IP/$STATIC_MASK" dev eth0 2>/dev/null || true
   $IPCMD -4 route replace default via "$STATIC_GW" dev eth0 2>/dev/null || true
   has_ip
@@ -625,6 +629,13 @@ pkill -f "dhclient.*eth0" 2>/dev/null || true
 # 只 up，不 down。DTS 已经给了正确的 MAC，内核已经给了正确的 PHY 档位，
 # 这里没有任何"必须先 down 才能做"的动作，所以永远不下链路。
 $IPCMD link set eth0 up 2>/dev/null || true
+
+# 第七十九轮补：先把 carrier 等到 1 再进主循环。
+#   实机时间线（ttl-74）：8.0s modprobe、8.2s 内核写 RMSR、8.4s carrier=0，
+#   而我们第一轮就在 8.4s 查了 carrier，查完直接 sleep 30 —— 等醒来已经 38.5s，
+#   DHCP 到 42.6s 才拿到地址。用户开机就看 ip a，自然以为 DHCP 失败。
+#   这里用 1 秒粒度最多等 20 秒，正常情况下 10 秒内就能开始 DHCP。
+wait_carrier 20 >/dev/null 2>&1 || true
 
 DHCP_FAIL=0
 DHCP_OK=0
@@ -645,11 +656,11 @@ while :; do
 
   if [ "$C" = "1" ]; then
     if [ $DOWN_CNT -gt 0 ]; then
-      log "链路已恢复"
+      log "link up"
       DOWN_CNT=0
     fi
     if ! has_ip; then
-      log "eth0 没有 IPv4，开始配置"
+      log "no IPv4 on eth0, configuring"
       ensure_ip
       fix_dns
     fi
@@ -657,15 +668,15 @@ while :; do
     # 续期失败不动已配好的地址。40 轮 x 30 秒 = 20 分钟，远小于租约一半。
     if [ "$DHCP_OK" = "1" ] && [ $((TICK % 40)) -eq 0 ]; then
       if dhcp_run 15; then
-        log "DHCP 租约已续期"
+        log "DHCP lease renewed"
       else
-        log "DHCP 续期失败（地址保留）: $(dhcp_reason)"
+        log "DHCP renew failed, address kept: $(dhcp_reason)"
       fi
     fi
   else
     DOWN_CNT=$((DOWN_CNT+1))
     if [ $((DOWN_CNT % 3)) -eq 1 ]; then
-      log "carrier=${C:-?}（连续 $DOWN_CNT 次）"
+      log "carrier=${C:-?} (down x$DOWN_CNT)"
     fi
     # 链路真的断了（拔线 / 对端关电 / 网线接触不良）。只补一次 up，绝不 down：
     # down/up 会让 EMAC 重新 open、PHY 复位，把内核写好的 0x1F4A 打回默认值，
@@ -673,7 +684,13 @@ while :; do
     $IPCMD link set eth0 up 2>/dev/null || true
   fi
 
-  sleep "$LOOP_SEC"
+  # 开机前 20 轮用 2 秒间隔，把"carrier 从 0 变 1"这个时刻抓准。
+  # 否则这个瞬间会掉进 30 秒的空档里，续一次地址就要多等半分钟。
+  if [ $TICK -le 20 ]; then
+    sleep 2
+  else
+    sleep "$LOOP_SEC"
+  fi
 done
 EMACD
 chmod 755 /usr/local/sbin/emac-netd.sh
