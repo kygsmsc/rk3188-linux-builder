@@ -15,6 +15,8 @@
   DTS 只能描述拓扑，无法直接写 PHY 私有页寄存器；但内核里已有先例
   （realtek,aldps-enable / realtek,clkout-disable 都是 of_property_read_bool 驱动）。
   本脚本给 v6.12 的 realtek.c 补一个 .config_init，把 DTS 属性翻译成 phy_write_paged()。
+  注意：v6.12 已经删掉 genphy_config_init()，且 phy_probe() 里已自动调
+  genphy_read_abilities()，所以这个钩子里不要补任何 genphy 调用。
 
 用法：
   python3 patch/apply_realtek_rmii.py drivers/net/phy/realtek.c
@@ -59,13 +61,19 @@ static int rtl8201f_rmii_config_init(struct phy_device *phydev)
 	u16 val;
 	int ret, check;
 
-	/* Keep the generic IEEE 802.3 setup: we replace config_init, so the
-	 * default genphy_config_init() would no longer run on its own.
+	/* No genphy call needed here.
+	 *
+	 * Older kernels had genphy_config_init(), and a driver that replaced
+	 * .config_init had to call it manually to keep the generic IEEE 802.3
+	 * setup. That symbol was removed in the phylib cleanup and does not
+	 * exist in v6.12 -- calling it fails the build with
+	 * "implicit declaration of function 'genphy_config_init'".
+	 *
+	 * In v6.12 the ordering is instead handled by phy_probe(), which
+	 * already runs genphy_read_abilities() (see the tail of phy_probe()
+	 * in drivers/net/phy/phy_device.c) before phy_init_hw() ever calls
+	 * .config_init. So this hook only has to program RMSR.
 	 */
-	ret = genphy_config_init(phydev);
-	if (ret < 0)
-		return ret;
-
 	if (!of_property_read_bool(dev->of_node, "realtek,rmii-slave"))
 		return 0;
 
