@@ -1,0 +1,52 @@
+# net-verify.txt -- confirm the link is healthy after a real boot
+#
+# Run this after flashing. Checks, in order:
+#   1. the kernel really programmed the PHY (RMSR -> 0x1F4A) on boot
+#   2. that it was written exactly once (nobody is bouncing the link)
+#   3. DHCP handed out an address
+#   4. 50 pings with zero loss
+#   5. counters stay clean while traffic flows
+#
+# Item 1 comes from dmesg because the PHY hook logs on every application.
+# There is no mdio-scan in the image any more: PHY setup moved into the kernel.
+
+echo "NET-VERIFY START"
+
+echo "[1] kernel wrote the PHY (want one line, 0x1f4a)"
+dmesg 2>/dev/null | grep "RTL8201F RMSR" | tail -3
+
+echo "[2] how many times (want 1; growing means the link is being bounced)"
+dmesg 2>/dev/null | grep -c "RTL8201F RMSR"
+
+echo "[2b] service state"
+systemctl is-enabled emac-net 2>/dev/null
+systemctl is-active emac-net 2>/dev/null
+dmesg 2>/dev/null | grep -i "emac-netd" | tail -6
+
+echo "[3] address and route"
+ip -4 addr show eth0 2>/dev/null | grep " inet "
+ip route 2>/dev/null | head -3
+echo "   carrier=$(cat /sys/class/net/eth0/carrier 2>/dev/null)"
+echo "   speed=$(cat /sys/class/net/eth0/speed 2>/dev/null)"
+echo "   duplex=$(cat /sys/class/net/eth0/duplex 2>/dev/null)"
+
+GW=$(ip route 2>/dev/null | awk '/^default/{print $3; exit}')
+[ -n "$GW" ] || GW=192.168.0.253
+echo "[4] 50 pings to gateway $GW"
+ping -c 50 -i 0.1 -q "$GW" 2>&1 | tail -3
+
+echo "[5] sustained 200 pings @10ms"
+ping -c 200 -i 0.01 -q "$GW" 2>&1 | tail -2
+
+echo "[6] counters (want tx_errors=0, collisions=0)"
+for f in rx_packets tx_packets rx_errors tx_errors collisions tx_carrier_errors; do
+    printf '   %s=%s\n' "$f" "$(cat /sys/class/net/eth0/statistics/$f 2>/dev/null)"
+done
+
+echo "[7] TCP-level sanity (no internet means nothing, ethernet verdict is above)"
+if command -v wget >/dev/null 2>&1; then
+    timeout 20 wget -q -O /dev/null http://connectivitycheck.gstatic.com/generate_204 \
+        && echo "   wget OK" || echo "   wget failed (no internet or DNS, does not affect verdict)"
+fi
+
+echo "NET-VERIFY END"

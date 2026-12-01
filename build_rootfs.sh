@@ -2,8 +2,8 @@
 # ============================================================
 # build_rootfs.sh —— 纯净根文件系统构建入口
 #
-# 真正的逻辑都在 lib/common.sh 里，这里只负责：
-#   1. 定 SCRIPT_DIR（这样从任何目录调用都能找到 lib/）
+# 真正的逻辑都在 rootfs/common.sh 里，这里只负责：
+#   1. 定 SCRIPT_DIR（这样从任何目录调用都能找到 rootfs/）
 #   2. 决定 MODE
 #   3. source common.sh 并调用 main
 #
@@ -21,5 +21,5 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export MODE="${MODE:-ttl}"
 
-source "$SCRIPT_DIR/lib/common.sh"
+source "$SCRIPT_DIR/rootfs/common.sh"
 main
