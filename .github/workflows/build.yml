@@ -498,39 +498,29 @@ jobs:
         cp "$GITHUB_WORKSPACE/kernel/dts/"*.dts "arch/${ARCH}/boot/dts/rockchip/"
 
         # ========================================================
-        # 【第七十四轮：网口主方案从用户态搬到内核】
+        # 【第八十三轮：值必须一直在，不是"找个完美时机写一次"】
         #
-        # 之前网口靠 rootfs 里的 python3 + mdio-scan 守护，开机后 bit-bang
-        # 写 PHY 私有寄存器 Page7 Reg0x10 = 0x1F4A。能通，但要有 python3、
-        # 要等模块加载 + 3 次重试（约 31s 才生效）。
+        # 网口 = DTB（realtek,rmii-*）+ realtek.c，rootfs 不碰任何 PHY 寄存器。
         #
-        # 现在改成「DTS 描述意图 + 内核执行 + 内核自愈」：
-        #   DTS 的 phy0 节点带 realtek,rmii-slave / realtek,rmii-rx-offset
-        #   内核 realtek.c 用 phy_write_paged(0x7, 0x10, 0x1F4A) 写进去。
+        # 第八十二轮把写入挪到 .config_aneg、写前先 BMCR 软复位，实机结果：
+        #   RJ45 灯全灭、carrier 恒 0、DHCP 拿不到地址、ip a 只剩 MAC。
+        # 对照能通的镜像：写入发生在 probe（8.2s），此后用户态 phy_tune()
+        # 在链路没起来时反复读 page7/0x10，不是 0x1F4A 就补写。
+        # 结论：单次写入会被 PHY 自己的自协商流程冲掉（page 7 按 strap 默认
+        # 值重建）；BMCR 复位又会把 page 7 打回 0x0FFA，紧跟其后的写入落在
+        # PHY 初始化过程中被吃掉 —— 端口就一直死着。
         #
-        # 【第八十一轮：把写入时机从 probe 挪到 ip link up，修“灯全灭”】
-        #   第七十九/八十轮的实际形状是"probe 时写一次(rmii_mode=7)"或
-        #   "probe + 每次 aneg(rmii_mode=0)"，实机都是 RJ45 灯全灭、BMSR 无链路。
-        #   原因是 probe 早于 arc_emac_open()：那一刻 R_CTRL.EN_MASK 还没置位，
-        #   SoC 侧的 50MHz REF_CLK 没有输出，此时把 bit12=1（PHY 收 MAC 时钟）
-        #   写进 PHY，PHY 的 RMII 接收侧就锁死；之后重写同一个值救不回来，
-        #   只有 BMCR 软复位能解锁。
-        #   现在的形状（rmii_mode=0，默认）—— 也就是普通盒子的做法，
-        #   DTB 声明意图、驱动在 bring-up 时执行，rootfs 完全不碰 PHY：
-        #     .config_init  一个字都不写，只清状态 + 打一行 "deferred"
-        #     .config_aneg  每次 phy_start()（= ip link up，EMAC 已使能）
-        #                   先 BMCR 复位（解掉上一轮 warm reboot 继承的坏状态），
-        #                   再写 0x1F4A，然后交回 genphy_config_aneg() 起 ANEG
-        #     .read_status  只做看门狗：链路一直不起来就重新武装并重编一次，
-        #                   重试间隔 25s 起翻倍、600s 封顶；
-        #                   绝不回退到 0x0FFA（那是 50~85% 丢包的坏档位）
-        #   第八十二轮把用户态兜底（mdio-scan / phy_tune）整段去掉，
-        #   下面几行守卫就是用来防止它被悄悄塞回来的。
+        # 现在的形状（默认 rmii_mode=0）：
+        #   .config_init  probe 写一次（能通的镜像就是这个时机）
+        #   .config_aneg  每次 ip link up 再写一次（不复位）
+        #   .read_status  链路没起来时每秒读回核对，被改回 0x0FFA 就补写；
+        #                 前 60s 每 10s 打一行 BMCR/BMSR/RMSR 供串口定位
+        #   页面访问用 __phy_write(0x1f,page)/__phy_write(reg,val)/__phy_write(0x1f,0)，
+        #   与用户态 mdio_scan 完全一致；不用 phy_write_paged()（要 MDIO 总线锁）。
         #
-        # 脚本是幂等的：重复跑只会打印 already patched。
-        # 锚点缺失时以非零码退出，让编译立刻失败，不产出“网口还是坏的”镜像。
+        # 脚本幂等：重复跑只打印 already patched；锚点缺失以非零码退出。
         # ========================================================
-        echo "==> 打补丁：RTL8201F RMII 主/从 + 采样相位 + 自愈（DTS 属性驱动）"
+        echo "==> 打补丁：RTL8201F RMII 主/从 + 采样相位 + 漂移自愈（DTS 属性驱动）"
         python3 "$GITHUB_WORKSPACE/kernel/patches/apply_realtek_rmii.py" drivers/net/phy/realtek.c
         grep -q "rtl8201f_rmii_config_init" drivers/net/phy/realtek.c \
           || { echo "❌ realtek.c 补丁未生效"; exit 1; }
@@ -543,36 +533,46 @@ jobs:
             | grep -q "$hook" \
             || { echo "❌ 钩子 $hook 没挂到 RTL8201F 条目上"; exit 1; }
         done
-        # 自愈钩子必须保留默认 IEEE 802.3 行为（realtek.c 的 rtlgen_read_status 同写法）
+        # 三个钩子都必须转调标准 IEEE 802.3 实现，别把 ANEG 弄丢
         grep -q "return genphy_config_aneg(phydev);" drivers/net/phy/realtek.c \
           || { echo "❌ config_aneg 钩子没转调 genphy_config_aneg()"; exit 1; }
         grep -q "ret = genphy_read_status(phydev);" drivers/net/phy/realtek.c \
           || { echo "❌ read_status 钩子没转调 genphy_read_status()"; exit 1; }
-        # 现场可调的旋钮：built-in 也能写 /sys/module/realtek/parameters/rmii_mode
-        # 带 setter，写入时清空内部状态，配合 down/up 做一次干净的模式 A/B
+        # 三个编程点缺一不可
+        grep -q 'rtl8201f_rmii_apply(phydev, val, "probe"' drivers/net/phy/realtek.c \
+          || { echo "❌ 少了 probe 阶段那次写入（能通的镜像靠的就是它）"; exit 1; }
+        grep -q 'rtl8201f_rmii_apply(phydev, val, "config_aneg"' drivers/net/phy/realtek.c \
+          || { echo "❌ 少了 config_aneg 阶段那次写入"; exit 1; }
+        grep -q "rmii_drift_logged" drivers/net/phy/realtek.c \
+          || { echo "❌ 少了 read_status 里的漂移观察分支"; exit 1; }
+        # 默认模式（0）在 aneg 里必须什么都写不了：这一条是防"又把 up 后写入当默认"
+        grep -q "if (rmii_mode != 1 && rmii_mode != 2 && rmii_mode != 3)" drivers/net/phy/realtek.c \
+          || { echo "❌ config_aneg 没有按模式早退（默认模式不许在 up 后写）"; exit 1; }
+        # 选页必须手工做（0x1f -> 寄存器 -> 0），不能依赖带总线锁的封装
+        grep -q "define RTL8201F_PAGE_SEL" drivers/net/phy/realtek.c \
+          || { echo "❌ 没有手工选页宏 RTL8201F_PAGE_SEL"; exit 1; }
+        grep -q "rtl8201f_rmii_page_write(" drivers/net/phy/realtek.c \
+          || { echo "❌ 没有 rtl8201f_rmii_page_write()"; exit 1; }
+        if grep -q "phy_write_paged(phydev, RTL8201F_RMSR_PAGE" drivers/net/phy/realtek.c; then
+          echo "❌ 又用回 phy_write_paged()（内部抢 MDIO 总线锁，且依赖 .write_page 回调）"; exit 1
+        fi
+        # 现场旋钮：built-in 也能写 /sys/module/realtek/parameters/rmii_mode
         grep -q "module_param_cb(rmii_mode, &rmii_mode_ops" drivers/net/phy/realtek.c \
           || { echo "❌ 丢了 realtek.rmii_mode 运行时旋钮"; exit 1; }
-        # rmii_mode 默认 0（每次 ip link up 先复位再写）
         grep -q "^static int rmii_mode;" drivers/net/phy/realtek.c \
           || { echo "❌ realtek.c 里没有 rmii_mode（默认应为 0）"; exit 1; }
-        # probe 阶段绝不能写寄存器（REF_CLK 还没出来，写了就锁死）
-        grep -q "deferred until EMAC is up" drivers/net/phy/realtek.c \
-          || { echo "❌ config_init 里没有“probe 不写”的分支"; exit 1; }
-        if grep -q 'rtl8201f_rmii_set(phydev, val, "config_init' drivers/net/phy/realtek.c; then
-          echo "❌ config_init 里又出现写 RMSR（probe 阶段没有 REF_CLK）"; exit 1
-        fi
-        # 写之前必须复位：warm reboot 会继承上一轮 page7 的坏状态
-        grep -q "rtl8201f_rmii_reset(phydev);" drivers/net/phy/realtek.c \
-          || { echo "❌ config_aneg 里没有 BMCR 复位"; exit 1; }
-        # 额外守卫：v6.12 里 genphy_config_init() 已被删除（phylib 重构时移除），
-        # phy_probe() 里已经自动调了 genphy_read_abilities()，所以钩子里
-        # 不需要、也绝不能补任何 genphy 调用。一旦出现就必然是
-        # "implicit declaration of function" 编译错误。
+        # 逃生口：DT 属性丢了也能现场证明/修复
+        grep -q "module_param(rmii_val, int, 0644)" drivers/net/phy/realtek.c \
+          || { echo "❌ 丢了 realtek.rmii_val 逃生口（不刷机验证 DT 属性是否生效）"; exit 1; }
+        # BMCR 复位只能出现在 mode 1 的分支里，默认路径不许复位
+        grep -q "if (rmii_mode == 3)" drivers/net/phy/realtek.c \
+          || { echo "❌ BMCR 复位没有收进 mode 3 分支（默认路径不许复位）"; exit 1; }
+        # v6.12 里 genphy_config_init() 已被删除，钩子里出现就是编译错误
         if grep -q "genphy_config_init(phydev)" drivers/net/phy/realtek.c; then
           echo "❌ realtek.c 调用了 v6.12 不存在的 genphy_config_init()"; exit 1
         fi
-        echo "  ✅ realtek.c 已注入 rtl8201f_rmii_config_init() 并挂到 0x001cc816"
-        echo "  ✅ 未误用 v6.12 已移除的 genphy_config_init()"
+        echo "  ✅ realtek.c 已注入 3 个钩子（probe 写 / up 再写 / 每秒核对补写）"
+        echo "  ✅ 手工选页 0x1f，不依赖 phy_write_paged()；未误用 genphy_config_init()"
 
         # ========================================================
         # 【第八十二轮：rootfs 不许再碰 PHY】
