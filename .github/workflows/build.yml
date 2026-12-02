@@ -541,8 +541,12 @@ jobs:
         grep -q "ret = genphy_read_status(phydev);" drivers/net/phy/realtek.c \
           || { echo "❌ read_status 钩子没转调 genphy_read_status()"; exit 1; }
         # 现场可调的旋钮：built-in 也能写 /sys/module/realtek/parameters/rmii_mode
-        grep -q "module_param(rmii_mode, int, 0644);" drivers/net/phy/realtek.c \
+        # 带 setter，写入时清空内部状态，配合 down/up 做一次干净的模式 A/B
+        grep -q "module_param_cb(rmii_mode, &rmii_mode_ops" drivers/net/phy/realtek.c \
           || { echo "❌ 丢了 realtek.rmii_mode 运行时旋钮"; exit 1; }
+        # 默认必须是 7（probe 只写一次 = 已知能工作的那份镜像），别被改成 0
+        grep -q "^static int rmii_mode = 7;" drivers/net/phy/realtek.c \
+          || { echo "❌ rmii_mode 默认值不是 7"; exit 1; }
         # 额外守卫：v6.12 里 genphy_config_init() 已被删除（phylib 重构时移除），
         # phy_probe() 里已经自动调了 genphy_read_abilities()，所以钩子里
         # 不需要、也绝不能补任何 genphy 调用。一旦出现就必然是
