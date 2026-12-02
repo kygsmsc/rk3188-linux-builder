@@ -94,17 +94,27 @@
 
 ---
 
-## 网口方案（第七十九轮定案）
+## 网口方案（第八十二轮定案：DTB + 驱动，标准做法）
 
-**只留一条路：DTS 声明 + 内核执行。**
+**网口只由两样东西决定：DTS 的属性、驱动在 bring-up 时的动作。rootfs 不碰 PHY。**
 
-1. `kernel/dts` 里 `phy0` 写 `realtek,rmii-slave`、`realtek,rmii-rx-offset = <4>`，`&emac` 写 `local-mac-address`。
-2. `kernel/patches/apply_realtek_rmii.py` 往 `realtek.c` 注入 `rtl8201f_rmii_config_init()`，在 `.config_init` 阶段把 RMSR 写成 `0x1F4A`（RMII 从属 + rx_offset 4），并把 MAC 交给内核。
-3. rootfs 里**不再有** python 版 `mdio-scan`、**不再有** PHY 寄存器写入、**不再有** ping 探测和 `ip link down/up`。`emac-net.service` 只负责 modprobe + 拉起链路 + DHCP/静态 IP + DNS。
+1. **DTB**：`phy0` 写 `realtek,rmii-slave`、`realtek,rmii-rx-offset = <4>`；`&emac` 写
+   `phy-mode = "rmii"`、`phy = <&phy0>`、`local-mac-address`。RMII 时钟方向、采样相位、
+   MAC 地址全部来自这里。
+2. **驱动**：`kernel/patches/apply_realtek_rmii.py` 注入到 `realtek.c`，只挂 RTL8201F 那一条：
+   - `.config_init`（probe/8.2s）**一个字都不写** —— 此刻 MAC 的 50MHz 还没输出；
+   - `.config_aneg`（每次 `ip link up`，EMAC 已使能）**先 BMCR 复位，再写 `0x1F4A`**；
+   - `.read_status` 看门狗：链路一直不起来就再写一次（25s 起翻倍，600s 封顶），
+     **绝不回退 `0x0FFA`**（那是 50%~85% 丢包的坏档位）。
+3. **rootfs**：`emac-net.service` 只做 modprobe、拉起 eth0、DHCP/静态 IP、DNS，
+   以及长断链后重启一次链路。没有 `mdio-scan`、没有 `phy_tune`、不需要 python3。
 
-为什么砍掉运行时那套：`ip link set eth0 down/up` 会让 EMAC 重新 open、PHY 复位，把内核刚写好的 `0x1F4A` 打回默认 `0x0FFA`，而默认值在这块板上就是丢包 50%~85% 的坏状态。守护在 NAS 满载时靠 ping 超时误判，就会周期性地把自己修好的网口打坏。实机 `dmesg` 里 `RTL8201F RMSR` 只有开机一条，已经验证内核侧稳定生效。
+为什么写入必须在 `.config_aneg`：`bit12=1` 是"我等 MAC 送 50MHz"，而 MAC 的时钟要等
+`arc_emac_open()` 置 `R_CTRL.EN_MASK` 才出来，`.config_init` 早于它。在没时钟时把 PHY
+切成从属，RMII 接收侧就锁死，之后重写也救不回来（只有 BMCR 复位能解）；而 reboot 不掉
+3.3V，坏状态还跨软重启继承。所以驱动每次 up 都先复位再写，等于把"第一次"重演一遍。
 
----
+细节与现场 A/B（`rmii_mode` 0/1/2）见 `docs/00-网口速查.md`。
 
 ## 几条踩过的坑（刷机前值得看）
 

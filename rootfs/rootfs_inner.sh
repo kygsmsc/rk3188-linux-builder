@@ -118,11 +118,10 @@ PKGS="systemd systemd-sysv dbus udev kmod python3 \
 #   相对 3.7GB 的 eMMC 可忽略，但对"能不能把网卡信息显示出来"是决定性的。
 #   这属于"瘦身过度导致功能缺失"，与"保障现有功能"的前提冲突，必须补回。
 
-# 第七十九轮：python3 保留，但已经不是网口必需的。
-#   原来镜像里的 python3 只服务于 python 版的 mdio-scan 守护；那个守护已经整段删除，
-#   PHY 档位改由内核 .config_init 写。这里继续留着 python3 是因为 CWNAS 这类
-#   NAS 面板的依赖脚本普遍要 python3，删掉容易装不上。
-#   真要彻底去掉：把上面 PKGS 第一行的 python3 删掉即可，与网口无关。
+# python3：与网口无关（第八十二轮）。
+#   网口完全由 DTB + realtek.c 完成，rootfs 里没有 mdio-scan、也不写任何 PHY 寄存器，
+#   所以 python3 不是网口依赖。保留它只有一个原因：CWNAS 这类 NAS 面板的脚本要 python3。
+#   要瘦身可以直接从 PKGS 里删 python3，网口不受影响。
 
 # 第七十五轮：不再装 rsyslog 与 bash-completion。
 #   rsyslog：与 journald 功能完全重复，常驻约 10MB RSS，还额外往 eMMC 双写一份。
@@ -468,37 +467,46 @@ blacklist arc_emac
 EMACMOD
 
 cat > /etc/emac-net.conf << 'EMACCONF'
-# Runtime parameters for emac-net.service.
-# Apply changes with: systemctl restart emac-net   (no kernel rebuild needed)
+# emac-net.service 的运行参数。改完 systemctl restart emac-net 就生效，不用重编内核。
 #
-# Round 79: all PHY hardware setup moved into the kernel, so this file only
-# deals with addressing.
-#   PHY timing (RMSR = Page7 Reg0x10 = 0x1F4A, RMII slave + rx_offset 4)
-#     -> kernel drivers/net/phy/realtek.c, rtl8201f_rmii_config_init(),
-#        driven by the DTS properties realtek,rmii-slave / realtek,rmii-rx-offset
-#   MAC address -> DTS local-mac-address
-# Nothing here touches PHY registers, and no python or mdio-scan is involved.
+# 网口现在是标准的「DTB + 驱动」方式：
+#   * DTS 里 phy0 带 realtek,rmii-slave / realtek,rmii-rx-offset，&emac 带
+#     local-mac-address；内核 realtek.c 在每次 ip link up（.config_aneg）先 BMCR
+#     复位、再写 RMSR=0x1F4A；RMII 时钟方向与采样相位全部由 DTB 决定。
+#   * 这个守护不碰任何 PHY 寄存器，不装 python，只做三件事：
+#     modprobe -> 把 eth0 拉起来 -> 配 IP/DNS，并在长断链后重启一次链路。
+#     重启链路是安全的：下次 up 时驱动会自己复位 + 重写。
 DHCP_TRY=1
 STATIC_IP=192.168.0.88
 STATIC_MASK=24
 STATIC_GW=192.168.0.254
 DNS1=223.5.5.5
 DNS2=223.6.6.6
-# Poll period. Only carrier is checked; no ping probe, no link down/up.
-# A down/up reopens EMAC and resets the PHY, which can push RMSR back to the
-# power-on default 0x0FFA - the state that loses 50% of 62B frames and 85% of
-# 1518B frames on this board.
+
+# 开机等 carrier 的上限（秒）。本板实测 30s 上下才 Link Up（历史镜像 38.5s），
+# 给到 45s。别在这里过早 down/up：那会把还在自协商的 PHY 打断。
+BOOT_WAIT=45
+
+# 运行期链路连续断开多久才动手（秒）。小于这个数只记日志：
+# 拔插网线、对端重启都会短暂掉链，一掉就 down/up 会打断 ANEG。
+DOWN_RECOVER_SEC=60
+
+# 轮询周期。前 60 秒（TICK<=30）用 2 秒粒度，把"carrier 0->1"这个时刻抓准；
+# 之后 30 秒一轮，只读一次 sysfs（read 是内建命令，零 fork）。
 LOOP_SEC=30
 EMACCONF
 
 cat > /usr/local/sbin/emac-netd.sh << 'EMACD'
 #!/bin/sh
-# 网口(RTL8201FN) 常驻守护：modprobe / 拉起链路 / 配 IP / 配 DNS
+# 网口(RTL8201FN) 常驻守护：modprobe / 拉起链路 / 配 IP / 配 DNS / 长断链重启
 #
-# 第七十九轮：职责收缩到"把网络起起来"，不再"调硬件"。
-#   PHY 档位与 MAC 都由内核在 probe / .config_init 阶段按 DTS 写好，
-#   这里一行都不碰 PHY 寄存器、不改 MAC、不做 ping 探测、不 down 链路，
-#   因此不再依赖 python3 与 mdio-scan。
+# 第八十二轮：收敛成普通盒子的做法 —— DTB 声明 + 驱动执行。
+#   本脚本不再读写任何 PHY 寄存器，也不需要 python3 / mdio-scan：
+#     * RMII 主从、RX 采样相位 = DTS 的两个 realtek,rmii-* 属性；
+#     * 写入时机 = realtek.c 的 .config_aneg（每次 ip link up，EMAC 时钟已输出），
+#       且写之前先 BMCR 复位，所以每次 down/up 都是一次干净的重配；
+#     * 掉链、warm reboot 继承坏状态，都由驱动那条路径自愈。
+#   这里只负责"系统层面"的事：模块、链路、地址、DNS，以及卡死时重启一次链路。
 CFG=/etc/emac-net.conf
 [ -f "$CFG" ] && . "$CFG"
 : "${DHCP_TRY:=1}"
@@ -507,6 +515,8 @@ CFG=/etc/emac-net.conf
 : "${STATIC_GW:=192.168.0.254}"
 : "${DNS1:=223.5.5.5}"
 : "${DNS2:=223.6.6.6}"
+: "${BOOT_WAIT:=45}"
+: "${DOWN_RECOVER_SEC:=60}"
 : "${LOOP_SEC:=30}"
 
 IPCMD=/usr/sbin/ip
@@ -526,6 +536,25 @@ wait_eth0() {
 load_mod() {
   log "modprobe emac_rockchip"
   modprobe emac_rockchip 2>/dev/null || modprobe arc_emac 2>/dev/null || true
+}
+
+link_cycle() {
+  # 只做链路层面的事：down 之后 up，驱动会在下一次 ip link up 里
+  # 先 BMCR 复位、再按 DTB 重写 RMSR，不需要用户态关心寄存器。
+  $IPCMD link set eth0 down 2>/dev/null || true
+  sleep 2
+  $IPCMD link set eth0 up 2>/dev/null || true
+}
+
+wait_carrier() {
+  _lim=${1:-15}
+  w=0
+  while [ $w -lt "$_lim" ]; do
+    _c=""; read -r _c < /sys/class/net/eth0/carrier 2>/dev/null || _c=""
+    [ "$_c" = "1" ] && return 0
+    w=$((w+1)); sleep 1
+  done
+  return 1
 }
 
 fix_dns() {
@@ -549,8 +578,10 @@ fix_dns() {
 
 DHCP_LOG=/tmp/dhclient-run.log
 
+dhcp_reason() { tail -3 "$DHCP_LOG" 2>/dev/null | tr '\n' ' '; }
+
 dhcp_run() {
-  # 用法：dhcp_run <最多等几秒>
+  # 用法：dhcp_run <最多等几秒>；返回 dhclient 退出码，124 表示被我们掐掉
   # ISC dhclient 4.4.1 没有 -t（那是 dhcpcd 的参数），加了会 "Unknown command: -t"
   # 立刻退 1、一个包都不发。只能用 -1 加 shell 计时兜底。
   rm -f "$DHCP_LOG"
@@ -570,52 +601,31 @@ dhcp_run() {
   return $?
 }
 
-dhcp_reason() {
-  if [ -s "$DHCP_LOG" ]; then
-    tail -2 "$DHCP_LOG" | tr '\n' ' '
-  else
-    echo "无输出(可能是 exec 失败)"
-  fi
-}
-
-wait_carrier() {
-  w=0
-  _lim=${1:-15}
-  while [ $w -lt $_lim ]; do
-    _c=""; read -r _c < /sys/class/net/eth0/carrier 2>/dev/null || _c=""
-    [ "$_c" = "1" ] && return 0
-    w=$((w+1)); sleep 1
-  done
-  return 1
-}
-
 try_dhcp() {
-  wait_carrier || { log "carrier still 0, skip dhclient"; return 1; }
+  wait_carrier 15 || { log "carrier 一直不是 1，跳过 dhclient"; return 1; }
   sleep 3
   mkdir -p /var/lib/dhcp 2>/dev/null || true
-  log "dhclient start"
+  log "dhclient 尝试"
   if dhcp_run 15 && has_ip; then
     DHCP_OK=1
-    log "DHCP ok: $($IPCMD -4 -br addr show eth0 2>/dev/null)"
+    log "DHCP 成功: $($IPCMD -4 -br addr show eth0 2>/dev/null)"
     return 0
   fi
-  log "dhclient failed: $(dhcp_reason)"
+  log "dhclient 失败: $(dhcp_reason)"
   return 1
 }
 
 ensure_ip() {
-  has_ip && return 0
-  if [ "$DHCP_TRY" = "1" ] && [ $DHCP_FAIL -lt 2 ] && [ -x /usr/sbin/dhclient ]; then
-    # 一轮里给两次机会，中间隔 5 秒；两次都败才回落静态，避免开机被拖太久
-    if try_dhcp; then DHCP_FAIL=0; return 0; fi
-    DHCP_FAIL=$((DHCP_FAIL+1))
+  DHCP_FAIL=0
+  if [ "${DHCP_TRY:-1}" = "1" ]; then
+    try_dhcp && return 0
     sleep 5
     if try_dhcp; then DHCP_FAIL=0; return 0; fi
     DHCP_FAIL=$((DHCP_FAIL+1))
-    log "dhclient failed $DHCP_FAIL/2"
+    log "dhclient 连续失败（$DHCP_FAIL/2）"
   fi
   has_ip && return 0
-  log "fallback static $STATIC_IP/$STATIC_MASK gw $STATIC_GW"
+  log "回落静态 $STATIC_IP/$STATIC_MASK 网关 $STATIC_GW"
   $IPCMD -4 addr add "$STATIC_IP/$STATIC_MASK" dev eth0 2>/dev/null || true
   $IPCMD -4 route replace default via "$STATIC_GW" dev eth0 2>/dev/null || true
   has_ip
@@ -626,53 +636,27 @@ pkill -f "dhclient.*eth0" 2>/dev/null || true
 
 [ -d /sys/class/net/eth0 ] || { load_mod; wait_eth0; }
 
-# 只 up，不 down（开机这第一次）。DTS 已经给了正确的 MAC，内核已经给了正确的 PHY 档位。
+# 拉起链路。DTB 里 local-mac-address 由驱动在 register_netdev 时生效，
+# 这里不碰 MAC，也不碰 PHY 寄存器。
 $IPCMD link set eth0 up 2>/dev/null || true
 
-# 第七十九轮补：先把 carrier 等到 1 再进主循环。
-#   实机时间线（ttl-74）：8.0s modprobe、8.2s 内核写 RMSR、8.4s carrier=0，
-#   而我们第一轮就在 8.4s 查了 carrier，查完直接 sleep 30 —— 等醒来已经 38.5s，
-#   DHCP 到 42.6s 才拿到地址。用户开机就看 ip a，自然以为 DHCP 失败。
-#   这里用 1 秒粒度最多等 20 秒，正常情况下 10 秒内就能开始 DHCP。
-wait_carrier 20 >/dev/null 2>&1 || true
-
-# ============================================================================
-# 第八十轮（回归修复）：RMSR 的写入时机，交给内核按 rmii_mode 决定。
-#
-# 实机三次对照（决定了这个方案）：
-#   1) 老镜像 = 内核不碰 RMSR，守护在 ip link up 之后用 mdio-scan 写 0x1F4A -> 通
-#   2) 新镜像只在 .config_init（probe 8.2s）写 -> 灯全灭、无链路、冷启动也不恢复
-#   3) 新镜像在 8.211 / 8.402 / 29.580 / 42.667 / 55.760 连写 5 次 0x1f4a -> 还是无链路
-#   => 只要在 EMAC 使能（arc_emac_open 置 R_CTRL.EN_MASK）之前写过一次，
-#      PHY 的 RMII 侧就锁死在坏状态，之后重写同一个值救不回来。
-#
-# 内核现在的默认策略（/sys/module/realtek/parameters/rmii_mode = 7）：
-#   只在 probe 写一次 0x1F4A，之后任何钩子都不再碰 RMSR —— 这就是 ttl-74
-#   那份能通的镜像的形状。能通的那版和失败的那版，PHY 侧唯一差别就是
-#   "多写了一次"（ttl-76 在 ANEG 进行中又写了一遍，要切 page select 0x1F）。
-#
-# 守护这边只做一件事：万一链路没起来，补一次 down/up。
-#   注意不能一发现 carrier=0 就 down/up —— 各家模式下写寄存器那一瞬间链路
-#   会掉约 2~3 秒，抢在那一刻动手会和内核打架。所以先等 8 秒确认它真没回来。
-# ============================================================================
-if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" != "1" ]; then
-  sleep 8
-  if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" != "1" ]; then
-    log "no link after up, one settle retry"
-    $IPCMD link set eth0 down 2>/dev/null || true
-    sleep 1
-    $IPCMD link set eth0 up 2>/dev/null || true
-    wait_carrier 15 >/dev/null 2>&1 || true
-  fi
+# 开机首轮：安静等 carrier（本板 30s 上下才 Link Up，给到 BOOT_WAIT）。
+# 等不到才重启一次链路 —— 重启后驱动会复位 PHY 并按 DTB 重写，是安全的自愈。
+if ! wait_carrier "$BOOT_WAIT"; then
+  log "开机 ${BOOT_WAIT}s 仍无 carrier，重启一次链路"
+  link_cycle
+  wait_carrier 25 >/dev/null 2>&1 || true
 fi
 
 DHCP_FAIL=0
 DHCP_OK=0
-DOWN_CNT=0
+DOWN_SEC=0
+RECOVER_AT=$DOWN_RECOVER_SEC
 TICK=0
 
 while :; do
   TICK=$((TICK+1))
+  if [ $TICK -le 30 ]; then _iv=2; else _iv=$LOOP_SEC; fi
 
   if [ ! -d /sys/class/net/eth0 ]; then
     load_mod
@@ -684,41 +668,41 @@ while :; do
   read -r C < /sys/class/net/eth0/carrier 2>/dev/null || C=""
 
   if [ "$C" = "1" ]; then
-    if [ $DOWN_CNT -gt 0 ]; then
-      log "link up"
-      DOWN_CNT=0
-    fi
+    DOWN_SEC=0
+    RECOVER_AT=$DOWN_RECOVER_SEC
     if ! has_ip; then
-      log "no IPv4 on eth0, configuring"
+      log "eth0 没有 IPv4，开始配置"
       ensure_ip
-      fix_dns
+      fix_dns          # 刚配完立刻写 DNS，别等下一轮
     fi
     # 租约续期。dhclient -1 拿完就退，不常驻，所以隔一段时间主动续一次；
     # 续期失败不动已配好的地址。40 轮 x 30 秒 = 20 分钟，远小于租约一半。
     if [ "$DHCP_OK" = "1" ] && [ $((TICK % 40)) -eq 0 ]; then
       if dhcp_run 15; then
-        log "DHCP lease renewed"
+        log "DHCP 租约已续期"
       else
-        log "DHCP renew failed, address kept: $(dhcp_reason)"
+        log "DHCP 续期失败（地址保留）: $(dhcp_reason)"
       fi
     fi
   else
-    DOWN_CNT=$((DOWN_CNT+1))
-    if [ $((DOWN_CNT % 3)) -eq 1 ]; then
-      log "carrier=${C:-?} (down x$DOWN_CNT)"
+    DOWN_SEC=$((DOWN_SEC + _iv))
+    # 每 30 秒记一条，别每轮刷 dmesg
+    if [ $((DOWN_SEC % 30)) -lt "$_iv" ]; then
+      log "carrier=${C:-?}（已断开 ${DOWN_SEC}s）"
     fi
-    # 运行期链路断了（拔线 / 对端关电 / 网线接触不良）。只补一次 up，不 down：
-    # 这一条只针对"开机之后才断"的情况，开机首轮的重试已经在上面单独做过了。
-    $IPCMD link set eth0 up 2>/dev/null || true
+    # 动手间隔递减（60s → 120 → 240 → 480 → 600 封顶）：
+    # 网线拔着的时候频繁重启链路没有意义，只会刷 dmesg。
+    if [ "$DOWN_SEC" -ge "$RECOVER_AT" ]; then
+      log "链路持续断开 ${DOWN_SEC}s（阈值 ${RECOVER_AT}s），重启 eth0（驱动会重写 PHY）"
+      link_cycle
+      wait_carrier 25 >/dev/null 2>&1 || true
+      DOWN_SEC=0
+      RECOVER_AT=$((RECOVER_AT * 2))
+      [ "$RECOVER_AT" -gt 600 ] && RECOVER_AT=600
+    fi
   fi
 
-  # 开机前 20 轮用 2 秒间隔，把"carrier 从 0 变 1"这个时刻抓准。
-  # 否则这个瞬间会掉进 30 秒的空档里，续一次地址就要多等半分钟。
-  if [ $TICK -le 20 ]; then
-    sleep 2
-  else
-    sleep "$LOOP_SEC"
-  fi
+  sleep "$_iv"
 done
 EMACD
 chmod 755 /usr/local/sbin/emac-netd.sh
@@ -866,8 +850,11 @@ iptables --version 2>/dev/null | grep -q legacy || { echo "❌ iptables 非 lega
 systemctl is-enabled firstboot-password.service >/dev/null 2>&1 || { echo "❌ 服务未启用"; exit 1; }
 echo "✅ 审计通过"
 
-# ---------- mdio-scan 已从镜像移除（第七十九轮） ----------
-# 网口的 PHY 档位现在由内核在 .config_init 里写（参数来自 DTS），运行时不需要
-# 任何工具去 bit-bang MDIO，所以 /usr/local/bin/mdio-scan 不再打进 rootfs。
-# 排查工具本身仍保留在仓库 tools/mdio_scan.py，换板子/量 MDIO 引脚时单独拷进去用，
-# 不要再用它做运行时调参：驱动持有 MDIO 总线时直写 /dev/mem 会和驱动抢总线。
+# ---------- 网口不再需要用户态 PHY 工具（第八十二轮） ----------
+# 第八十一轮曾在镜像里放一份 mdio-scan 做兜底；这一轮收敛成「DTB + 驱动」，
+# RMSR 的写入完全由 realtek.c 在 .config_aneg 里完成，用户态一个寄存器都不碰。
+# 所以 /usr/local/bin/mdio-scan 不再打进 rootfs，python3 也不再是网口依赖
+# （仍保留在 PKGS 里，是因为 CWNAS 这类 NAS 面板的脚本需要它）。
+# 排查用的原始工具还在仓库 tools/mdio_scan.py，需要时单独拷进设备即可，
+# 但不要做成开机脚本：驱动持有 MDIO 总线时直写 /dev/mem 会和驱动抢同一组寄存器。
+echo "✅ 网口为 DTB + 驱动方式（rootfs 不含 mdio-scan）"

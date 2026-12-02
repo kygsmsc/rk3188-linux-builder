@@ -178,8 +178,9 @@
 		 *   把 PHY 切成“从属”（bit12=1，收 MAC 的时钟）后漂移消失，
 		 *   再把 rx_offset 从默认 15 挪到 4，落在实测稳定窗口（2~6 都行）。
 		 *
-		 * 这两个属性由 patch/apply_realtek_rmii.py 注入的
-		 * rtl8201f_rmii_config_init() 翻译成 phy_write_paged(page 7, 0x10)。
+		 * 这两个属性由 kernel/patches/apply_realtek_rmii.py 注入的驱动代码
+		 * 翻译成 phy_write_paged(page 7, 0x10) = 0x1F4A。写入时机在
+		 * .config_aneg（每次 ip link up，EMAC 时钟已输出），probe 阶段不写。
 		 * 不加属性的板子（PHY 主控设计的）行为完全不变。
 		 */
 		phy0: ethernet-phy@0 {

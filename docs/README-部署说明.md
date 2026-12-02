@@ -2909,3 +2909,129 @@ free -m
 **四核只起一核（`maxcpus=1`）是"卡"的主因，电压锁死 1.1V 是第二层天花板，
 两个都拆掉，governor 改 performance，再用 zram 兜住 1GB 内存——
 这次不是"省"，是把这台机器本来就有的算力全放出来。**
+
+---
+
+# 第八十一轮：网口回归修复（灯全灭 / DHCP 拿不到地址）
+
+## 症状
+
+`rk3188-linux-builder-main` 编出来的镜像刷进去后：RJ45 指示灯不亮、`carrier=0`、
+`BMSR` 里没有 link、`dhclient` 一个包都发不出去、强制 `100baseTx-FD/10baseT` 也没用。
+同一块板子刷 `rk3188-linux-fix` 那份（ttl-74 血统）是通的。
+
+## 根因一：PHY 在"没有 REF_CLK"的时刻被写了 bit12=1（内核侧）
+
+`RMSR`（Page7 Reg0x10）的 `bit12=1` 意思是"PHY 从 MAC 收 50MHz REF_CLK"。
+这块板子的 MAC 侧时钟由 `arc_emac_open()` 置 `R_CTRL.EN_MASK` 之后才输出，
+而 `.config_init` 挂在 `phy_probe()` / `phy_init_hw()` 上，发生在 `arc_emac_open()` **之前**。
+
+于是：probe 时把 PHY 切成"从属"，PHY 就进入"等一个还不存在的时钟"的状态，
+RMII 接收侧锁死。之后 MAC 时钟起来了、即使把同一个 `0x1F4A` 再写十遍，
+链路也不回来 —— 第七十九、八十轮的 5 次写入全部读回 `0x1f4a`，依然灯灭。
+只有 **BMCR bit15 软复位**能把 PHY 从这个状态里解出来。
+
+而 `reboot` 不掉 3.3V，PHY 的 page7 内容跨软重启存活，所以"一次写歪就永远坏"。
+
+**为什么 ttl-74 那份是通的？** 它的内核同样在 probe 写了一次，但那份 rootfs 里
+`emac-netd.sh` 还有 `phy_tune()`：每轮用 `mdio-scan` 读回 RMSR，不是 `0x1F4A` 就补写。
+真正生效的那次写入发生在 `ip link up` **之后**，是用户态写的。第七十九轮把这段删掉，
+等于删掉了唯一起作用的那次写入，只留下有害的那次。
+
+## 根因二：守护脚本在 28 秒时把还在自协商的链路按下去（rootfs 侧）
+
+第八十轮的守护逻辑：`ip link up` → 等 20s → 再等 8s → 还没有 carrier 就
+`ip link down` + `up`。而本板实测 carrier 要 **30s 上下**才起来（ttl-74 是 38.5s）。
+等于每次冷启动都必然触发一次"把正在协商的链路打断"，而当时内核 `rmii_mode=7`
+只在 probe 写过一次、没有第二次机会。
+
+## 修法
+
+| 侧 | 改动 | 一句话理由 |
+|---|---|---|
+| 内核 | 默认 `rmii_mode=4`：`.config_init` 一个字都不写；`.config_aneg`（每次 `ip link up`，EMAC 已使能）先 BMCR 复位、再写 `0x1F4A` | 把写入挪到"时钟已经出来"之后，并用复位清掉继承的坏状态 |
+| 内核 | `.read_status` 只做看门狗：链路 25s 不回来就重新武装 + 再写一次；**删除"回退 0x0FFA"** | `0x0FFA` 是 50%~85% 丢包的坏档位，回退等于自废网口 |
+| rootfs | 恢复 `mdio-scan` 与 `phy_tune()`/`phy_force()`（`PHY_FALLBACK=1`） | 内核写成功时读回即返回、零成本；没写成时兜住 |
+| rootfs | 开机等 carrier 改 `BOOT_WAIT=45s`，删掉"8 秒就 down/up"；运行期只在连续断链 `DOWN_RECOVER_SEC=60s` 后动手，且动手前先复位+重写 | 别打断自协商；动手时保证不会停在坏档位 |
+| rootfs | 恢复 `set_mac` 兜底（`MAC_ADDR`），DTS 生效时直接返回 | 防 DTB 换掉后 MAC 变成随机地址 |
+| CI | 守卫改成默认值 4 + "probe 不写"分支 + rootfs 三项兜底件检查 | 缺一个就编译失败，不产出"只有一条路"的镜像 |
+
+## 刷机后怎么确认
+
+```sh
+dmesg | grep -E "RTL8201F (RMSR|rmii)"
+# 期望两行，顺序如下：
+#   RTL8201F rmii: mode 4, deferred until EMAC is up
+#   RTL8201F RMSR -> 0x1f4a (config_aneg (EMAC up))
+
+cat /sys/class/net/eth0/{carrier,speed,duplex}
+ip -4 -br addr show eth0
+ping -c 100 -i 0.05 -q 192.168.0.254
+```
+
+## 不想刷机、在设备上快速 A/B
+
+```sh
+cat /sys/module/realtek/parameters/rmii_mode
+echo 4 > /sys/module/realtek/parameters/rmii_mode     # 默认：aneg 时先复位再写
+echo 5 > /sys/module/realtek/parameters/rmii_mode     # 晚 8 秒（最接近老用户态）
+ip link set eth0 down && sleep 1 && ip link set eth0 up
+sleep 40; cat /sys/class/net/eth0/carrier; dmesg | tail -20
+```
+
+如果某个模式还不起链路，先 `mdio-scan set 0 0x00 0x8000`（BMCR 复位）再试 —— 这能证明
+"PHY 是被上一个坏状态锁住了"，而不是新值本身不对。
+
+---
+
+# 第八十二轮：网口收敛为标准「DTB + 驱动」
+
+## 为什么改
+
+第八十一轮为了保险，在内核写 RMSR 之外又保留了用户态兜底（镜像里的 `mdio-scan`
++ `emac-netd.sh` 的 `phy_tune()` / `phy_force()`）。功能上是通的，但形态不像普通盒子：
+rootfs 要带 python3、27KB base64 工具，还要在驱动持有 mdio-gpio 的时候直写 `/dev/mem` 抢总线。
+这一轮把这层拿掉，只留「DTS 属性 + `realtek.c`」一条路。
+
+## 拿掉兜底之后，原来靠它兜的两件事谁来兜
+
+| 原兜底的职责 | 现在由谁承担 |
+|---|---|
+| EMAC 起来之后再写一次 RMSR | `.config_aneg`：每次 `ip link up`（`phy_start_aneg()`）都跑，此刻 `R_CTRL.EN_MASK` 已置位、50MHz 已输出 |
+| 被 PHY 复位冲回 `0x0FFA` 后补写 | 同上（每次 up 必写一次）+ `.read_status` 看门狗（链路一直不起来时 25s 起翻倍重写，600s 封顶） |
+| warm reboot 继承坏状态 | `.config_aneg` 里写之前先 BMCR 复位，每次 up 都从干净状态开始 |
+| 固定 MAC | DTS 的 `local-mac-address`（`of_get_ethdev_address()` 唯一来源），`build.yml` 的 `eth_mac` 输入负责逐台替换 |
+
+## 改动清单
+
+| 文件 | 改动 |
+|---|---|
+| `kernel/patches/apply_realtek_rmii.py` | 重写为单一正确路径：默认 `rmii_mode=0`（每次 aneg 先复位再写）；`.config_init` 只打日志；`.read_status` 看门狗退避 25→600s；只留 0/1/2 三个模式做现场 A/B |
+| `rootfs/rootfs_inner.sh` | 删掉 `mdio-scan` 安装块、`PHY_FALLBACK`、`phy_tune()`/`phy_force()`、`set_mac()`/`MAC_ADDR`；`emac-netd.sh` 只做 modprobe / 拉起 eth0 / IP / DNS / 长断链重启；python3 注释改为「与网口无关」 |
+| `.github/workflows/build.yml` | 守卫改为：`rmii_mode` 存在、probe 不写、`config_aneg` 里有 BMCR 复位；rootfs 反向守卫：出现 `MDIOSCAN_B64` / `phy_tune` / `phy_force` / `PHY_FALLBACK` 就让 CI 失败 |
+| `kernel/dts/rk3188-adesk-std.dts` | 只改注释：写明写入时机在 `.config_aneg` |
+| `README.md` / `docs/00-网口速查.md` / `docs/README-内核固化方案.md` / `docs/文件归位清单.md` | 统一改为「DTB + 驱动」叙述，删掉兜底相关内容 |
+
+## 刷机后的期望输出
+
+```sh
+dmesg | grep RTL8201F
+#  RTL8201F rmii: DT opt-in, RMSR deferred until EMAC is up (mode 0)   ← probe 不写
+#  RTL8201F RMSR -> 0x1f4a (config_aneg (EMAC up))                     ← up 之后写
+
+cat /sys/class/net/eth0/{carrier,speed,duplex}    # 1 / 100 / full
+ls /usr/local/bin/mdio-scan                       # 应该不存在
+```
+
+若 `dmesg` 里出现 `no realtek,rmii-slave, straps kept`，说明 DTB 没带上那两个属性
+（`build.yml` 在 `rockchip/${BOARD}.dtb` 之后可以用 `dtc -I dtb -O dts` 反查确认）。
+
+## 现场 A/B（仍然不需要 python）
+
+```sh
+echo 1 > /sys/module/realtek/parameters/rmii_mode   # 只写不复位
+echo 2 > /sys/module/realtek/parameters/rmii_mode   # up 之后约 8s 再写
+ip link set eth0 down && sleep 1 && ip link set eth0 up
+```
+
+三个值都只改「什么时候写」，写的内容永远是 DTS 决定的 `0x1F4A`。

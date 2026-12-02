@@ -2,6 +2,26 @@
 
 > 结论先说：**纯改 DTS 做不到，但「DTS 属性 + 十几行 realtek.c」可以。**
 > 本文是那种做法的完整代码与注意事项。**现有守护方案不需要马上换掉**（见文末「共存」）。
+>
+> ---
+>
+> **第八十二轮定案（先看这段，再看 §3 的代码）**
+>
+> 网口现在是标准做法：**DTB 声明 + 驱动执行，rootfs 完全不碰 PHY。**
+> 镜像里没有 `mdio-scan`、没有 `phy_tune`、不需要 python3（`emac-netd.sh` 只做
+> modprobe / 拉起 eth0 / IP / DNS / 长断链重启）。
+>
+> 实现（`kernel/patches/apply_realtek_rmii.py`，默认 `rmii_mode=0`）：
+> - `.config_init`（probe 8.2s）**一个字都不写** —— 此刻 MAC 的 50MHz 还没输出，
+>   写 `bit12=1` 会把 PHY 的 RMII 接收侧锁死（第七十九/八十轮实机：5 次写入全部
+>   读回 `0x1f4a`，灯全灭、无链路，加重写也救不回，只有 BMCR 复位能解）；
+> - `.config_aneg`（每次 `ip link up`，EMAC 已使能）**先 BMCR 复位，再写 `0x1F4A`**；
+> - `.read_status` 只做看门狗：链路一直不起来就再写一次（25s 起翻倍、600s 封顶），
+>   绝不回退 `0x0FFA`。
+>
+> §3 的代码（在 `.config_init` 里写）只保留作原理参考，**以脚本为准**。
+> §7「共存」是第八十一轮的历史建议，第八十二轮已不采用：驱动的
+> `.config_aneg` 每次 up 都复位+重写，已经覆盖了原用户态兜底的职责。
 
 ## 0. 为什么纯 DTS 不行
 
@@ -135,18 +155,29 @@ static int rtl8201f_rmii_config_init(struct phy_device *phydev)
 1. mdio-gpio 总线 probe 时扫到 phy0 → 早期执行一次
 2. emac 模块加载（9.26s，udev 延迟）后再 `phy_init_hw` → 再执行一次
 
-第 1 次执行时 MAC 侧 `sclk_macref` 可能还没开，PHY 处于「无时钟」状态——RMII 规范要求
-REF_CLK 持续，但短时缺失只是不工作，不会损坏。第 2 次正好在 MAC 时钟就绪后重写一遍。
-**两次都不落在第 8 轮那个 4~6s 的 systemd 死锁窗口里**，所以不会回到早期卡死。
+~~第 1 次执行时 MAC 侧 `sclk_macref` 可能还没开……短时缺失只是不工作，不会损坏。~~
+
+**上面这句是错的，第八十一轮已用实机推翻。** 第 1 次（probe 8.2s）执行时 MAC 时钟
+确实还没输出，而 RMII 下把 PHY 切到"从属"（bit12=1）之后，PHY 会一直等一个不存在的
+REF_CLK，RMII 接收侧就此锁死：之后 MAC 时钟起来了、第 2 次把同一个值重写进去，
+链路也不会回来（第七十九/八十轮的 5 次写入全部 `0x1f4a`，依然无链路）。
+也就是说 PHY 不是"没配置"，而是"被配置进了坏状态"，只有 BMCR bit15 软复位能解。
+
+因此 **.config_init 阶段不能写**，写入必须发生在 EMAC 使能之后（`.config_aneg`），
+且写之前先复位。这两条正是 `rmii_mode=4` 的内容。
+
+（顺带说明：`.config_init` 确实落在第 8 轮那个 4~6s 的 systemd 死锁窗口之外，
+"不卡 PID1"这点仍然成立，问题只在 PHY 侧。）
 
 ## 6. 三种方案对比
 
 | | 现状：python3 + mdio-scan 守护 | 本方案：DTS + realtek.c | 纯 DTS |
 |---|---|---|---|
 | 要重编内核 | 否 | **是** | 否 |
-| rootfs 里要 python3 | **是**（27KB base64 + 解释器） | 否 | 否 |
-| 生效时刻 | 开机 ~31s（模块+3 次重试） | 内核 probe 即生效 | — |
-| PHY 复位后自动恢复 | **是**（每 20s 核对） | 仅 probe/config_init 时 | — |
+| rootfs 里要 python3 | **是**（27KB base64 + 解释器） | 否（第八十二轮已删） | 否 |
+| 生效时刻 | 开机 ~31s（模块+3 次重试） | 每次 `ip link up`（EMAC 已使能） | — |
+| PHY 复位后自动恢复 | **是**（每 20s 核对） | **是**（`.config_aneg` + `.read_status` 看门狗） | — |
+| probe 阶段写 PHY | 不写 | **不写**（写就锁死，见第八十一轮） | — |
 | 同款板子照抄 | 刷 rootfs 即得 | 改 DTS 两行 + 打补丁 | — |
 | 能不能做到 | 已验收 | 可行，需验证 | **不行** |
 
@@ -154,15 +185,18 @@ REF_CLK 持续，但短时缺失只是不工作，不会损坏。第 2 次正好
 （重新上电 / BMCR bit15 软复位）后才回 0x0FFA；`phy_init_hw` 是被触发时才调用，不是周期性的。
 所以最稳的组合是**两个都要**。
 
-## 7. 共存：换了内核方案也别删守护
+## 7. 共存（历史记录，第八十二轮已不采用）
 
-守护里的 `phy_tune()` 第一步就是 `mdio-scan rd 0 0x10`，读回发现已经是 `0x1F4A` 就
-`PHY_TUNED=1; return 0`，**一个寄存器都不写，零成本**。
+第八十一轮曾把 `mdio-scan` / `phy_tune()` 留在镜像里做兜底，理由是"内核写成功时它读回
+即返回、零成本"。第八十二轮按"普通盒子"的形态把它整段去掉了，依据是：
 
-所以顺序建议：
-1. 先按本文改内核 + DTS，刷上去看 `dmesg | grep RTL8201F` 有没有 `RMSR -> 0x1f4a`
-2. 确认后，`rootfs_inner.sh` 里**保留**守护与 mdio-scan 不动，把它降级为兜底
-3. 想彻底瘦身（去掉 python3）要等第 2 步稳定跑过几轮冷启动再说
+- 原兜底真正做的事只有两件——**在 EMAC 起来之后写一次**、**被复位后补写**；
+- 这两件事现在都由 `.config_aneg` 覆盖：它每次 `ip link up` 都跑，且先复位再写；
+  掉链由 `.read_status` 看门狗补，最长 600s 一次；
+- 保留用户态工具反而引入竞态（驱动持有 mdio-gpio 时直写 `/dev/mem` 抢总线）。
+
+所以现在只有一条路径，出问题就看 `dmesg | grep RTL8201F`，跟普通盒子一样。
+`tools/mdio_scan.py` 仍留在仓库里，仅作离线排查。
 
 ## 8. 已经接进 build.yml（第七十四轮已落地）
 
@@ -200,5 +234,6 @@ grep -A3 "PHY_ID_MATCH_EXACT(0x001cc816)" drivers/net/phy/realtek.c \
 而且内核里已经有 `realtek,aldps-enable` 这个先例。** 代价是重编内核；收益是甩掉 python3
 和 27KB base64、开机更早通网。
 
-第七十四轮已经按本文落地：DTS 加两个属性、`apply_realtek_rmii.py` 注入驱动、
-`build.yml` 加调用与自检，守护保留作兜底。下一次编译出来的 `boot.img` 即可验收。
+第七十四轮已按本文落地，第八十二轮把写入时机修正为 `.config_aneg`（先复位再写）并清掉
+用户态兜底：DTS 加两个属性、`apply_realtek_rmii.py` 注入驱动、`build.yml` 加调用与自检。
+下一次编译出来的 `boot.img` 即可验收。
