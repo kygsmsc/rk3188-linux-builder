@@ -2334,6 +2334,10 @@ phy0: ethernet-phy@0 {
 
 **第二层：内核 realtek.c 把它翻译成寄存器写**
 
+> 下面这段是**历史记录**（第七十四轮的形状，用 python 注入、带复位、调 `phy_write_paged`）。
+> 第八十五轮起改为 `kernel/patches/0001-*.patch` + `patch -p1`，内容也改成
+> “probe 写一次 / up 按需补写 / 不复位”。看当前实现请直接看补丁文件。
+
 `patch/apply_realtek_rmii.py` 在编译前给 v6.12 的 `realtek.c` 注入：
 
 ```c
@@ -3168,3 +3172,52 @@ ip link set eth0 down && sleep 1 && ip link set eth0 up
 | 3 | 0 + up 写前 BMCR 复位（第八十二轮形状，已知会死，保留作反证） |
 
 **刷完请拔 DC 电源冷启动 10 秒再上电**（`reboot` 不掉 3.3V，PHY 的 latch 状态会跨软重启存活）。
+
+### 第八十三轮（收尾）：默认改回 mode 1
+
+实机 one loop 证据：`ip link set eth0 down/up` 后 dmesg 出现
+
+```
+eth0: Link is Down
+RTL8201F RMSR drifted to 0x0ffa (want 0x1f4a, t=1s), mode 0 leaves it alone
+RTL8201F link up: 100 Mbps full duplex, RMSR=0x0ffa
+```
+
+即：PHY 在 ifdown 时被复位并按 strap 重装，page7 的 `0x1f4a` 丢了；链路仍然起得来
+（所以 `carrier=1`、`Link detected: yes` 看着一切正常），但采样点退回 15，错帧多。
+
+因此默认 `rmii_mode` 从 0 改为 **1**：probe 写一次 + 每次 up 读回不对补写一次，仍不做任何复位。
+`rmii_mode=0` 保留给"只冷启动、不 ifdown"的场景；2/3 不变。
+
+### 第八十四轮（更正）：第八十二版其实能用，灯全灭是链路伙伴卡住
+
+实测：`第82轮-dtb+驱动` 那一版**可以正常上网**。此前"灯全灭、只有 MAC 没有 IP"的场景，
+换网线、换路由器网口后恢复；换回原网线/原网口又不通；**重启路由器后正常**。
+
+因此更正两条早先结论：
+
+1. "BMCR 软复位是元凶"**不成立**（未证实）——第 82 版带着复位也能用；
+2. 那次故障的真因是**链路伙伴（路由器/光猫端口）没有重新跑自协商**，与本驱动无关。
+
+保留的改动仍有两个独立理由，与上述结论无关：
+
+- `ip link set eth0 down/up` 会让 PHY 复位并按 strap 重装，`page7` 的 `0x1f4a` 丢失
+  （dmesg 实测 `RMSR drifted to 0x0ffa ... t=1s`），所以 `.config_aneg` 需要按需补写；
+- 默认路径不做复位，纯粹是"没必要 + 理论风险"，不是修 bug。
+
+现场遇到灯全灭，按 `ethtool -r eth0` → 拔插网线 → 换口/换线 → 重启路由器 的顺序处理。
+
+### 第八十五轮：按盒子 Linux 的常规做法合规化
+
+这一轮**不改任何硬件行为**，只把工程形态对齐常规盒子/发行版构建：
+
+| # | 之前 | 现在 |
+|---|---|---|
+| 1 | `kernel/patches/apply_realtek_rmii.py`（497 行文本注入） | `kernel/patches/0001-net-phy-realtek-rtl8201f-rmii.patch`，`patch -p1` 应用；`0002-*.patch` 带 binding 文档 |
+| 2 | `make rockchip/${BOARD}.dtb` 单独编，`make dtbs` 不认识它 | 往 `arch/${ARCH}/boot/dts/rockchip/Makefile` 追加 `dtb-$(CONFIG_ARCH_ROCKCHIP) += ${BOARD}.dtb`，`make dtbs` 自动包含 |
+| 3 | `.config` 用 `sed -i` 改文本兜底 | 统一 `scripts/config --enable` + `olddefconfig`，依赖交给 Kconfig 算 |
+
+补丁是对 `linux-${KERNEL_VERSION}` 生成的，先 `--dry-run`，打不上直接红。
+
+现场行为与第八十四轮完全一致：probe 写一次 `0x1F4A`、每次 up 读回不对补写一次、
+不做 BMCR 复位、`rmii_mode` / `rmii_val` 两个旋钮照旧。

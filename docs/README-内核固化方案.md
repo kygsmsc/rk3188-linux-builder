@@ -199,35 +199,32 @@ REF_CLK，RMII 接收侧就此锁死：之后 MAC 时钟起来了、第 2 次把
 所以现在只有一条路径，出问题就看 `dmesg | grep RTL8201F`，跟普通盒子一样。
 `tools/mdio_scan.py` 仍留在仓库里，仅作离线排查。
 
-## 8. 已经接进 build.yml（第七十四轮已落地）
+## 8. 已经接进 build.yml（第八十五轮起改为标准 patch）
 
-同目录的 `apply_realtek_rmii.py` 就是那个幂等注入脚本，`build.yml` 里已插好调用，
-位置在 `cp "$GITHUB_WORKSPACE/dts/"*.dts ...` 之后、`make ... rockchip/${BOARD}.dtb` 之前：
+驱动改动放在 `kernel/patches/`，用 `patch -p1` 应用，**不再有 python 注入脚本**：
+
+| 补丁 | 内容 |
+|---|---|
+| `0001-net-phy-realtek-rtl8201f-rmii.patch` | `realtek.c`：新增 `rtl8201f_rmii_{wanted,page_read,page_write,apply,reset}`，并在 `0x001cc816` 条目挂 `.config_init/.config_aneg/.read_status` |
+| `0002-dt-bindings-realtek-rtl8201f-rmii.patch` | 两个属性的 binding 文档，放进 `Documentation/devicetree/bindings/net/` |
+
+`build.yml` 在拷完 dts 之后统一应用：
 
 ```yaml
-echo "==> 打补丁：RTL8201F RMII 主/从 + 采样相位（DTS 属性驱动）"
-python3 "$GITHUB_WORKSPACE/patch/apply_realtek_rmii.py" drivers/net/phy/realtek.c
-grep -q "rtl8201f_rmii_config_init" drivers/net/phy/realtek.c || exit 1
-grep -A3 "PHY_ID_MATCH_EXACT(0x001cc816)" drivers/net/phy/realtek.c \
-  | grep -q "config_init.*rtl8201f_rmii_config_init" || exit 1
+PATCHES=("$GITHUB_WORKSPACE"/kernel/patches/*.patch)
+for p in "${PATCHES[@]}"; do
+  patch -p1 --dry-run --forward < "$p" > /dev/null || exit 1
+  patch -p1 --forward --no-backup-if-mismatch < "$p"
+done
 ```
 
-脚本的三条锚点：
+补丁是对 `linux-${KERNEL_VERSION}` 的 `realtek.c` 生成的。换内核版本要重新生成，
+`--dry-run` 会明确报“打不上”，不会静默产出一个没打补丁的镜像。
 
-| 锚点 | 用途 |
-|---|---|
-| `static struct phy_driver realtek_drvs[] = {` | 在驱动表前插入函数定义 |
-| `PHY_ID_MATCH_EXACT(0x001cc816),` | 定位 RTL8201F 条目起点 |
-| `"RTL8201F Fast Ethernet",` | 定位 `.name` 行，在它后面挂 `.config_init` |
-
-任一缺失 → 打印 `anchor not found: ...` 并 `exit 1`，CI 立刻红，不产出半成品镜像。
-已在模拟源码上验证：注入位置正确、重复执行打印 `already patched` 后返回 0、
-`.config_init` 确实落在 `0x001cc816` 与 `"RTL8208 Fast Ethernet"` 之间。
-
-两个前提已确认：
-- `CONFIG_REALTEK_PHY=y` + `CONFIG_PHYLIB=y`（都内建），`genphy_config_init` 可见；
-- 内核源是 v6.12 主线，条目里确实没有 `.probe` / `.config_init` / `.soft_reset`，
-  所以 `phy_init_hw()` 的 soft_reset → config_init 顺序不会把写入冲掉。
+两个前提没变：
+- `CONFIG_REALTEK_PHY=y` + `CONFIG_PHYLIB=y`（都内建）；
+- 条目里没有 `.probe` / `.config_init` / `.soft_reset`，所以 `phy_init_hw()` 的
+  soft_reset → config_init 顺序不会把写入冲掉。
 
 ## 9. 一句话答案
 
@@ -235,6 +232,6 @@ grep -A3 "PHY_ID_MATCH_EXACT(0x001cc816)" drivers/net/phy/realtek.c \
 而且内核里已经有 `realtek,aldps-enable` 这个先例。** 代价是重编内核；收益是甩掉 python3
 和 27KB base64、开机更早通网。
 
-第七十四轮已按本文落地，第八十三轮把"写一次"改成"probe 写 + up 再写 + 每秒核对补写"，
-并把用户态兜底彻底清掉：DTS 加两个属性、`apply_realtek_rmii.py` 注入驱动、
-`build.yml` 加调用与 17 条自检。下一次编译出来的 `boot.img` 即可验收。
+第七十四轮已按本文落地；第八十三/八十四轮把"写一次"定成"probe 写 + up 按需补写"，
+并把用户态兜底彻底清掉；第八十五轮把注入脚本换成标准补丁、dtb 登记进 dts Makefile。
+**加一个 OUT_OF_TREE 属性前先看 bindings 目录有没有先例，这是本文的核心论点。**

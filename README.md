@@ -55,7 +55,8 @@
 |---|---|
 | `kernel/configs/rk3188_defconfig` | 内核配置。`HZ=100`、`JUMP_LABEL`、`governor=performance`、`SMP`、`NR_CPUS=4` 都有守卫校验 |
 | `kernel/dts/rk3188-adesk-std.dts` | **网口的唯一真源**：`realtek,rmii-slave` + `realtek,rmii-rx-offset = <4>` 声明 PHY 档位，`local-mac-address` 给固定 MAC，`vdd_cpu` 给满频电压范围 |
-| `kernel/patches/apply_realtek_rmii.py` | 给 `drivers/net/phy/realtek.c` 注入 `rtl8201f_rmii_config_init()`，把 DTS 里声明的档位写成帧动作。幂等，锚点缺失即失败 |
+| `kernel/patches/0001-net-phy-realtek-rtl8201f-rmii.patch` | 标准统一 diff：给 `drivers/net/phy/realtek.c` 加 RTL8201F 的三个钩子，把 DTS 声明的档位翻成寄存器写。`patch -p1` 应用，打不上即失败 |
+| `kernel/patches/0002-dt-bindings-realtek-rtl8201f-rmii.patch` | 上面两个属性的 binding 文档（`Documentation/devicetree/bindings/net/`） |
 
 **rootfs 侧 `rootfs/`**
 
@@ -94,16 +95,17 @@
 
 ---
 
-## 网口方案（第八十三轮定案：DTB + 驱动，值必须一直在）
+## 网口方案（DTB + 驱动，probe 写一次 + up 按需补写，不复位）
 
 **网口只由两样东西决定：DTS 的属性、驱动在 bring-up 时的动作。rootfs 不碰 PHY。**
 
 1. **DTB**：`phy0` 写 `realtek,rmii-slave`、`realtek,rmii-rx-offset = <4>`；`&emac` 写
    `phy-mode = "rmii"`、`phy = <&phy0>`、`local-mac-address`。RMII 时钟方向、采样相位、
    MAC 地址全部来自这里。
-2. **驱动**：`kernel/patches/apply_realtek_rmii.py` 注入到 `realtek.c`，只挂 RTL8201F 那一条：
-   - `.config_init`（probe ≈8.2s）写一次 `0x1F4A` 并读回校验——**这是唯一被实机证明有效的写入**；
-   - `.config_aneg`（每次 `ip link up`）**默认什么都不写**，直接 `genphy_config_aneg()`；
+2. **驱动**：`kernel/patches/0001-*.patch` 打进 `realtek.c`（`patch -p1`），只挂 RTL8201F 那一条：
+   - `.config_init`（probe ≈8.2s）写一次 `0x1F4A` 并读回校验；
+   - `.config_aneg`（每次 `ip link up`）**默认读回不是 `0x1F4A` 就补写一次**（本板 ifdown 会把
+     page7 复位回 strap `0x0FFA`，实机 dmesg 已见 `drifted ... t=1s`），然后 `genphy_config_aneg()`；
    - `.read_status` 每秒读回**只观察**，漂移只记一行日志；前 60s 每 10s 打一行 `BMCR/BMSR/RMSR`。
 3. **rootfs**：`emac-net.service` 只做 modprobe、拉起 eth0、DHCP/静态 IP、DNS，
    以及长断链后重启一次链路。没有 `mdio-scan`、没有 `phy_tune`、不需要 python3。
@@ -115,7 +117,7 @@ REF_CLK 已经在跑时复位 PHY，RMII 接收侧会按复位那一刻重新 la
 这就是原来用户态 `phy_tune()` 干的事，现在全在驱动里，rootfs 依旧干净。
 
 现场手段（不刷机）：`/sys/module/realtek/parameters/` 下 `rmii_mode`
-（0 = 只 probe 写一次，默认；1 = +up 按需补写；2 = +前 120s 每 5s 刷新；3 = +复位，已知会死）、
+（0 = 只 probe 写一次；1 = +up 按需补写，默认；2 = +前 120s 每 5s 刷新；3 = +复位，仅对照）、
 `rmii_val`（绕开 DTB 直接给值，验证 DTB 属性是否生效）。
 细节见 `docs/00-网口速查.md`。
 
