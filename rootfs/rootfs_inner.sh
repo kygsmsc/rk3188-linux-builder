@@ -626,8 +626,7 @@ pkill -f "dhclient.*eth0" 2>/dev/null || true
 
 [ -d /sys/class/net/eth0 ] || { load_mod; wait_eth0; }
 
-# 只 up，不 down。DTS 已经给了正确的 MAC，内核已经给了正确的 PHY 档位，
-# 这里没有任何"必须先 down 才能做"的动作，所以永远不下链路。
+# 只 up，不 down（开机这第一次）。DTS 已经给了正确的 MAC，内核已经给了正确的 PHY 档位。
 $IPCMD link set eth0 up 2>/dev/null || true
 
 # 第七十九轮补：先把 carrier 等到 1 再进主循环。
@@ -636,6 +635,43 @@ $IPCMD link set eth0 up 2>/dev/null || true
 #   DHCP 到 42.6s 才拿到地址。用户开机就看 ip a，自然以为 DHCP 失败。
 #   这里用 1 秒粒度最多等 20 秒，正常情况下 10 秒内就能开始 DHCP。
 wait_carrier 20 >/dev/null 2>&1 || true
+
+# ============================================================================
+# 第八十轮（回归修复）：RMSR 必须在「接口已 up、EMAC 已使能」之后写才有效。
+#
+# 实机对照结论：
+#   旧镜像 = 内核不碰 RMSR，守护在 ip link up 之后用 mdio-scan 写 0x1F4A
+#            -> 每次开机都通，稳定
+#   新镜像 = 内核只在 phy_init_hw()（probe，8.5s）写一次
+#            -> RJ45 灯全灭、BMSR 无链路、ANEG 永不完成、强制 100F/10M 都没用、
+#               断电冷启动也修不回来；把旧镜像刷回去立刻正常
+#
+# 源码层面的原因（v6.12）：
+#   arc_emac_probe() -> of_phy_connect() -> phy_init_hw() -> .config_init
+#     这一步在 register_netdev 之前，EMAC 还没 open，
+#     R_CTRL 的 EN_MASK 还没置位（arc_emac_open() 才写）。
+#   arc_emac_open() 里是先 arc_reg_or(R_CTRL, EN_MASK) 使能 EMAC，然后才 phy_start()。
+#   在 EMAC 还没使能时把 PHY 的 REF_CLK 方向翻成 slave（bit12=1），
+#   PHY 的 RMII 侧锁不上，之后的 ANEG 全部失败，而且不会自己恢复。
+#
+# 修法（不引入 python、不用 mdio-scan）：
+#   1) 内核 .config_aneg 在 phy_start() 内部写一次 —— 那一刻 EN_MASK 已经置位
+#      （见 kernel/patches/apply_realtek_rmii.py）
+#   2) 这里再做最多 3 轮 down/up：每轮都走 arc_emac_open -> 先使能 EMAC ->
+#      phy_start -> .config_aneg -> 重写 RMSR + 重启自协商，
+#      等于「晚一点再写一次」，复现旧守护最多重试 3 次的节奏。
+#   down/up 现在是安全的：RMSR 每次都会被内核重写，而且 phy_start() 内部有
+#   __phy_resume()，不会把 PHY 留在 power-down。
+# ============================================================================
+if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" != "1" ]; then
+  for RMII_TRY in 1 2 3; do
+    log "no link after up, re-assert PHY clocking (round $RMII_TRY/3)"
+    $IPCMD link set eth0 down 2>/dev/null || true
+    sleep 1
+    $IPCMD link set eth0 up 2>/dev/null || true
+    wait_carrier 12 >/dev/null 2>&1 && break
+  done
+fi
 
 DHCP_FAIL=0
 DHCP_OK=0
@@ -678,9 +714,8 @@ while :; do
     if [ $((DOWN_CNT % 3)) -eq 1 ]; then
       log "carrier=${C:-?} (down x$DOWN_CNT)"
     fi
-    # 链路真的断了（拔线 / 对端关电 / 网线接触不良）。只补一次 up，绝不 down：
-    # down/up 会让 EMAC 重新 open、PHY 复位，把内核写好的 0x1F4A 打回默认值，
-    # 而默认值在这块板上就是丢包 50% 以上的坏状态。
+    # 运行期链路断了（拔线 / 对端关电 / 网线接触不良）。只补一次 up，不 down：
+    # 这一条只针对"开机之后才断"的情况，开机首轮的重试已经在上面单独做过了。
     $IPCMD link set eth0 up 2>/dev/null || true
   fi
 
