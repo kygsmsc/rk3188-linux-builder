@@ -504,21 +504,42 @@ jobs:
         # 写 PHY 私有寄存器 Page7 Reg0x10 = 0x1F4A。能通，但要有 python3、
         # 要等模块加载 + 3 次重试（约 31s 才生效）。
         #
-        # 现在改成「DTS 描述意图 + 内核执行」：
+        # 现在改成「DTS 描述意图 + 内核执行 + 内核自愈」：
         #   DTS 的 phy0 节点带 realtek,rmii-slave / realtek,rmii-rx-offset
-        #   内核 realtek.c 的 rtl8201f_rmii_config_init() 在 phy_init_hw() 里
-        #   用 phy_write_paged(0x7, 0x10, 0x1F4A) 写进去，probe 即生效。
+        #   内核 realtek.c 用 phy_write_paged(0x7, 0x10, 0x1F4A) 写进去。
+        #
+        # 【第八十轮：补上自愈钩子，修“只写一次”导致的回归】
+        #   只挂 .config_init 不够：它在 phy_init_hw()/probe 阶段跑，早于
+        #   register_netdev 和 ip link up；而 reboot 不会让 3.3V 掉电，
+        #   PHY 的 page7 状态会跨 warm reboot 存活。于是只要有一次写歪，
+        #   之后每次开机都继承坏状态 -> "Link detected: no + RJ45 灯全灭"，
+        #   软重启永不恢复（老方案能一直用，是因为它每次开机都无条件重写）。
+        #   三个钩子：
+        #     .config_init  probe 时写一次
+        #     .config_aneg  每次 phy_start()（ip link up）前再写一次
+        #     .read_status  链路 down 时回读比对，不一致就重写 + 重启 ANEG
         #
         # 脚本是幂等的：重复跑只会打印 already patched。
         # 锚点缺失时以非零码退出，让编译立刻失败，不产出“网口还是坏的”镜像。
         # ========================================================
-        echo "==> 打补丁：RTL8201F RMII 主/从 + 采样相位（DTS 属性驱动）"
+        echo "==> 打补丁：RTL8201F RMII 主/从 + 采样相位 + 自愈（DTS 属性驱动）"
         python3 "$GITHUB_WORKSPACE/kernel/patches/apply_realtek_rmii.py" drivers/net/phy/realtek.c
         grep -q "rtl8201f_rmii_config_init" drivers/net/phy/realtek.c \
           || { echo "❌ realtek.c 补丁未生效"; exit 1; }
-        grep -A3 "PHY_ID_MATCH_EXACT(0x001cc816)" drivers/net/phy/realtek.c \
-          | grep -q "config_init.*rtl8201f_rmii_config_init" \
-          || { echo "❌ .config_init 没挂到 RTL8201F 条目上"; exit 1; }
+        for hook in \
+          "config_init.*rtl8201f_rmii_config_init" \
+          "config_aneg.*rtl8201f_rmii_config_aneg" \
+          "read_status.*rtl8201f_rmii_read_status"
+        do
+          grep -A6 "PHY_ID_MATCH_EXACT(0x001cc816)" drivers/net/phy/realtek.c \
+            | grep -q "$hook" \
+            || { echo "❌ 钩子 $hook 没挂到 RTL8201F 条目上"; exit 1; }
+        done
+        # 自愈钩子必须保留默认 IEEE 802.3 行为（realtek.c 的 rtlgen_read_status 同写法）
+        grep -q "return genphy_config_aneg(phydev);" drivers/net/phy/realtek.c \
+          || { echo "❌ config_aneg 钩子没转调 genphy_config_aneg()"; exit 1; }
+        grep -q "ret = genphy_read_status(phydev);" drivers/net/phy/realtek.c \
+          || { echo "❌ read_status 钩子没转调 genphy_read_status()"; exit 1; }
         # 额外守卫：v6.12 里 genphy_config_init() 已被删除（phylib 重构时移除），
         # phy_probe() 里已经自动调了 genphy_read_abilities()，所以钩子里
         # 不需要、也绝不能补任何 genphy 调用。一旦出现就必然是
