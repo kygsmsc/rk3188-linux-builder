@@ -540,6 +540,9 @@ jobs:
           || { echo "❌ config_aneg 钩子没转调 genphy_config_aneg()"; exit 1; }
         grep -q "ret = genphy_read_status(phydev);" drivers/net/phy/realtek.c \
           || { echo "❌ read_status 钩子没转调 genphy_read_status()"; exit 1; }
+        # 现场可调的旋钮：built-in 也能写 /sys/module/realtek/parameters/rmii_mode
+        grep -q "module_param(rmii_mode, int, 0644);" drivers/net/phy/realtek.c \
+          || { echo "❌ 丢了 realtek.rmii_mode 运行时旋钮"; exit 1; }
         # 额外守卫：v6.12 里 genphy_config_init() 已被删除（phylib 重构时移除），
         # phy_probe() 里已经自动调了 genphy_read_abilities()，所以钩子里
         # 不需要、也绝不能补任何 genphy 调用。一旦出现就必然是
