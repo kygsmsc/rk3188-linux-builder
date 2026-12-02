@@ -637,40 +637,32 @@ $IPCMD link set eth0 up 2>/dev/null || true
 wait_carrier 20 >/dev/null 2>&1 || true
 
 # ============================================================================
-# 第八十轮（回归修复）：RMSR 必须在「接口已 up、EMAC 已使能」之后写才有效。
+# 第八十轮（回归修复）：RMSR 的写入时机，交给内核按 rmii_mode 决定。
 #
-# 实机对照结论：
-#   旧镜像 = 内核不碰 RMSR，守护在 ip link up 之后用 mdio-scan 写 0x1F4A
-#            -> 每次开机都通，稳定
-#   新镜像 = 内核只在 phy_init_hw()（probe，8.5s）写一次
-#            -> RJ45 灯全灭、BMSR 无链路、ANEG 永不完成、强制 100F/10M 都没用、
-#               断电冷启动也修不回来；把旧镜像刷回去立刻正常
+# 实机三次对照（决定了这个方案）：
+#   1) 老镜像 = 内核不碰 RMSR，守护在 ip link up 之后用 mdio-scan 写 0x1F4A -> 通
+#   2) 新镜像只在 .config_init（probe 8.2s）写 -> 灯全灭、无链路、冷启动也不恢复
+#   3) 新镜像在 8.211 / 8.402 / 29.580 / 42.667 / 55.760 连写 5 次 0x1f4a -> 还是无链路
+#   => 只要在 EMAC 使能（arc_emac_open 置 R_CTRL.EN_MASK）之前写过一次，
+#      PHY 的 RMII 侧就锁死在坏状态，之后重写同一个值救不回来。
 #
-# 源码层面的原因（v6.12）：
-#   arc_emac_probe() -> of_phy_connect() -> phy_init_hw() -> .config_init
-#     这一步在 register_netdev 之前，EMAC 还没 open，
-#     R_CTRL 的 EN_MASK 还没置位（arc_emac_open() 才写）。
-#   arc_emac_open() 里是先 arc_reg_or(R_CTRL, EN_MASK) 使能 EMAC，然后才 phy_start()。
-#   在 EMAC 还没使能时把 PHY 的 REF_CLK 方向翻成 slave（bit12=1），
-#   PHY 的 RMII 侧锁不上，之后的 ANEG 全部失败，而且不会自己恢复。
+# 内核现在的默认策略（/sys/module/realtek/parameters/rmii_mode = 1）：
+#   开机保持 strap 默认 0x0FFA -> 链路先在主控档建立 -> 看到 link=1 才
+#   软复位 + 写 0x1F4A + 重启自协商；20 秒内链路没回来就退回默认并放弃。
 #
-# 修法（不引入 python、不用 mdio-scan）：
-#   1) 内核 .config_aneg 在 phy_start() 内部写一次 —— 那一刻 EN_MASK 已经置位
-#      （见 kernel/patches/apply_realtek_rmii.py）
-#   2) 这里再做最多 3 轮 down/up：每轮都走 arc_emac_open -> 先使能 EMAC ->
-#      phy_start -> .config_aneg -> 重写 RMSR + 重启自协商，
-#      等于「晚一点再写一次」，复现旧守护最多重试 3 次的节奏。
-#   down/up 现在是安全的：RMSR 每次都会被内核重写，而且 phy_start() 内部有
-#   __phy_resume()，不会把 PHY 留在 power-down。
+# 守护这边只做一件事：万一链路压根没在 strap 档起来，补一次 down/up。
+#   注意不能一发现 carrier=0 就 down/up —— 内核切换 RMSR 的瞬间链路会掉
+#   约 2~3 秒，抢在那一刻动手会和内核打架。所以先等 8 秒确认它真的没回来。
 # ============================================================================
 if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" != "1" ]; then
-  for RMII_TRY in 1 2 3; do
-    log "no link after up, re-assert PHY clocking (round $RMII_TRY/3)"
+  sleep 8
+  if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" != "1" ]; then
+    log "no link after up, one settle retry"
     $IPCMD link set eth0 down 2>/dev/null || true
     sleep 1
     $IPCMD link set eth0 up 2>/dev/null || true
-    wait_carrier 12 >/dev/null 2>&1 && break
-  done
+    wait_carrier 15 >/dev/null 2>&1 || true
+  fi
 fi
 
 DHCP_FAIL=0

@@ -6,37 +6,41 @@ RTL8201F 的 RMII 主/从模式与采样相位：DTS 描述意图，内核负责
 背景（本板实测定案）：
   RMSR = Page7 Reg0x10，上电默认 0x0FFA（bit12=0，PHY 自己输出 50MHz）。
   本板 PHY 主控 + SoC 自有 sclk_macref 是两个不同源的 50MHz，相位持续漂移，
-  采样点周期性踩到跳变沿 -> 逐位出错 -> 62B 帧丢 50%、1518B 帧丢 85%。
-  把 bit12 置 1（PHY 收 SoC 的时钟）后两端同源，漂移消失；再把 rx_offset
-  从 15 挪到 4，落在实测的稳定窗口（2~6 都行）。实测 0x1F4A：100 ping 0/100 丢、
-  包长 62~1518 全 0 丢、200 ping@10ms 全 0 丢、DHCP 正常。
+  采样点周期性踩到跳变沿 -> 逐位出错。切到 bit12=1（PHY 收 SoC 的时钟）后两端
+  同源，漂移消失；rx_offset 从 15 挪到 4 落在实测稳定窗口。目标值 0x1F4A。
 
-为什么需要三个钩子（第八十轮回归修正）：
-  第七十九轮只挂 .config_init，在 phy_init_hw()（probe 阶段，arc_emac_probe()
-  里的 of_phy_connect() 触发，早于 register_netdev 和 ip link up）写一次就完事。
-  实机证明这不够：
-    * reboot 不会让 3.3V 掉电，PHY 的 page7 状态和内部 RMII 状态会跨 warm
-      reboot 存活；
-    * 所以只要某一次开机写歪/写漏，之后每次开机都继承这个坏状态，表现为
-      "Link detected: no + RJ45 灯全灭"，软重启永远不恢复，只有拔 DC 才行。
-  旧方案（rootfs 里的 python3 + mdio-scan 守护）之所以一直能用，是因为它
-  每次开机都无条件 down/up 一次再重写 RMSR —— 等于每开机修一次。
-  现在把这件事搬进内核，且不需要 down/up：
-    .config_init   —— probe 时写一次
-    .config_aneg   —— 每次 phy_start()（即 ip link set eth0 up）前再写一次
-    .read_status   —— 链路 down 时回读比对，不一致就重写并重启 ANEG（自愈）
+第八十轮实机结论（三次对照，决定了本文件的形状）：
+  1) 老镜像（内核不碰 RMSR，rootfs 守护在 ip link up 之后用 mdio-scan 写）
+     -> 每次开机都通
+  2) 新镜像只在 .config_init（probe，8.2s，EMAC 未使能）写
+     -> RJ45 灯全灭、BMSR 无链路、ANEG 永不完成、强制 100F/10M 无效、
+        断电冷启动也修不回来
+  3) 新镜像在 .config_init + .config_aneg + 守护 3 轮 down/up 共写 5 次
+     -> 时间戳 8.211 / 8.402 / 29.580 / 42.667 / 55.760 全部 0x1f4a，仍然无链路
+  =>「值对 + 写在 ip link up 之后」都不够。8.211 那一次一旦在 EMAC 使能之前
+     把 REF_CLK 方向翻过去，PHY 的 RMII 侧就锁死在坏状态，后续重写同一个值
+     无法恢复（arc_emac_open() 才置 R_CTRL.EN_MASK，见 emac_main.c）。
+
+所以默认策略（rmii_mode=1）改成「先起来，再切换」：
+  开机保持 strap 默认 0x0FFA -> 链路先在主控档建立 -> 在 .read_status 里看到
+  link=1 才动手：先做一次 PHY 软复位清掉之前的状态，再写 0x1F4A，再重启自协商。
+  切换后若链路在 20 秒内没回来，自动退回 0x0FFA 并放弃（至少留一条能用的链路）。
+
+运行时可以在不刷机的情况下换策略（module_param，built-in 也能写）：
+  cat /sys/module/realtek/parameters/rmii_mode
+  echo 0 > /sys/module/realtek/parameters/rmii_mode   # 只在 probe 写（旧行为）
+  echo 1 > /sys/module/realtek/parameters/rmii_mode   # 先起来再切（默认）
+  echo 2 > /sys/module/realtek/parameters/rmii_mode   # 完全不写，验证 strap 默认
+  改完 ip link set eth0 down; ip link set eth0 up 生效。
 
 注意：v6.12 已删除 genphy_config_init()，且 phy_probe() 里已自动调
 genphy_read_abilities()。config_init 钩子里不要补任何 genphy 调用，否则
 "implicit declaration of function 'genphy_config_init'" 直接编译失败。
-config_aneg / read_status 里调用 genphy_config_aneg() / genphy_read_status()
-是必须的，用来保留默认的 IEEE 802.3 行为（realtek.c 的 rtlgen_read_status
-就是这个写法）。
 
 用法：
   python3 kernel/patches/apply_realtek_rmii.py drivers/net/phy/realtek.c
 
-幂等：已注入则直接返回 0；锚点缺失则返回 1（让 CI 立即失败，不产出半成品镜像）。
+幂等：已注入则返回 0；锚点缺失则返回 1（让 CI 立即失败，不产出半成品镜像）。
 """
 
 import os
@@ -71,6 +75,24 @@ FUNC = r'''
  */
 #define RTL8201F_RMSR_PAGE	0x7
 #define RTL8201F_RMSR_REG	0x10
+#define RTL8201F_RMSR_STRAP	0x0ffa
+
+/*
+ * 0: program in .config_init/.config_aneg only (what failed on the bench:
+ *    probe runs before arc_emac_open() sets R_CTRL.EN_MASK, and flipping the
+ *    REF_CLK direction there latches the RMII side dead)
+ * 1: leave the strap default until the copper link is actually up, then soft
+ *    reset + program + restart aneg (default)
+ * 2: never program, keep the strap default (diagnostic)
+ */
+static int rmii_mode = 1;
+module_param(rmii_mode, int, 0644);
+MODULE_PARM_DESC(rmii_mode,
+		 "RTL8201F RMII switch timing: 0=probe, 1=after link up (default), 2=never");
+
+static unsigned int rmii_tries;
+static unsigned int rmii_down_polls;
+static bool rmii_gave_up;
 
 /* Fill *val when this board opts in through DT; -ENOENT otherwise. */
 static int rtl8201f_rmii_wanted(struct phy_device *phydev, u16 *val)
@@ -93,17 +115,13 @@ static int rtl8201f_rmii_wanted(struct phy_device *phydev, u16 *val)
 	return 0;
 }
 
-/* Program + read back. Logs on every call: this is the one line that tells
- * "our value is in" apart from "PHY still running on straps".
+/* Write an explicit value + read back. Logs on every call: this is the one
+ * line that tells "our value is in" apart from "PHY still on straps".
  */
-static int rtl8201f_rmii_program(struct phy_device *phydev, const char *why)
+static int rtl8201f_rmii_set(struct phy_device *phydev, u16 val, const char *why)
 {
 	struct device *dev = &phydev->mdio.dev;
-	u16 val;
 	int ret, check;
-
-	if (rtl8201f_rmii_wanted(phydev, &val))
-		return 0;
 
 	ret = phy_write_paged(phydev, RTL8201F_RMSR_PAGE, RTL8201F_RMSR_REG, val);
 	if (ret < 0) {
@@ -129,6 +147,7 @@ static int rtl8201f_rmii_program(struct phy_device *phydev, const char *why)
 static int rtl8201f_rmii_config_init(struct phy_device *phydev)
 {
 	struct device *dev = &phydev->mdio.dev;
+	u16 val;
 
 	/* Say out loud when the board did not opt in: a silently skipped
 	 * write looks exactly like a write that did nothing.
@@ -137,57 +156,85 @@ static int rtl8201f_rmii_config_init(struct phy_device *phydev)
 		dev_info(dev, "RTL8201F rmii: no of_node, straps kept\n");
 		return 0;
 	}
-	if (!of_property_read_bool(dev->of_node, "realtek,rmii-slave")) {
+	if (rtl8201f_rmii_wanted(phydev, &val)) {
 		dev_info(dev, "RTL8201F rmii: no realtek,rmii-slave, straps kept\n");
 		return 0;
 	}
+	if (rmii_mode != 0) {
+		dev_info(dev, "RTL8201F rmii: mode %d, deferred until link is up\n",
+			 rmii_mode);
+		return 0;
+	}
 
-	return rtl8201f_rmii_program(phydev, "config_init");
+	return rtl8201f_rmii_set(phydev, val, "config_init (mode 0)");
 }
 
 static int rtl8201f_rmii_config_aneg(struct phy_device *phydev)
 {
-	/* Re-assert RMSR before every negotiation start. A PHY keeps its
-	 * private page registers across a warm reboot, so probe-time
-	 * programming alone leaves one bad boot sticky forever.
+	u16 val;
+
+	/* Only mode 0 writes here; it is kept so the failing configuration can
+	 * still be reproduced from the command line (realtek.rmii_mode=0).
 	 */
-	rtl8201f_rmii_program(phydev, "config_aneg");
+	if (rmii_mode == 0 && !rtl8201f_rmii_wanted(phydev, &val))
+		rtl8201f_rmii_set(phydev, val, "config_aneg (mode 0)");
 
 	return genphy_config_aneg(phydev);
 }
 
 static int rtl8201f_rmii_read_status(struct phy_device *phydev)
 {
-	static unsigned int skip, cooldown;
-	u16 val;
-	int ret;
+	u16 want;
+	int cur, ret;
 
 	ret = genphy_read_status(phydev);
 	if (ret < 0)
 		return ret;
 
-	if (rtl8201f_rmii_wanted(phydev, &val))
+	if (rmii_mode == 2 || rmii_gave_up)
+		return 0;
+	if (rtl8201f_rmii_wanted(phydev, &want))
 		return 0;
 
-	if (phydev->link) {
-		/* Healthy: sample the private register once every 10 polls. */
-		if (skip++ < 9)
-			return 0;
-		skip = 0;
-	} else if (cooldown) {
-		cooldown--;
+	cur = phy_read_paged(phydev, RTL8201F_RMSR_PAGE, RTL8201F_RMSR_REG);
+	if (cur < 0)
+		return 0;
+
+	/* Already switched: watch whether the link survives the new clocking. */
+	if (rmii_tries && (cur & 0x1fff) == (want & 0x1fff)) {
+		if (phydev->link) {
+			rmii_down_polls = 0;
+		} else if (++rmii_down_polls > 20) {
+			rmii_gave_up = true;
+			dev_warn(&phydev->mdio.dev,
+				 "RTL8201F rmii: link gone 20s after switch, back to strap default\n");
+			rtl8201f_rmii_set(phydev, RTL8201F_RMSR_STRAP,
+					  "revert to strap default");
+			genphy_config_aneg(phydev);
+		}
 		return 0;
 	}
 
-	if (phy_read_paged(phydev, RTL8201F_RMSR_PAGE, RTL8201F_RMSR_REG) == val)
+	if ((cur & 0x1fff) == (want & 0x1fff))
+		return 0;		/* already there */
+
+	if (rmii_mode != 1)
+		return 0;
+	if (!phydev->link)
+		return 0;		/* wait for the first link on straps */
+	if (rmii_tries >= 3)
 		return 0;
 
-	/* RMSR drifted back to the strap default. Re-program it, then restart
-	 * autoneg so the corrected clocking is actually used. Throttled, so a
-	 * write that cannot stick shows up in dmesg instead of spinning.
+	/* Link is up on the strap default. Soft reset clears whatever state the
+	 * PHY latched before the MAC was enabled, then program the new clock
+	 * direction with the MAC clock actually running, then renegotiate.
 	 */
-	cooldown = 5;
-	rtl8201f_rmii_program(phydev, "drifted, link was down");
+	rmii_tries++;
+	dev_info(&phydev->mdio.dev,
+		 "RTL8201F rmii: link up on straps, switching (try %u/3)\n",
+		 rmii_tries);
+	genphy_soft_reset(phydev);
+	rtl8201f_rmii_set(phydev, want, "switched after link up");
 	genphy_config_aneg(phydev);
 
 	return 0;
@@ -249,10 +296,11 @@ def main():
         f.write(src)
 
     print("[realtek-patch] patched %s" % path)
-    print("[realtek-patch]   + rtl8201f_rmii_program() / _wanted()")
-    print("[realtek-patch]   + .config_init   (probe-time program)")
-    print("[realtek-patch]   + .config_aneg   (re-assert before every aneg)")
-    print("[realtek-patch]   + .read_status   (self-heal when RMSR drifted)")
+    print("[realtek-patch]   + rtl8201f_rmii_wanted() / _set()")
+    print("[realtek-patch]   + .config_init   (mode 0 only: probe-time program)")
+    print("[realtek-patch]   + .config_aneg   (mode 0 only: re-assert)")
+    print("[realtek-patch]   + .read_status   (mode 1: switch after link up)")
+    print("[realtek-patch]   + realtek.rmii_mode sysfs knob")
     return 0
 
 
