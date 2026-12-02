@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-RTL8201F 的 RMII 主/从模式与采样相位：DTS 描述意图，内核负责执行 + 自愈。
+RTL8201F 的 RMII 主/从模式与采样相位：DTS 描述意图，内核负责执行。
 
 背景（本板实测定案）：
   RMSR = Page7 Reg0x10，上电默认 0x0FFA（bit12=0，PHY 自己输出 50MHz）。
@@ -9,33 +9,45 @@ RTL8201F 的 RMII 主/从模式与采样相位：DTS 描述意图，内核负责
   采样点周期性踩到跳变沿 -> 逐位出错。切到 bit12=1（PHY 收 SoC 的时钟）后两端
   同源，漂移消失；rx_offset 从 15 挪到 4 落在实测稳定窗口。目标值 0x1F4A。
 
-第八十轮实机结论（三次对照，决定了本文件的形状）：
-  1) 老镜像（内核不碰 RMSR，rootfs 守护在 ip link up 之后用 mdio-scan 写）
-     -> 每次开机都通
-  2) 新镜像只在 .config_init（probe，8.2s，EMAC 未使能）写
-     -> RJ45 灯全灭、BMSR 无链路、ANEG 永不完成、强制 100F/10M 无效、
-        断电冷启动也修不回来
-  3) 新镜像在 .config_init + .config_aneg + 守护 3 轮 down/up 共写 5 次
-     -> 时间戳 8.211 / 8.402 / 29.580 / 42.667 / 55.760 全部 0x1f4a，仍然无链路
-  =>「值对 + 写在 ip link up 之后」都不够。8.211 那一次一旦在 EMAC 使能之前
-     把 REF_CLK 方向翻过去，PHY 的 RMII 侧就锁死在坏状态，后续重写同一个值
-     无法恢复（arc_emac_open() 才置 R_CTRL.EN_MASK，见 emac_main.c）。
+实机时间线（决定了默认值为什么是 7）：
+  A) ttl-74：只有一个 .config_init 钩子，probe 时（8.19s）写一次 0x1f4a
+     -> 38.53s 链路起来，42.62s DHCP 拿到 192.168.0.102。**能通。**
+  B) ttl-76：.config_init + .config_aneg + 守护 3 轮 down/up，共写 5 次
+     （8.211 / 8.402 / 29.580 / 42.667 / 55.760，全部 0x1f4a）
+     -> RJ45 灯全灭、BMSR 无链路、强制 100F/10M 无效、断电冷启动也不恢复。
+  C) rmii_mode=1（完全不写，等链路在 strap 默认档自己起来再切）
+     -> 整个开机过程一次没写，**依然没有链路**，连"link up on straps"都没出现。
+  => 结论一：本板在 strap 默认档 0x0FFA 下压根不建立链路，所以"先起来再切"
+     这条路是死路，永远等不到触发条件。
+  => 结论二：A 和 B 在 PHY 侧的唯一差别就是"多写了一次"（8.402 那次在 ANEG
+     进行中又写了一遍 RMSR，而写 paged 寄存器要切 page select 0x1F）。
+     所以回归点是"多写"，不是"写太早"。默认值因此回到 A 的形状。
 
-所以默认策略（rmii_mode=1）改成「先起来，再切换」：
-  开机保持 strap 默认 0x0FFA -> 链路先在主控档建立 -> 在 .read_status 里看到
-  link=1 才动手：先做一次 PHY 软复位清掉之前的状态，再写 0x1F4A，再重启自协商。
-  切换后若链路在 20 秒内没回来，自动退回 0x0FFA 并放弃（至少留一条能用的链路）。
+因此默认 rmii_mode=7 = 只在 .config_init 写一次，其它钩子一律不碰寄存器，
+等价于 ttl-74 那份能工作的镜像。
 
-运行时可以在不刷机的情况下换策略（module_param，built-in 也能写）：
+运行时可以在不刷机的情况下换策略（module_param_cb，built-in 也能写，
+写入时会清空内部状态，配合 down/up 即可做一次干净的 A/B）：
+
   cat /sys/module/realtek/parameters/rmii_mode
-  echo 0 > /sys/module/realtek/parameters/rmii_mode   # 只在 probe 写（旧行为）
-  echo 1 > /sys/module/realtek/parameters/rmii_mode   # 先起来再切（默认）
-  echo 2 > /sys/module/realtek/parameters/rmii_mode   # 完全不写，验证 strap 默认
-  改完 ip link set eth0 down; ip link set eth0 up 生效。
+  echo 7 > /sys/module/realtek/parameters/rmii_mode   # probe 写一次（默认，= ttl-74）
+  echo 0 > /sys/module/realtek/parameters/rmii_mode   # probe + 每次 aneg 都写（= ttl-76，已知失败）
+  echo 3 > /sys/module/realtek/parameters/rmii_mode   # 只在 EMAC 使能后第一次 aneg 写一次
+  echo 4 > /sys/module/realtek/parameters/rmii_mode   # 同 3，但写之前先 BMCR 软复位
+  echo 5 > /sys/module/realtek/parameters/rmii_mode   # 开链路 8 秒后才写（模拟老镜像的"晚写"）
+  echo 6 > /sys/module/realtek/parameters/rmii_mode   # 同 5，但写之前先软复位
+  echo 1 > /sys/module/realtek/parameters/rmii_mode   # 等链路起来再切（本板死路，留作对照）
+  echo 2 > /sys/module/realtek/parameters/rmii_mode   # 完全不写（纯诊断）
+  ip link set eth0 down; ip link set eth0 up           # 让新模式跑一遍
 
-注意：v6.12 已删除 genphy_config_init()，且 phy_probe() 里已自动调
+注意 1：v6.12 已删除 genphy_config_init()，且 phy_probe() 里已自动调
 genphy_read_abilities()。config_init 钩子里不要补任何 genphy 调用，否则
 "implicit declaration of function 'genphy_config_init'" 直接编译失败。
+
+注意 2：不要用 genphy_soft_reset()。它内部走 phy_modify() -> mutex_lock(&phydev->lock)，
+而 SIOCSMIIREG（mii-tool -F 等）会带着这把锁调 .config_aneg，会死锁。
+这里改用 __phy_read/__phy_write 手工做 BMCR 复位（phy_write_paged 本身也不上锁，
+见 v6.12 phy-core.c）。
 
 用法：
   python3 kernel/patches/apply_realtek_rmii.py drivers/net/phy/realtek.c
@@ -78,21 +90,50 @@ FUNC = r'''
 #define RTL8201F_RMSR_STRAP	0x0ffa
 
 /*
- * 0: program in .config_init/.config_aneg only (what failed on the bench:
- *    probe runs before arc_emac_open() sets R_CTRL.EN_MASK, and flipping the
- *    REF_CLK direction there latches the RMII side dead)
- * 1: leave the strap default until the copper link is actually up, then soft
- *    reset + program + restart aneg (default)
- * 2: never program, keep the strap default (diagnostic)
+ * Where to program RMSR. On this board the strap default never brings the
+ * copper link up at all, so "wait until link is up" can never fire; and
+ * programming more than once (probe + every aneg) kills the link outright.
+ * The only shape that has ever worked on the bench is "once, at probe".
+ *
+ * 7: probe (.config_init) only, once            <- default, == working image
+ * 0: probe + every .config_aneg                 <- the regression, reproducible
+ * 3: first .config_aneg only (EMAC already on)
+ * 4: as 3, but BMCR-reset the PHY first
+ * 5: from .read_status, ~8s after open
+ * 6: as 5, but BMCR-reset the PHY first
+ * 1: after the copper link came up on straps    <- dead end on this board
+ * 2: never program (diagnostic)
  */
-static int rmii_mode = 1;
-module_param(rmii_mode, int, 0644);
-MODULE_PARM_DESC(rmii_mode,
-		 "RTL8201F RMII switch timing: 0=probe, 1=after link up (default), 2=never");
+static int rmii_mode = 7;
 
 static unsigned int rmii_tries;
+static unsigned int rmii_polls;
 static unsigned int rmii_down_polls;
 static bool rmii_gave_up;
+
+static int rmii_mode_set(const char *val, const struct kernel_param *kp)
+{
+	int ret;
+
+	ret = kstrtoint(val, 0, &rmii_mode);
+	if (ret)
+		return ret;
+
+	rmii_tries = 0;
+	rmii_polls = 0;
+	rmii_down_polls = 0;
+	rmii_gave_up = false;
+
+	return 0;
+}
+
+static const struct kernel_param_ops rmii_mode_ops = {
+	.set = rmii_mode_set,
+	.get = param_get_int,
+};
+module_param_cb(rmii_mode, &rmii_mode_ops, &rmii_mode, 0644);
+MODULE_PARM_DESC(rmii_mode,
+		 "RTL8201F RMSR programming point: 7=probe once (default), 0=probe+aneg, 3/4=at open, 5/6=delayed, 1=after link up, 2=never");
 
 /* Fill *val when this board opts in through DT; -ENOENT otherwise. */
 static int rtl8201f_rmii_wanted(struct phy_device *phydev, u16 *val)
@@ -144,6 +185,24 @@ static int rtl8201f_rmii_set(struct phy_device *phydev, u16 val, const char *why
 	return 0;
 }
 
+/*
+ * BMCR soft reset through the unlocked primitives.
+ * genphy_soft_reset() would take phydev->lock, but SIOCSMIIREG reaches
+ * .config_aneg with that lock already held, so calling it here can deadlock.
+ */
+static void rtl8201f_rmii_reset(struct phy_device *phydev)
+{
+	int i;
+
+	__phy_write(phydev, MII_BMCR, BMCR_RESET);
+	for (i = 0; i < 100; i++) {
+		if (!(__phy_read(phydev, MII_BMCR) & BMCR_RESET))
+			break;
+		msleep(20);
+	}
+	__phy_write(phydev, MII_BMCR, BMCR_ANENABLE | BMCR_ANRESTART);
+}
+
 static int rtl8201f_rmii_config_init(struct phy_device *phydev)
 {
 	struct device *dev = &phydev->mdio.dev;
@@ -160,24 +219,43 @@ static int rtl8201f_rmii_config_init(struct phy_device *phydev)
 		dev_info(dev, "RTL8201F rmii: no realtek,rmii-slave, straps kept\n");
 		return 0;
 	}
-	if (rmii_mode != 0) {
-		dev_info(dev, "RTL8201F rmii: mode %d, deferred until link is up\n",
+	if (rmii_mode != 0 && rmii_mode != 7) {
+		dev_info(dev, "RTL8201F rmii: mode %d, not programmed at probe\n",
 			 rmii_mode);
 		return 0;
 	}
 
-	return rtl8201f_rmii_set(phydev, val, "config_init (mode 0)");
+	return rtl8201f_rmii_set(phydev, val,
+				 rmii_mode == 7 ? "config_init (mode 7, once)"
+						: "config_init (mode 0)");
 }
 
 static int rtl8201f_rmii_config_aneg(struct phy_device *phydev)
 {
 	u16 val;
 
-	/* Only mode 0 writes here; it is kept so the failing configuration can
-	 * still be reproduced from the command line (realtek.rmii_mode=0).
-	 */
-	if (rmii_mode == 0 && !rtl8201f_rmii_wanted(phydev, &val))
-		rtl8201f_rmii_set(phydev, val, "config_aneg (mode 0)");
+	if (rmii_mode == 0) {
+		/* ttl-76 shape: writing again while ANEG is running is what
+		 * broke the link. Kept so the failure stays reproducible.
+		 */
+		if (!rtl8201f_rmii_wanted(phydev, &val))
+			rtl8201f_rmii_set(phydev, val, "config_aneg (mode 0)");
+	} else if ((rmii_mode == 3 || rmii_mode == 4) &&
+		   !rmii_gave_up && !rmii_tries) {
+		/* arc_emac_open() sets R_CTRL.EN_MASK right before phy_start(),
+		 * and this runs from the aneg the state machine kicks off after
+		 * that, so the MAC clock is running by now.
+		 */
+		if (!rtl8201f_rmii_wanted(phydev, &val)) {
+			rmii_tries = 1;
+			dev_info(&phydev->mdio.dev,
+				 "RTL8201F rmii: programmed at open (mode %d)\n",
+				 rmii_mode);
+			if (rmii_mode == 4)
+				rtl8201f_rmii_reset(phydev);
+			rtl8201f_rmii_set(phydev, val, "config_aneg (post-EMAC)");
+		}
+	}
 
 	return genphy_config_aneg(phydev);
 }
@@ -185,56 +263,68 @@ static int rtl8201f_rmii_config_aneg(struct phy_device *phydev)
 static int rtl8201f_rmii_read_status(struct phy_device *phydev)
 {
 	u16 want;
-	int cur, ret;
+	int ret;
 
 	ret = genphy_read_status(phydev);
 	if (ret < 0)
 		return ret;
 
-	if (rmii_mode == 2 || rmii_gave_up)
+	/* Modes that program once from probe have nothing to supervise here:
+	 * the working image never touched RMSR again either.
+	 */
+	if (rmii_mode == 0 || rmii_mode == 2 || rmii_mode == 7 || rmii_gave_up)
 		return 0;
+
 	if (rtl8201f_rmii_wanted(phydev, &want))
 		return 0;
 
-	cur = phy_read_paged(phydev, RTL8201F_RMSR_PAGE, RTL8201F_RMSR_REG);
-	if (cur < 0)
-		return 0;
-
-	/* Already switched: watch whether the link survives the new clocking. */
-	if (rmii_tries && (cur & 0x1fff) == (want & 0x1fff)) {
-		if (phydev->link) {
-			rmii_down_polls = 0;
-		} else if (++rmii_down_polls > 20) {
-			rmii_gave_up = true;
-			dev_warn(&phydev->mdio.dev,
-				 "RTL8201F rmii: link gone 20s after switch, back to strap default\n");
-			rtl8201f_rmii_set(phydev, RTL8201F_RMSR_STRAP,
-					  "revert to strap default");
+	if (rmii_mode == 1) {
+		if (!rmii_tries) {
+			if (!phydev->link)
+				return 0;	/* never happens on this board */
+			rmii_tries = 1;
+			dev_info(&phydev->mdio.dev,
+				 "RTL8201F rmii: link up on straps, switching\n");
+			rtl8201f_rmii_reset(phydev);
+			rtl8201f_rmii_set(phydev, want, "switched after link up");
 			genphy_config_aneg(phydev);
+			return 0;
 		}
+	} else if ((rmii_mode == 5 || rmii_mode == 6) && !rmii_tries) {
+		/* "Write late", like the old userspace mdio-scan did. One poll
+		 * per second, so 8 polls is roughly 8 seconds after open.
+		 */
+		if (++rmii_polls < 8)
+			return 0;
+		rmii_tries = 1;
+		dev_info(&phydev->mdio.dev,
+			 "RTL8201F rmii: programmed %us after open (mode %d)\n",
+			 rmii_polls, rmii_mode);
+		if (rmii_mode == 6)
+			rtl8201f_rmii_reset(phydev);
+		rtl8201f_rmii_set(phydev, want, "delayed program");
+		genphy_config_aneg(phydev);
 		return 0;
 	}
 
-	if ((cur & 0x1fff) == (want & 0x1fff))
-		return 0;		/* already there */
-
-	if (rmii_mode != 1)
-		return 0;
-	if (!phydev->link)
-		return 0;		/* wait for the first link on straps */
-	if (rmii_tries >= 3)
+	if (!rmii_tries)
 		return 0;
 
-	/* Link is up on the strap default. Soft reset clears whatever state the
-	 * PHY latched before the MAC was enabled, then program the new clock
-	 * direction with the MAC clock actually running, then renegotiate.
+	/* We programmed: if the link never comes back, undo it so the box at
+	 * least keeps a PHY in its power-on state instead of a dead one.
 	 */
-	rmii_tries++;
-	dev_info(&phydev->mdio.dev,
-		 "RTL8201F rmii: link up on straps, switching (try %u/3)\n",
-		 rmii_tries);
-	genphy_soft_reset(phydev);
-	rtl8201f_rmii_set(phydev, want, "switched after link up");
+	if (phydev->link) {
+		rmii_down_polls = 0;
+		return 0;
+	}
+	if (++rmii_down_polls <= 25)
+		return 0;
+
+	rmii_gave_up = true;
+	dev_warn(&phydev->mdio.dev,
+		 "RTL8201F rmii: no link 25s after programming (mode %d), back to strap default\n",
+		 rmii_mode);
+	rtl8201f_rmii_set(phydev, RTL8201F_RMSR_STRAP, "revert to strap default");
 	genphy_config_aneg(phydev);
 
 	return 0;
@@ -296,11 +386,11 @@ def main():
         f.write(src)
 
     print("[realtek-patch] patched %s" % path)
-    print("[realtek-patch]   + rtl8201f_rmii_wanted() / _set()")
-    print("[realtek-patch]   + .config_init   (mode 0 only: probe-time program)")
-    print("[realtek-patch]   + .config_aneg   (mode 0 only: re-assert)")
-    print("[realtek-patch]   + .read_status   (mode 1: switch after link up)")
-    print("[realtek-patch]   + realtek.rmii_mode sysfs knob")
+    print("[realtek-patch]   + rtl8201f_rmii_wanted() / _set() / _reset()")
+    print("[realtek-patch]   + .config_init   (modes 0/7: probe-time program)")
+    print("[realtek-patch]   + .config_aneg   (mode 0: re-write; modes 3/4: at open)")
+    print("[realtek-patch]   + .read_status   (modes 5/6 delayed, 1 after link, supervision)")
+    print("[realtek-patch]   + realtek.rmii_mode sysfs knob (default 7)")
     return 0
 
 

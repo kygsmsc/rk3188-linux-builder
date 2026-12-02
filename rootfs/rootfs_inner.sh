@@ -646,13 +646,14 @@ wait_carrier 20 >/dev/null 2>&1 || true
 #   => 只要在 EMAC 使能（arc_emac_open 置 R_CTRL.EN_MASK）之前写过一次，
 #      PHY 的 RMII 侧就锁死在坏状态，之后重写同一个值救不回来。
 #
-# 内核现在的默认策略（/sys/module/realtek/parameters/rmii_mode = 1）：
-#   开机保持 strap 默认 0x0FFA -> 链路先在主控档建立 -> 看到 link=1 才
-#   软复位 + 写 0x1F4A + 重启自协商；20 秒内链路没回来就退回默认并放弃。
+# 内核现在的默认策略（/sys/module/realtek/parameters/rmii_mode = 7）：
+#   只在 probe 写一次 0x1F4A，之后任何钩子都不再碰 RMSR —— 这就是 ttl-74
+#   那份能通的镜像的形状。能通的那版和失败的那版，PHY 侧唯一差别就是
+#   "多写了一次"（ttl-76 在 ANEG 进行中又写了一遍，要切 page select 0x1F）。
 #
-# 守护这边只做一件事：万一链路压根没在 strap 档起来，补一次 down/up。
-#   注意不能一发现 carrier=0 就 down/up —— 内核切换 RMSR 的瞬间链路会掉
-#   约 2~3 秒，抢在那一刻动手会和内核打架。所以先等 8 秒确认它真的没回来。
+# 守护这边只做一件事：万一链路没起来，补一次 down/up。
+#   注意不能一发现 carrier=0 就 down/up —— 各家模式下写寄存器那一瞬间链路
+#   会掉约 2~3 秒，抢在那一刻动手会和内核打架。所以先等 8 秒确认它真没回来。
 # ============================================================================
 if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" != "1" ]; then
   sleep 8
