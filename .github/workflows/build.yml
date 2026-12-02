@@ -351,14 +351,14 @@ jobs:
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" olddefconfig
 
         # ========================================================
-        # 【修改点 C2】兜底：不同版本的 scripts/config 在 .config 里找不到某个
-        # 符号时行为不一致（有的直接报错、有的静默跳过），这里再按文本强制写一遍，
-        # 然后重跑 olddefconfig 让依赖（PARTITION_ADVANCED → CMDLINE_PARTITION）
-        # 正确落盘。多这一步成本近乎为零，但能避免"编译成功、分区却没有"的黑盒。
+        # 【修改点 C2（第八十五轮改为 scripts/config）】
+        # 早先这里用 sed 直接改 .config 文本兜底。sed 绕过了依赖检查，写进去的
+        # 行也不保证合法（比如依赖没满足时它其实不生效）。现在统一走 in-tree 的
+        # scripts/config + olddefconfig：依赖由 Kconfig 自己算，写回格式也规范。
+        # 后面第 C3 段会逐符号 grep 校验，缺就失败，不产"注定 panic"的包。
         # ========================================================
         for sym in CONFIG_PARTITION_ADVANCED CONFIG_CMDLINE_PARTITION; do
-          sed -i "s/^# ${sym} is not set/${sym}=y/" .config
-          grep -q "^${sym}=y" .config || echo "${sym}=y" >> .config
+          scripts/config --enable "$sym"
         done
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" olddefconfig
 
@@ -498,30 +498,51 @@ jobs:
         cp "$GITHUB_WORKSPACE/kernel/dts/"*.dts "arch/${ARCH}/boot/dts/rockchip/"
 
         # ========================================================
-        # 【第八十三轮：值必须一直在，不是"找个完美时机写一次"】
+        # 【第八十五轮：dtb 登记进 dts Makefile（盒子/发行版的常规做法）】
         #
-        # 网口 = DTB（realtek,rmii-*）+ realtek.c，rootfs 不碰任何 PHY 寄存器。
-        #
-        # 第八十二轮把写入挪到 .config_aneg、写前先 BMCR 软复位，实机结果：
-        #   RJ45 灯全灭、carrier 恒 0、DHCP 拿不到地址、ip a 只剩 MAC。
-        # 对照能通的镜像：写入发生在 probe（8.2s），此后用户态 phy_tune()
-        # 在链路没起来时反复读 page7/0x10，不是 0x1F4A 就补写。
-        # 结论：单次写入会被 PHY 自己的自协商流程冲掉（page 7 按 strap 默认
-        # 值重建）；BMCR 复位又会把 page 7 打回 0x0FFA，紧跟其后的写入落在
-        # PHY 初始化过程中被吃掉 —— 端口就一直死着。
-        #
-        # 现在的形状（默认 rmii_mode=0）：
-        #   .config_init  probe 写一次（能通的镜像就是这个时机）
-        #   .config_aneg  每次 ip link up 再写一次（不复位）
-        #   .read_status  链路没起来时每秒读回核对，被改回 0x0FFA 就补写；
-        #                 前 60s 每 10s 打一行 BMCR/BMSR/RMSR 供串口定位
-        #   页面访问用 __phy_write(0x1f,page)/__phy_write(reg,val)/__phy_write(0x1f,0)，
-        #   与用户态 mdio_scan 完全一致；不用 phy_write_paged()（要 MDIO 总线锁）。
-        #
-        # 脚本幂等：重复跑只打印 already patched；锚点缺失以非零码退出。
+        # 之前是 `make rockchip/${BOARD}.dtb` 单独编一个目标：能出 dtb，但
+        # `make dtbs` 不认识它，`dtbs_install`、打包脚本、别人接手时都会漏。
+        # 常规做法就是往 arch/${ARCH}/boot/dts/rockchip/Makefile 加一行，
+        # 之后 `make dtbs` 自动包含，产物目录里也一定会有它。
         # ========================================================
-        echo "==> 打补丁：RTL8201F RMII 主/从 + 采样相位 + 漂移自愈（DTS 属性驱动）"
-        python3 "$GITHUB_WORKSPACE/kernel/patches/apply_realtek_rmii.py" drivers/net/phy/realtek.c
+        DTSMK="arch/${ARCH}/boot/dts/rockchip/Makefile"
+        if ! grep -q -- "${BOARD}.dtb" "$DTSMK"; then
+          echo 'dtb-$(CONFIG_ARCH_ROCKCHIP) += '"${BOARD}"'.dtb' >> "$DTSMK"
+          echo "  + $DTSMK: 登记 ${BOARD}.dtb"
+        else
+          echo "  = $DTSMK: ${BOARD}.dtb 已登记"
+        fi
+        grep -q -- "${BOARD}.dtb" "$DTSMK" \
+          || { echo "❌ ${BOARD}.dtb 没登记进 dts Makefile，make dtbs 不会产出它"; exit 1; }
+
+        # ========================================================
+        # 【第八十五轮：驱动改动改为标准 patch】
+        #
+        # 网口 = DTB（realtek,rmii-*）+ realtek.c 的一个补丁，rootfs 不碰 PHY。
+        #
+        # 之前的做法是用 python 脚本往 realtek.c 里拼字符串。盒子/发行版生态的
+        # 常规是统一 diff：kernel/patches/*.patch + patch -p1。差别在可维护性：
+        # 补丁能 review、能回滚、能 git bisect，内核函数体一改也是"打不上"这种
+        # 明确失败，而不是静默没注入。
+        #
+        # 补丁内容（0001）：RTL8201F 的 RMII 主从 + rx 采样点，从 DT 属性读，
+        #   probe 写一次、每次 up 读回不对再补写一次，全程不做 BMCR 复位。
+        # 补丁内容（0002）：上面两个属性的 binding 文档。
+        #
+        # 补丁是对 ${KERNEL_VERSION} 生成的，内核大版本/小版本一换必须重新生成，
+        # 所以先 --dry-run，打不上就报清楚，不让它静默跳过。
+        # ========================================================
+        echo "===== 应用内核补丁 ====="
+        shopt -s nullglob
+        PATCHES=("$GITHUB_WORKSPACE"/kernel/patches/*.patch)
+        [ ${#PATCHES[@]} -gt 0 ] || { echo "❌ kernel/patches 下没有 .patch"; exit 1; }
+        for p in "${PATCHES[@]}"; do
+          name=$(basename "$p")
+          patch -p1 --dry-run --forward < "$p" > /dev/null \
+            || { echo "❌ $name 打不到 linux-${KERNEL_VERSION} 上（换内核版本需重新生成补丁）"; exit 1; }
+          patch -p1 --forward --no-backup-if-mismatch < "$p" > /dev/null
+          echo "  ✅ $name"
+        done
         grep -q "rtl8201f_rmii_config_init" drivers/net/phy/realtek.c \
           || { echo "❌ realtek.c 补丁未生效"; exit 1; }
         for hook in \
@@ -545,9 +566,9 @@ jobs:
           || { echo "❌ 少了 config_aneg 阶段那次写入"; exit 1; }
         grep -q "rmii_drift_logged" drivers/net/phy/realtek.c \
           || { echo "❌ 少了 read_status 里的漂移观察分支"; exit 1; }
-        # 默认模式（0）在 aneg 里必须什么都写不了：这一条是防"又把 up 后写入当默认"
+        # 默认路径必须"按模式早退"：mode 0 不许在 up 后写，只有 1/2/3 才补写
         grep -q "if (rmii_mode != 1 && rmii_mode != 2 && rmii_mode != 3)" drivers/net/phy/realtek.c \
-          || { echo "❌ config_aneg 没有按模式早退（默认模式不许在 up 后写）"; exit 1; }
+          || { echo "❌ config_aneg 没有按模式早退（mode 0 不许在 up 后写）"; exit 1; }
         # 选页必须手工做（0x1f -> 寄存器 -> 0），不能依赖带总线锁的封装
         grep -q "define RTL8201F_PAGE_SEL" drivers/net/phy/realtek.c \
           || { echo "❌ 没有手工选页宏 RTL8201F_PAGE_SEL"; exit 1; }
@@ -559,8 +580,8 @@ jobs:
         # 现场旋钮：built-in 也能写 /sys/module/realtek/parameters/rmii_mode
         grep -q "module_param_cb(rmii_mode, &rmii_mode_ops" drivers/net/phy/realtek.c \
           || { echo "❌ 丢了 realtek.rmii_mode 运行时旋钮"; exit 1; }
-        grep -q "^static int rmii_mode;" drivers/net/phy/realtek.c \
-          || { echo "❌ realtek.c 里没有 rmii_mode（默认应为 0）"; exit 1; }
+        grep -q "^static int rmii_mode = 1;" drivers/net/phy/realtek.c \
+          || { echo "❌ realtek.c 里没有 rmii_mode = 1（默认档：probe 写 + up 按需补写）"; exit 1; }
         # 逃生口：DT 属性丢了也能现场证明/修复
         grep -q "module_param(rmii_val, int, 0644)" drivers/net/phy/realtek.c \
           || { echo "❌ 丢了 realtek.rmii_val 逃生口（不刷机验证 DT 属性是否生效）"; exit 1; }
@@ -571,12 +592,12 @@ jobs:
         if grep -q "genphy_config_init(phydev)" drivers/net/phy/realtek.c; then
           echo "❌ realtek.c 调用了 v6.12 不存在的 genphy_config_init()"; exit 1
         fi
-        echo "  ✅ realtek.c 已注入 3 个钩子（probe 写 / up 再写 / 每秒核对补写）"
+        echo "  ✅ realtek.c 补丁已生效：3 个钩子（probe 写 / up 按需补写 / 每秒核对）"
         echo "  ✅ 手工选页 0x1f，不依赖 phy_write_paged()；未误用 genphy_config_init()"
 
         # ========================================================
-        # 【第八十二轮：rootfs 不许再碰 PHY】
-        #   网口 = DTB（realtek,rmii-*）+ realtek.c（.config_aneg 里复位+写）。
+        # 【rootfs 不许再碰 PHY】
+        #   网口 = DTB（realtek,rmii-*）+ realtek.c 补丁。
         #   rootfs 一旦又出现 mdio-scan / phy_tune，就说明有人把第八十一轮
         #   的兜底塞回来了 —— 那不是我们想要的形状，直接失败。
         # ========================================================
@@ -654,7 +675,6 @@ jobs:
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" -j"$(nproc)" "${KERNEL_IMAGE}"
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" -j"$(nproc)" dtbs
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" -j"$(nproc)" modules
-        make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" -j"$(nproc)" "rockchip/${BOARD}.dtb"
 
         sudo make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" \
           INSTALL_MOD_PATH="$GITHUB_WORKSPACE/usb_pure_rootfs" modules_install
