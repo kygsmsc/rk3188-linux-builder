@@ -94,7 +94,7 @@
 
 ---
 
-## 网口方案（第八十二轮定案：DTB + 驱动，标准做法）
+## 网口方案（第八十三轮定案：DTB + 驱动，值必须一直在）
 
 **网口只由两样东西决定：DTS 的属性、驱动在 bring-up 时的动作。rootfs 不碰 PHY。**
 
@@ -102,19 +102,22 @@
    `phy-mode = "rmii"`、`phy = <&phy0>`、`local-mac-address`。RMII 时钟方向、采样相位、
    MAC 地址全部来自这里。
 2. **驱动**：`kernel/patches/apply_realtek_rmii.py` 注入到 `realtek.c`，只挂 RTL8201F 那一条：
-   - `.config_init`（probe/8.2s）**一个字都不写** —— 此刻 MAC 的 50MHz 还没输出；
-   - `.config_aneg`（每次 `ip link up`，EMAC 已使能）**先 BMCR 复位，再写 `0x1F4A`**；
-   - `.read_status` 看门狗：链路一直不起来就再写一次（25s 起翻倍，600s 封顶），
-     **绝不回退 `0x0FFA`**（那是 50%~85% 丢包的坏档位）。
+   - `.config_init`（probe ≈8.2s）写一次 `0x1F4A` 并读回校验——**这是唯一被实机证明有效的写入**；
+   - `.config_aneg`（每次 `ip link up`）**默认什么都不写**，直接 `genphy_config_aneg()`；
+   - `.read_status` 每秒读回**只观察**，漂移只记一行日志；前 60s 每 10s 打一行 `BMCR/BMSR/RMSR`。
 3. **rootfs**：`emac-net.service` 只做 modprobe、拉起 eth0、DHCP/静态 IP、DNS，
    以及长断链后重启一次链路。没有 `mdio-scan`、没有 `phy_tune`、不需要 python3。
 
-为什么写入必须在 `.config_aneg`：`bit12=1` 是"我等 MAC 送 50MHz"，而 MAC 的时钟要等
-`arc_emac_open()` 置 `R_CTRL.EN_MASK` 才出来，`.config_init` 早于它。在没时钟时把 PHY
-切成从属，RMII 接收侧就锁死，之后重写也救不回来（只有 BMCR 复位能解）；而 reboot 不掉
-3.3V，坏状态还跨软重启继承。所以驱动每次 up 都先复位再写，等于把"第一次"重演一遍。
+为什么不是"写一次"：第八十二轮的串口实录（ttl-77）显示写入全部成功、读回都是 `0x1f4a`、
+ANEG 重启 5 次，链路 8 分钟没起来 —— 与能通镜像唯一的差别就是**写之前多做了一次 BMCR 软复位**。
+REF_CLK 已经在跑时复位 PHY，RMII 接收侧会按复位那一刻重新 latch，之后寄存器读回对、通路还是错的。
+所以默认路径一次复位都不能有；驱动改成"probe 写 + up 按需补写 + 前两分钟每 5s 无条件刷新"，
+这就是原来用户态 `phy_tune()` 干的事，现在全在驱动里，rootfs 依旧干净。
 
-细节与现场 A/B（`rmii_mode` 0/1/2）见 `docs/00-网口速查.md`。
+现场手段（不刷机）：`/sys/module/realtek/parameters/` 下 `rmii_mode`
+（0 = 只 probe 写一次，默认；1 = +up 按需补写；2 = +前 120s 每 5s 刷新；3 = +复位，已知会死）、
+`rmii_val`（绕开 DTB 直接给值，验证 DTB 属性是否生效）。
+细节见 `docs/00-网口速查.md`。
 
 ## 几条踩过的坑（刷机前值得看）
 

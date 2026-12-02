@@ -5,23 +5,24 @@
 >
 > ---
 >
-> **第八十二轮定案（先看这段，再看 §3 的代码）**
+> **第八十三轮定案（先看这段，再看 §3 的代码）**
 >
-> 网口现在是标准做法：**DTB 声明 + 驱动执行，rootfs 完全不碰 PHY。**
-> 镜像里没有 `mdio-scan`、没有 `phy_tune`、不需要 python3（`emac-netd.sh` 只做
-> modprobe / 拉起 eth0 / IP / DNS / 长断链重启）。
+> 网口是标准做法：**DTB 声明 + 驱动执行，rootfs 完全不碰 PHY。**
+> 镜像里没有 `mdio-scan`、没有 `phy_tune`、不需要 python3。
 >
-> 实现（`kernel/patches/apply_realtek_rmii.py`，默认 `rmii_mode=0`）：
-> - `.config_init`（probe 8.2s）**一个字都不写** —— 此刻 MAC 的 50MHz 还没输出，
->   写 `bit12=1` 会把 PHY 的 RMII 接收侧锁死（第七十九/八十轮实机：5 次写入全部
->   读回 `0x1f4a`，灯全灭、无链路，加重写也救不回，只有 BMCR 复位能解）；
-> - `.config_aneg`（每次 `ip link up`，EMAC 已使能）**先 BMCR 复位，再写 `0x1F4A`**；
-> - `.read_status` 只做看门狗：链路一直不起来就再写一次（25s 起翻倍、600s 封顶），
->   绝不回退 `0x0FFA`。
+> 但"写一次"不够。第八十二轮把写入挪到 `.config_aneg`、并在写前 BMCR 复位，
+> 实机是**灯全灭、carrier 恒 0、只有 MAC 没有 IP**。RTL8201F 在自协商过程中
+> 会按 strap 默认值重建 page 7，单次写入被冲掉；软复位又把 page 7 打回
+> `0x0FFA`，紧跟其后的写入落在 PHY 初始化过程中被吃掉。
 >
-> §3 的代码（在 `.config_init` 里写）只保留作原理参考，**以脚本为准**。
-> §7「共存」是第八十一轮的历史建议，第八十二轮已不采用：驱动的
-> `.config_aneg` 每次 up 都复位+重写，已经覆盖了原用户态兜底的职责。
+> 现在的实现（`kernel/patches/apply_realtek_rmii.py`，默认 `rmii_mode=0`）：
+> - `.config_init`（probe ≈8.2s）写一次 —— 能通的镜像就是这个时机，它 hold 住了；
+> - `.config_aneg`（每次 `ip link up`）再写一次，**不复位**；
+> - `.read_status` 链路没起来时每秒读回核对，被冲回 `0x0FFA` 就补写；
+>   前 60s 每 10s 打一行 `BMCR/BMSR/RMSR`。
+>
+> §3 的代码（在 `.config_init` 里写、且只写一次）只保留作原理参考，以脚本为准。
+> §7「共存」是第八十一轮的历史建议，已不采用：驱动自己就干了用户态兜底那件事。
 
 ## 0. 为什么纯 DTS 不行
 
@@ -177,7 +178,7 @@ REF_CLK，RMII 接收侧就此锁死：之后 MAC 时钟起来了、第 2 次把
 | rootfs 里要 python3 | **是**（27KB base64 + 解释器） | 否（第八十二轮已删） | 否 |
 | 生效时刻 | 开机 ~31s（模块+3 次重试） | 每次 `ip link up`（EMAC 已使能） | — |
 | PHY 复位后自动恢复 | **是**（每 20s 核对） | **是**（`.config_aneg` + `.read_status` 看门狗） | — |
-| probe 阶段写 PHY | 不写 | **不写**（写就锁死，见第八十一轮） | — |
+| probe 阶段写 PHY | 不写 | **写**（第八十三轮实机：probe 写才是能通那一刻） | — |
 | 同款板子照抄 | 刷 rootfs 即得 | 改 DTS 两行 + 打补丁 | — |
 | 能不能做到 | 已验收 | 可行，需验证 | **不行** |
 
@@ -234,6 +235,6 @@ grep -A3 "PHY_ID_MATCH_EXACT(0x001cc816)" drivers/net/phy/realtek.c \
 而且内核里已经有 `realtek,aldps-enable` 这个先例。** 代价是重编内核；收益是甩掉 python3
 和 27KB base64、开机更早通网。
 
-第七十四轮已按本文落地，第八十二轮把写入时机修正为 `.config_aneg`（先复位再写）并清掉
-用户态兜底：DTS 加两个属性、`apply_realtek_rmii.py` 注入驱动、`build.yml` 加调用与自检。
-下一次编译出来的 `boot.img` 即可验收。
+第七十四轮已按本文落地，第八十三轮把"写一次"改成"probe 写 + up 再写 + 每秒核对补写"，
+并把用户态兜底彻底清掉：DTS 加两个属性、`apply_realtek_rmii.py` 注入驱动、
+`build.yml` 加调用与 17 条自检。下一次编译出来的 `boot.img` 即可验收。

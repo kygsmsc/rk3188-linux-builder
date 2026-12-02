@@ -3,38 +3,45 @@
 """给 v6.12 的 drivers/net/phy/realtek.c 注入 RTL8201FN 的 RMII 配置。
 
 设计目标：网口完全由「DTB 属性 + 内核驱动」决定，rootfs 不碰任何 PHY 寄存器。
-镜像里不再需要 python3 / mdio-scan / 用户态守护去 bit-bang MDIO。
+镜像里不需要 python3 / mdio-scan / 用户态守护去 bit-bang MDIO。
 
 做什么：
   1. 从 DTS 读两个属性（phy0 节点）：
        realtek,rmii-slave;              -> RMSR bit12=1，PHY 收 SoC 送来的 50MHz
        realtek,rmii-rx-offset = <4>;    -> RMSR bits7:4=4（默认 15 会采在跳变沿上）
-     合成 RMSR(Page7 Reg0x10) = 0x1F4A，用 phy_write_paged() 写入并读回校验。
-  2. 挂三个钩子（只挂 RTL8201F / 0x001cc816 那一条，别家 PHY 不受影响）：
-       .config_init   probe/phy_init_hw 阶段：一个字都不写，只打一行日志
-       .config_aneg   每次 phy_start_aneg（= 每次 ip link up）：复位 + 写
-       .read_status   只做看门狗，绝不写回 strap 档位
-  3. 一个 module_param_cb 旋钮 rmii_mode（built-in 也能写），默认 0，只留三个值：
-       0: 每次 aneg 先 BMCR 复位再写（默认，生产用这个）
-       1: 每次 aneg 写，但不复位
-       2: up 之后约 8s 在 .read_status 里写（对照用）
+     合成 RMSR(Page7 Reg0x10) = 0x1F4A，手工选页写入并读回校验。
+  2. 三个钩子（只挂 RTL8201F / 0x001cc816，别家 PHY 不受影响）：
+       .config_init   probe 阶段写一次（唯一被实机证明有效的时机）
+       .config_aneg   按模式决定要不要补写；默认什么都不做
+       .read_status   链路没起来时每秒读回观察，前 60s 每 10s 打一行状态
+  3. 旋钮 /sys/module/realtek/parameters/（built-in 也能写）：
+       rmii_mode  0: 只在 probe 写一次，之后只观察（默认 = 能通镜像的形状）
+                  1: probe 写 + 每次 up 值不对才补写
+                  2: 1 + 链路没起来的前 120s 每 5s 无条件刷新一次
+                  3: probe 写 + up 写前 BMCR 复位（第八十二轮的形状，已知会死）
+       rmii_val   非 0 时绕开 DTB 直接用这个值（现场验证 DTB 是否生效）
 
-为什么写入点在 .config_aneg 而不是 .config_init（本板唯一的关键）：
-  bit12=1 的语义是"我等 MAC 送 50MHz 过来"。这颗 SoC 的 MAC 要等 arc_emac_open()
-  置了 R_CTRL.EN_MASK 才开始输出该时钟，而 .config_init 挂在 phy_probe()/
-  phy_init_hw() 上，早于 arc_emac_open()。在"没有时钟"的时候把 PHY 切成从属，
-  PHY 的 RMII 接收侧就锁在等时钟的状态：之后时钟来了、把同一个 0x1F4A 重写十遍，
-  链路也不会回来（第七十九/八十轮实机：5 次写入全部读回 0x1f4a，RJ45 灯全灭）。
-  只有 BMCR bit15 软复位能解，而 reboot 不掉 3.3V，坏状态还会跨软重启继承。
-  所以：写入必须发生在 EMAC 已使能之后，且写之前先复位。
+为什么默认「只在 probe 写一次」（第八十三轮，ttl-77 定案）：
+  ttl-77（第八十二轮镜像的串口实录）里，8.3s 有 `DT opt-in`、8.6s 起
+  `RMSR -> 0x1f4a` 成功、33/55/141/260/527s 又成功写了 4 次，ANEG 也重启了，
+  但 carrier 恒 0、`ethtool` 报 Link detected: no、灯全灭。值对、写成功、
+  重启多次都无效 —— 与能通镜像唯一的差别就是「写之前多做了一次 BMCR 软复位」。
+  机理：bit12=1 要 PHY 吃 MAC 的 50MHz；MAC 已经在驱动 REF_CLK 的时候复位 PHY，
+  复位期间 PHY 按 strap 回到 bit12=0（自己驱动同一个引脚），PHY 的 RMII 接收侧
+  就此 latch 在那个状态，之后写 page 7 只改寄存器、不改通路。
+  能通的镜像从头到尾没有复位：probe 写一次，之后再没碰过。
 
 注意 1：v6.12 已删除 genphy_config_init()，phy_probe() 里已自动调
 genphy_read_abilities()。钩子里绝不能补这个调用，否则
 "implicit declaration of function 'genphy_config_init'" 直接编译失败。
 
-注意 2：不要用 genphy_soft_reset()。它内部走 phy_modify() -> mutex_lock(&phydev->lock)，
-而 SIOCSMIIREG（mii-tool -F 等）会带着这把锁调 .config_aneg，会死锁。
-这里改用 __phy_read/__phy_write 手工做 BMCR 复位（phy_write_paged 本身也不上锁）。
+注意 2：不要用 phy_write_paged()/phy_write()/genphy_soft_reset()。
+phy_write_paged() 与 phy_write() 内部会 mutex_lock(&bus->mdio_lock)
+（v6.12: phy_lock_mdio_bus()），genphy_soft_reset() 会 mutex_lock(&phydev->lock)；
+而 .config_aneg / .read_status 都是在 phydev->lock 已持有的前提下被调用的。
+这里一律用 __phy_read/__phy_write 手工选页：
+        __phy_write(0x1f, page); __phy_write(reg, val); __phy_write(0x1f, 0);
+  与能通的用户态工具 mdio_scan 完全一致（page N -> set -> page 0）。
 
 用法：
   python3 kernel/patches/apply_realtek_rmii.py drivers/net/phy/realtek.c
@@ -55,23 +62,37 @@ FUNC = r'''
  * RTL8201FN: RMII clock direction and rx sampling phase, driven by DT.
  *
  * RMSR = Page 7 Register 0x10, power-on default 0x0FFA (bit12=0: the PHY
- * generates the 50MHz REF_CLK itself). On this board the MAC keeps its own
- * sclk_macref and ext_rmii is left unconnected, so two 50MHz sources drift
- * and the PHY samples TXD on moving edges: 50% loss on 62B frames, 85% on
- * 1518B. bit12=1 makes the PHY consume the MAC clock (one source, no drift)
- * and rx_offset 4 instead of the default 15 puts the sample point in the
- * measured stable window, which gives 0x1F4A.
+ * drives the 50MHz REF_CLK itself). On this board the MAC keeps its own
+ * sclk_macref and ext_rmii is left unconnected, so two 50MHz sources fight
+ * over one pin and the PHY samples TXD on moving edges: 50% loss on 62B
+ * frames, 85% on 1518B. bit12=1 makes the PHY consume the MAC clock (one
+ * source, no drift) and rx_offset 4 instead of the default 15 puts the
+ * sample point in the measured stable window, which gives 0x1F4A.
  *
- * Where the write happens matters as much as the value:
- * bit12=1 means "expect REF_CLK from the MAC", and the SoC only drives that
- * clock once arc_emac_open() sets R_CTRL.EN_MASK. .config_init runs from
- * phy_probe()/phy_init_hw(), i.e. before arc_emac_open(), so programming
- * there latches the PHY's RMII receiver while no clock exists: the link
- * never comes up, and rewriting the same value later does not help, only a
- * BMCR reset does. Hence the write lives in .config_aneg, which
- * phy_start_aneg() reaches on every `ip link up` (always after the MAC clock
- * is running), and it is preceded by a BMCR reset so a PHY left latched by
- * an earlier boot starts from a known state.
+ * The one thing that must not happen is a BMCR soft reset once the MAC is
+ * already driving REF_CLK. The reset drops the PHY back into the strap
+ * default (bit12=0) for the duration of the reset, i.e. both ends drive the
+ * shared clock pin; the PHY's RMII receiver then latches that state and a
+ * later write to page 7 changes the register (it reads back 0x1f4a) but not
+ * the receiver - no link, no LEDs, forever. ttl-77 is exactly that: five
+ * successful 0x1f4a writes, autoneg advertised and restarted, carrier 0.
+ * The image that worked never issued a reset: it wrote once from probe and
+ * nothing else.
+ *
+ * So rmii_mode=0 (default) is that image: write once at probe, then only
+ * observe. Modes 1..3 add the recovery steps separately, for boards that
+ * turn out to need them:
+ *   0: probe write only, then read-only tracing (default)
+ *   1: probe write + re-apply from .config_aneg when the value is wrong
+ *   2: 1 + unconditional refresh every 5s for the first 120s down
+ *   3: probe write + BMCR reset before the .config_aneg write (the shape
+ *      that failed on this board; kept as the counter-example)
+ *
+ * Page access is done by hand with __phy_write()/__phy_read(), the same
+ * sequence the userspace mdio_scan tool used (page 7 -> write 0x10 -> page
+ * 0), and the page is always put back to 0. phy_write_paged() would take the
+ * MDIO bus lock, and every entry point into .config_aneg/.read_status
+ * already holds phydev->lock.
  *
  * Opt-in per board; other RTL8201F designs keep their strap defaults:
  *   phy0: ethernet-phy@0 {
@@ -81,34 +102,35 @@ FUNC = r'''
  *           realtek,rmii-rx-offset = <4>;
  *   };
  */
-#define RTL8201F_RMSR_PAGE	0x7
+#define RTL8201F_PAGE_SEL	0x1f
+#define RTL8201F_RMSR_PAGE	0x07
 #define RTL8201F_RMSR_REG	0x10
 
-/*
- * Programming point. 0 is the default and the only value needed in
- * production; 1 and 2 exist so a board that thinks differently can be
- * A/B-ed without reflashing:
- *   0: every .config_aneg, BMCR reset first   (default)
- *   1: every .config_aneg, no reset
- *   2: ~8s after open, from .read_status
- */
 static int rmii_mode;
 
-/* RMSR still has to be applied on the next .config_aneg. Cleared once the
- * write happened, set again when the link goes away, so that every
- * `ip link up` re-applies it.
+/* Escape hatch for the bench: when non-zero this value is used instead of
+ * the DT properties, so a board whose DTB lost realtek,rmii-slave can be
+ * proven (and fixed on the spot) with
+ *   echo 0x1F4A > /sys/module/realtek/parameters/rmii_val
+ * without reflashing. 0 means "read the DT".
  */
-static bool rmii_armed = true;
-static unsigned int rmii_polls;
-static unsigned int rmii_down_polls;
-static unsigned int rmii_wait = 25;
+static int rmii_val;
+
+static unsigned int rmii_down;
+static unsigned int rmii_fixes;
+static unsigned int rmii_aneg_writes;
+static unsigned int rmii_refresh;
+static bool rmii_link_logged;
+static bool rmii_drift_logged;
 
 static void rmii_reset_state(void)
 {
-	rmii_armed = true;
-	rmii_polls = 0;
-	rmii_down_polls = 0;
-	rmii_wait = 25;
+	rmii_down = 0;
+	rmii_fixes = 0;
+	rmii_aneg_writes = 0;
+	rmii_refresh = 0;
+	rmii_link_logged = false;
+	rmii_drift_logged = false;
 }
 
 static int rmii_mode_set(const char *val, const struct kernel_param *kp)
@@ -119,7 +141,7 @@ static int rmii_mode_set(const char *val, const struct kernel_param *kp)
 	if (ret)
 		return ret;
 
-	if (rmii_mode < 0 || rmii_mode > 2)
+	if (rmii_mode < 0 || rmii_mode > 3)
 		rmii_mode = 0;
 
 	rmii_reset_state();
@@ -133,13 +155,24 @@ static const struct kernel_param_ops rmii_mode_ops = {
 };
 module_param_cb(rmii_mode, &rmii_mode_ops, &rmii_mode, 0644);
 MODULE_PARM_DESC(rmii_mode,
-		 "RTL8201F RMSR programming point: 0=aneg with BMCR reset (default), 1=aneg without reset, 2=8s after open");
+		 "RTL8201F RMSR: 0=probe write only (default), 1=+aneg re-apply, 2=+5s refresh while down, 3=+BMCR reset (known bad)");
 
-/* Fill *val when this board opts in through DT; -ENOENT otherwise. */
+module_param(rmii_val, int, 0644);
+MODULE_PARM_DESC(rmii_val,
+		 "RTL8201F: force this RMSR value, ignoring DT (0 = use DT, 0x1F4A = slave/offset4)");
+
+/* Fill *val when this board opts in through DT (or rmii_val); -ENOENT
+ * otherwise.
+ */
 static int rtl8201f_rmii_wanted(struct phy_device *phydev, u16 *val)
 {
 	struct device *dev = &phydev->mdio.dev;
 	u32 rx_off = 4;
+
+	if (rmii_val) {
+		*val = (u16)rmii_val;
+		return 0;
+	}
 
 	if (!dev->of_node ||
 	    !of_property_read_bool(dev->of_node, "realtek,rmii-slave"))
@@ -156,40 +189,83 @@ static int rtl8201f_rmii_wanted(struct phy_device *phydev, u16 *val)
 	return 0;
 }
 
-/* Write the value and read it back, so a page-select mismatch shows up in
- * dmesg right away instead of as mysterious packet loss on the bench.
+/*
+ * Paged access without phy_write_paged(): page 7 -> register -> back to the
+ * default page. Leaving the PHY on page 7 would make the following
+ * genphy_config_aneg() write BMCR/ADVERTISE into page 7, which is worse than
+ * doing nothing, so the page restore is unconditional.
  */
-static int rtl8201f_rmii_set(struct phy_device *phydev, u16 val, const char *why)
+static int rtl8201f_rmii_page_read(struct phy_device *phydev, u8 page, u8 reg)
+{
+	int ret;
+
+	ret = __phy_write(phydev, RTL8201F_PAGE_SEL, page);
+	if (ret)
+		return ret;
+
+	ret = __phy_read(phydev, reg);
+	__phy_write(phydev, RTL8201F_PAGE_SEL, 0);
+
+	return ret;
+}
+
+static int rtl8201f_rmii_page_write(struct phy_device *phydev, u8 page, u8 reg,
+				    u16 val)
+{
+	int ret;
+
+	ret = __phy_write(phydev, RTL8201F_PAGE_SEL, page);
+	if (ret)
+		return ret;
+
+	ret = __phy_write(phydev, reg, val);
+	__phy_write(phydev, RTL8201F_PAGE_SEL, 0);
+
+	return ret;
+}
+
+/* Write the value and read it back, so a page-select mistake shows up in
+ * dmesg instead of as a dead port on the bench.
+ */
+static void rtl8201f_rmii_apply(struct phy_device *phydev, u16 val,
+				const char *why, bool quiet)
 {
 	struct device *dev = &phydev->mdio.dev;
-	int ret, check;
+	int before, after, page;
 
-	ret = phy_write_paged(phydev, RTL8201F_RMSR_PAGE, RTL8201F_RMSR_REG, val);
-	if (ret < 0) {
-		dev_err(dev, "RTL8201F RMSR write failed: %d\n", ret);
-		return ret;
+	before = rtl8201f_rmii_page_read(phydev, RTL8201F_RMSR_PAGE,
+					 RTL8201F_RMSR_REG);
+	if (before < 0) {
+		dev_err(dev, "RTL8201F RMSR read failed: %d (%s)\n", before, why);
+		return;
 	}
 
-	check = phy_read_paged(phydev, RTL8201F_RMSR_PAGE, RTL8201F_RMSR_REG);
-	if (check < 0)
-		dev_warn(dev, "RTL8201F RMSR readback failed: %d\n", check);
-	else if ((check & 0x1fff) != (val & 0x1fff))
-		dev_warn(dev, "RTL8201F RMSR readback 0x%04x != 0x%04x (%s)\n",
-			 check, val, why);
-	else
-		dev_info(dev, "RTL8201F RMSR -> 0x%04x (%s)\n", val, why);
+	if (rtl8201f_rmii_page_write(phydev, RTL8201F_RMSR_PAGE,
+				     RTL8201F_RMSR_REG, val) < 0) {
+		dev_err(dev, "RTL8201F RMSR write failed (%s)\n", why);
+		return;
+	}
 
-	return 0;
+	after = rtl8201f_rmii_page_read(phydev, RTL8201F_RMSR_PAGE,
+					RTL8201F_RMSR_REG);
+	page = __phy_read(phydev, RTL8201F_PAGE_SEL);
+
+	if (after < 0)
+		dev_warn(dev, "RTL8201F RMSR readback failed: %d (%s)\n",
+			 after, why);
+	else if ((after & 0x1fff) != (val & 0x1fff))
+		dev_warn(dev,
+			 "RTL8201F RMSR 0x%04x -> wrote 0x%04x, readback 0x%04x (%s)\n",
+			 before, val, after, why);
+	else if (!quiet)
+		dev_info(dev, "RTL8201F RMSR 0x%04x -> 0x%04x (page %d, %s)\n",
+			 before, after, page, why);
 }
 
 /*
- * BMCR soft reset through the unlocked primitives.
- * genphy_soft_reset() would take phydev->lock, but SIOCSMIIREG reaches
- * .config_aneg with that lock already held, so calling it here can deadlock.
- *
- * The reset is not cosmetic: page 7 content survives a reboot (3.3V never
- * drops), so a PHY left latched by an earlier boot stays latched until
- * BMCR bit15 is written.
+ * BMCR soft reset through the unlocked primitives. Only rmii_mode=3 uses it,
+ * and that mode is expected to leave the port dead on this board: see the
+ * comment block at the top.
  */
 static void rtl8201f_rmii_reset(struct phy_device *phydev)
 {
@@ -223,99 +299,119 @@ static int rtl8201f_rmii_config_init(struct phy_device *phydev)
 		return 0;
 	}
 
-	/* Nothing to do here: no REF_CLK exists yet, see the comment block at
-	 * the top of this file. The write happens in .config_aneg.
+	dev_info(dev, "RTL8201F rmii: iface %d, target 0x%04x, mode %d\n",
+		 (int)phydev->interface, val, rmii_mode);
+
+	/* Probe is the one moment that is known to work: the PHY has just been
+	 * reset by phy_init_hw() while the MAC was not driving REF_CLK yet, so
+	 * there is no window in which both ends output the clock. Write here
+	 * and, in the default mode, never touch the register again.
 	 */
-	dev_info(dev,
-		 "RTL8201F rmii: DT opt-in, RMSR deferred until EMAC is up (mode %d)\n",
-		 rmii_mode);
+	rtl8201f_rmii_apply(phydev, val, "probe", false);
 
 	return 0;
 }
 
 static int rtl8201f_rmii_config_aneg(struct phy_device *phydev)
 {
+	int cur;
 	u16 val;
 
-	if ((rmii_mode == 0 || rmii_mode == 1) && rmii_armed) {
-		if (!rtl8201f_rmii_wanted(phydev, &val)) {
-			/* arc_emac_open() sets R_CTRL.EN_MASK and only then
-			 * calls phy_start(), whose phy_start_aneg() gets here:
-			 * the MAC clock is running by now, which is the only
-			 * moment bit12=1 can be programmed safely.
-			 */
-			rmii_armed = false;
-			rmii_down_polls = 0;
-			if (rmii_mode == 0)
-				rtl8201f_rmii_reset(phydev);
-			rtl8201f_rmii_set(phydev, val, "config_aneg (EMAC up)");
-		}
+	if (rmii_mode != 1 && rmii_mode != 2 && rmii_mode != 3)
+		return genphy_config_aneg(phydev);
+
+	if (rtl8201f_rmii_wanted(phydev, &val))
+		return genphy_config_aneg(phydev);
+
+	if (rmii_mode == 3) {
+		rtl8201f_rmii_reset(phydev);
+		rtl8201f_rmii_apply(phydev, val, "config_aneg after reset",
+				    rmii_aneg_writes++ >= 10);
+		return genphy_config_aneg(phydev);
 	}
+
+	cur = rtl8201f_rmii_page_read(phydev, RTL8201F_RMSR_PAGE,
+				      RTL8201F_RMSR_REG);
+	if (cur < 0 || (cur & 0x1fff) != (val & 0x1fff))
+		rtl8201f_rmii_apply(phydev, val, "config_aneg",
+				    rmii_aneg_writes++ >= 10);
 
 	return genphy_config_aneg(phydev);
 }
 
 static int rtl8201f_rmii_read_status(struct phy_device *phydev)
 {
+	struct device *dev = &phydev->mdio.dev;
+	int cur, bmsr, bmcr, ret;
 	u16 want;
-	unsigned int waited;
-	int ret;
 
 	ret = genphy_read_status(phydev);
 	if (ret < 0)
 		return ret;
 
-	rmii_polls++;
-
 	if (rtl8201f_rmii_wanted(phydev, &want))
 		return 0;
 
-	if (rmii_mode == 2 && rmii_armed) {
-		/* One poll per second, so 8 polls is roughly 8s after open:
-		 * the timing the old userspace tool effectively used.
-		 */
-		if (rmii_polls < 8)
-			return 0;
-		rmii_armed = false;
-		rtl8201f_rmii_set(phydev, want, "8s after open (mode 2)");
-		genphy_config_aneg(phydev);
-		return 0;
-	}
-
 	if (phydev->link) {
-		rmii_down_polls = 0;
-		rmii_wait = 25;
+		if (!rmii_link_logged) {
+			rmii_link_logged = true;
+			cur = rtl8201f_rmii_page_read(phydev, RTL8201F_RMSR_PAGE,
+						      RTL8201F_RMSR_REG);
+			dev_info(dev,
+				 "RTL8201F link up: %d Mbps %s duplex, RMSR=0x%04x, %u write(s) after probe\n",
+				 phydev->speed,
+				 phydev->duplex == DUPLEX_FULL ? "full" : "half",
+				 cur < 0 ? 0 : cur, rmii_aneg_writes + rmii_refresh);
+		}
+		rmii_down = 0;
 		return 0;
 	}
 
-	rmii_down_polls++;
+	rmii_link_logged = false;
+	rmii_down++;
 
-	/* Re-arm quietly after ~2s so a following `ip link up` (or any
-	 * phy_start_aneg) reprograms RMSR before ANEG restarts. No register
-	 * is touched in this branch.
+	cur = rtl8201f_rmii_page_read(phydev, RTL8201F_RMSR_PAGE,
+				      RTL8201F_RMSR_REG);
+
+	if (cur >= 0 && (cur & 0x1fff) != (want & 0x1fff)) {
+		rmii_fixes++;
+		if (rmii_mode == 0) {
+			/* Default mode observes only: the register drifting is
+			 * information for the next round, not something to fight
+			 * with a write while ANEG is running.
+			 */
+			if (!rmii_drift_logged) {
+				rmii_drift_logged = true;
+				dev_info(dev,
+					 "RTL8201F RMSR drifted to 0x%04x (want 0x%04x, t=%us), mode 0 leaves it alone\n",
+					 cur, want, rmii_down);
+			}
+		} else {
+			rtl8201f_rmii_apply(phydev, want, "drift", false);
+		}
+	}
+
+	/* Mode 2: unconditional refresh early on, for a PHY that latched its
+	 * receiver and only a fresh write can bring back.
 	 */
-	if (!rmii_armed && rmii_down_polls == 2)
-		rmii_armed = true;
+	if (rmii_mode == 2 && rmii_down <= 120 && (rmii_down % 5) == 0) {
+		rtl8201f_rmii_apply(phydev, want, "refresh",
+				    rmii_refresh++ >= 5);
+	}
 
-	/* Link stayed down: reprogram ourselves, with a doubling backoff so a
-	 * board with the cable pulled is not reset every 25s forever.
-	 * Never write 0x0FFA back: that strap value is the 50-85% loss state
-	 * here, i.e. "give up" would equal "break the port".
+	/* A short, bounded trace while the port is still coming up: BMCR and
+	 * BMSR say whether autoneg is even running, RMSR says whether the
+	 * value survived. Six lines in the first minute, then silence.
 	 */
-	if (rmii_down_polls < rmii_wait)
-		return 0;
-
-	waited = rmii_wait;
-	rmii_down_polls = 0;
-	rmii_wait *= 2;
-	if (rmii_wait > 600)
-		rmii_wait = 600;
-	rmii_armed = true;
-
-	dev_info(&phydev->mdio.dev,
-		 "RTL8201F rmii: no link for %us, re-programming (next retry in %us)\n",
-		 waited, rmii_wait);
-	genphy_config_aneg(phydev);
+	if (rmii_down <= 60 && (rmii_down % 10) == 0) {
+		bmcr = __phy_read(phydev, MII_BMCR);
+		bmsr = __phy_read(phydev, MII_BMSR);
+		dev_info(dev,
+			 "RTL8201F t=%us no link: BMCR=0x%04x BMSR=0x%04x RMSR=0x%04x\n",
+			 rmii_down,
+			 bmcr < 0 ? 0 : bmcr, bmsr < 0 ? 0 : bmsr,
+			 cur < 0 ? 0 : cur);
+	}
 
 	return 0;
 }
@@ -376,11 +472,12 @@ def main():
         f.write(src)
 
     print("[realtek-patch] patched %s" % path)
-    print("[realtek-patch]   + rtl8201f_rmii_wanted() / _set() / _reset()")
-    print("[realtek-patch]   + .config_init   (no write at probe: REF_CLK not running yet)")
-    print("[realtek-patch]   + .config_aneg   (BMCR reset + write 0x1F4A on every ip link up)")
-    print("[realtek-patch]   + .read_status   (watchdog: re-arm / re-program, 25s doubling backoff)")
-    print("[realtek-patch]   + rmii_mode sysfs knob (default 0 = reset+write)")
+    print("[realtek-patch]   + rtl8201f_rmii_wanted() / _page_read() / _page_write()")
+    print("[realtek-patch]   + rtl8201f_rmii_apply()  (manual page 0x1f select, no bus lock)")
+    print("[realtek-patch]   + .config_init   (probe write: the only proven-good timing)")
+    print("[realtek-patch]   + .config_aneg   (no-op by default, no BMCR reset anywhere)")
+    print("[realtek-patch]   + .read_status   (read-only watch + BMCR/BMSR/RMSR trace)")
+    print("[realtek-patch]   + rmii_mode (0..3) / rmii_val sysfs knobs")
     return 0
 
 

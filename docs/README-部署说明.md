@@ -3035,3 +3035,136 @@ ip link set eth0 down && sleep 1 && ip link set eth0 up
 ```
 
 三个值都只改「什么时候写」，写的内容永远是 DTS 决定的 `0x1F4A`。
+
+---
+
+# 第八十三轮：修「灯全灭、只有 MAC 没有 IP」
+
+## 现象
+
+刷第八十二轮镜像后：RJ45 指示灯一个都不亮，`ip a` 能看到 `eth0` 但只有 MAC、没有 IP。
+这说明驱动已经把 `eth0` 注册起来了（MAC 来自 DTB 的 `local-mac-address`），
+但 PHY 侧完全没有链路——carrier 恒 0，`emac-netd.sh` 因此不会去发 DHCP。
+
+## 与能通镜像的对照
+
+| | `rk3188-linux-fix`（能通） | 第八十二轮（不通） |
+|---|---|---|
+| RMSR 写入时机 | probe ≈8.2s，写一次 | 每次 `.config_aneg`，写前 BMCR 复位 |
+| 写后有没有人再核对 | **有**：`phy_tune()` 每轮读 `page7/0x10`，不是 `0x1F4A` 就补写 | 没有，靠 25s 起翻倍的看门狗 |
+| 页恢复 | `mdio-scan page 0` 显式收尾 | 依赖 `phy_write_paged()` 的自动 restore |
+
+## 三个可能的机制（都指向「值没在」）
+
+1. **单次写入被冲掉**：RTL8201F 在自协商推进过程中按 strap 默认值重建 page 7，
+   写完一次之后又被改回 `0x0FFA`；
+2. **复位把值清掉**：`BMCR=0x8000` 让 page 7 回到 `0x0FFA`，紧跟其后的写入落在
+   PHY 初始化过程中，被静默丢弃；
+3. **页没恢复**：若写完之后 PHY 停在 page 7，接下来 `genphy_config_aneg()` 的
+   `BMCR/ADVERTISE` 全部写进了 page 7 —— 自协商根本没跑起来，灯自然全灭。
+
+三种情况的表现完全一样，这也是为什么必须让驱动把「写完之后到底怎样」打进 dmesg。
+
+## 这一轮改了什么（3 个文件）
+
+| 文件 | 改动 |
+|---|---|
+| `kernel/patches/apply_realtek_rmii.py` | 重写：`.config_init` 恢复 probe 写；`.config_aneg` 写但不复位；`.read_status` 每秒读回核对、漂移即补写；页访问改手工 `0x1f` 选页并显式恢复 0，**不再用 `phy_write_paged()`**；新增 `rmii_val` 逃生口；默认 `rmii_mode=0` |
+| `.github/workflows/build.yml` | 守卫改成第 83 轮口径：三个编程点缺一不可、必须手工选页、禁止 `phy_write_paged()`、复位只能出现在 `mode==1` 分支、`rmii_val` 必须在；共 17 条 |
+| `docs/00-网口速查.md`、`README.md`、`docs/README-内核固化方案.md`、`docs/文件归位清单.md` | 叙述改为「值必须一直在」，补第八十二轮失败原因与 `rmii_val` 逃生口 |
+
+未改：DTS（属性值一个字节没动）、`rootfs/rootfs_inner.sh`（仍是纯链路 + IP）、
+`defconfig`、`parameter*.txt`。
+
+## 刷完先看这三行
+
+```sh
+dmesg | grep RTL8201F | head -6
+```
+
+期望：
+
+```
+RTL8201F RMSR 0x0ffa -> 0x1f4a (page 0, probe)
+RTL8201F RMSR 0x1f4a -> 0x1f4a (page 0, config_aneg)
+RTL8201F link up: 100 Mbps full duplex, RMSR=0x1f4a, 0 rewrite(s)
+```
+
+三种异常各对应一个方向：
+
+- 出现 `no realtek,rmii-slave, straps kept` → DTB 属性没进内核，现场用
+  `echo 0x1F4A > /sys/module/realtek/parameters/rmii_val` 先验证硬件，再回头修 DTB；
+- 出现 `RMSR drifted to 0x0ffa, rewrote 0x1f4a (t=Ns)` → 值确实被 PHY 冲掉，
+  第八十二轮那种单次写必然失败，这一轮的每秒核对正是为它准备的；
+- 出现 `(page N, ...)` 里 **N 不是 0** → 选页泄漏，`genphy_config_aneg()` 写到了错误页。
+
+## 现场 A/B（仍然不刷机）
+
+```sh
+ls /sys/module/realtek/parameters/
+# rmii_drift  rmii_mode  rmii_val
+echo 3 > /sys/module/realtek/parameters/rmii_mode   # 只靠每秒核对
+echo 2 > /sys/module/realtek/parameters/rmii_mode   # probe 不写，up 后 8s 写
+echo 1 > /sys/module/realtek/parameters/rmii_mode   # 写前先复位（第八十二轮的形状）
+echo 0 > /sys/module/realtek/parameters/rmii_mode   # 默认
+ip link set eth0 down && sleep 1 && ip link set eth0 up
+```
+
+## 第八十三轮（续）：ttl-77 把矛头指向 BMCR 复位
+
+`ttl-77.txt` 是第八十二轮镜像的串口实录，13 行 `dmesg | grep -i rtl8201f`：
+
+```
+[ 8.301] RTL8201F rmii: DT opt-in, RMSR deferred until EMAC is up (mode 0)
+[ 8.304] rockchip_emac 10204000.ethernet: connected to RTL8201F Fast Ethernet phy with id 0x1cc816
+[ 8.563] RTL8201F RMSR -> 0x1f4a (config_aneg (EMAC up))
+[33.529] RTL8201F rmii: no link for 25s, re-programming (next retry in 50s)
+[55.831] RTL8201F RMSR -> 0x1f4a (config_aneg (EMAC up))
+[106.809] no link for 50s  -> [141.142] RMSR -> 0x1f4a
+[244.089] no link for 100s -> [260.322] RMSR -> 0x1f4a
+[467.289] no link for 200s -> [527.511] RMSR -> 0x1f4a
+```
+
+读出来的事实：
+
+| 怀疑点 | 结论 |
+|---|---|
+| DTB 属性没进内核 | 排除，是 `DT opt-in` |
+| 写入失败 / 页不对 | 排除，每次都是 `RMSR -> 0x1f4a`，无 readback 警告 |
+| 写得太早（probe 阶段没时钟） | 排除，最早一次写入在 8.563s（`ip link up` 之后） |
+| 写得太晚 / 只写一次 | 排除，33.5s 起又写了 4 次，间隔递增 |
+| 值被 PHY 冲回 0x0FFA | 无证据，每次读回都是 0x1f4a |
+
+值对、ANEG 重启了 5 次、链路 8 分钟没起来 —— 与能通镜像唯一的差别就是
+**第八十二轮每次写之前多做了一次 BMCR 软复位**。
+
+所以这轮再收紧两点（都在 `apply_realtek_rmii.py` 里）：
+
+1. `.config_aneg` 改成「读回已经对就不重写」，只在不对时补写；
+2. `.read_status` 在链路没起来的**前 120 秒，每 5 秒无条件刷新一次** RMSR——
+   万一 PHY 已经把接收侧 latch 住，只有"之后再写一次"能把它拉回来，
+   而这个写入不能依赖"寄存器漂移"这个条件；
+3. `.config_init` 额外打印 `phy-mode iface N`（`4` = `PHY_INTERFACE_MODE_RMII`），
+   用来确认 DTB 的 `phy-mode` 真的落到驱动里。
+
+刷完的期望：`RTL8201F rmii: phy-mode iface 4, target RMSR 0x1f4a` → `probe` →
+`refresh`×N → `link up: 100 Mbps full duplex`。若 `iface` 不是 4，问题在 DTB 的
+`phy-mode`，与 PHY 寄存器无关。
+
+### 第八十三轮（再收紧）：默认只写一次
+
+`ethtool eth0` 在同一台机器上给出：`Advertised link modes` 全都有、`Advertised auto-negotiation: Yes`、
+`Link detected: no`。说明 `BMCR/ADVERTISE` 确实落在 page 0（没有选页泄漏）、自协商在跑，
+但 PHY 侧没有链路 —— 与上面的 BMCR 复位结论一致。
+
+因此默认模式改为**只在 probe 写一次，之后只读不写**（等于能通镜像的形状），
+其余动作全部收进 `rmii_mode` 旋钮：
+
+| rmii_mode | 行为 |
+|---|---|
+| 0（默认） | probe 写一次，之后只观察（每秒读回 + 前 60s 每 10s 打 BMCR/BMSR/RMSR） |
+| 1 | 0 + 每次 up 读回不对才补写 |
+| 2 | 1 + 链路没起来的前 120s 每 5s 无条件刷新 |
+| 3 | 0 + up 写前 BMCR 复位（第八十二轮形状，已知会死，保留作反证） |
+
+**刷完请拔 DC 电源冷启动 10 秒再上电**（`reboot` 不掉 3.3V，PHY 的 latch 状态会跨软重启存活）。
