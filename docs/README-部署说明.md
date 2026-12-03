@@ -2813,7 +2813,10 @@ cpufreq-dt: deferred probe pending: (reason unknown)
 
 - `rockchip,rk3188` 在 `cpufreq-dt-platdev.c` 白名单里（v6.12 第 73 行）✅
 - `CONFIG_CPUFREQ_DT=y` / `CONFIG_CPUFREQ_DT_PLATDEV=y` ✅
-- `CONFIG_MFD_RK808=y` / `CONFIG_REGULATOR_RK808=y` / `CONFIG_I2C_RK3X=y` ✅
+- `CONFIG_MFD_RK8XX_I2C=y` / `CONFIG_REGULATOR_RK808=y` / `CONFIG_I2C_RK3X=y` ✅
+  （**第八十六轮更正**：原来这里写的是 `CONFIG_MFD_RK808=y` 并打了 ✅，
+  但 6.12 已经把该符号改名为 `MFD_RK8XX_I2C`，旧写法会被 Kconfig 静默丢弃，
+  等于从来没打开过 —— 见本节末尾的结案）
 - `&cpu0..cpu3` 都写了 `cpu-supply = <&vdd_cpu>` ✅
 - `vcc_sys`、`vcc_io` 都是独立 `regulator-fixed`，无循环依赖 ✅
 
@@ -2822,6 +2825,38 @@ cpufreq-dt: deferred probe pending: (reason unknown)
 1. **rk808 挂在 i2c1 上没 probe 成功**（日志里完全没有 rk808 的 probe 输出，
    但手头日志多为片段，不能据此断定 i2c1 不通）；
 2. **regulator 注册比 cpufreq-dt 晚，且 deferred 重试没命中**。
+
+### 结案（第八十六轮）：符号名过期，驱动根本没编进内核
+
+实机证据（ttl-78 之后）：
+
+```
+ls /sys/bus/i2c/drivers/ | grep -i rk      →  空
+cat /sys/kernel/debug/devices_deferred     →  只有 cpufreq-dt
+zcat /proc/config.gz | grep RK808          →  空
+i2cdetect -y -r 1                          →  0x1b 有应答（芯片和总线都正常）
+```
+
+也就是说：**i2c1 是通的、PMIC 芯片是活的，但镜子里压根没有 rk8xx-i2c 驱动**。
+原因在 `drivers/mfd/Kconfig:1251`：v6.12 把符号改名了
+
+```
+config MFD_RK8XX_I2C
+        tristate "Rockchip RK805/RK808/RK809/RK816/RK817/RK818 Power Management Chip"
+        depends on I2C && OF
+        select MFD_RK8XX
+```
+
+而 `CONFIG_REGULATOR_RK808` / `CONFIG_COMMON_CLK_RK808` / `CONFIG_RTC_DRV_RK808`
+全都 `depends on MFD_RK8XX`。defconfig 里写的是旧名字 `CONFIG_MFD_RK808=y`，
+Kconfig 不认识、直接丢弃、构建照常成功 —— 于是三件事同时发生：
+
+- 没有 `pm_power_off` → `reboot: Power off not available: System halted instead`
+- 12 路 DCDC/LDO 一个都没注册 → FE2.1 hub 的 3.3V 没打开 → 6 个 USB 口全灭
+- `cpufreq-dt` 一直 deferred（等 `vdd_arm`），频率停在 bootloader 设的值
+
+修法：defconfig 换成 `CONFIG_MFD_RK8XX_I2C=y`，并在 CI 里加"符号存活检查"
+（defconfig 写了但 `.config` 里没有的符号全部列出来）+ 三个 PMIC 符号硬校验。
 
 ### 用 `cpufreq-diag.txt` 一次问清楚
 
