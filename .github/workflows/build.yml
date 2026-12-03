@@ -357,10 +357,34 @@ jobs:
         # scripts/config + olddefconfig：依赖由 Kconfig 自己算，写回格式也规范。
         # 后面第 C3 段会逐符号 grep 校验，缺就失败，不产"注定 panic"的包。
         # ========================================================
-        for sym in CONFIG_PARTITION_ADVANCED CONFIG_CMDLINE_PARTITION; do
+        for sym in CONFIG_PARTITION_ADVANCED CONFIG_CMDLINE_PARTITION \
+                   CONFIG_MFD_RK8XX_I2C CONFIG_REGULATOR_RK808 ; do
           scripts/config --enable "$sym"
         done
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" olddefconfig
+
+        # ========================================================
+        # 【第八十六轮：defconfig 符号"静默丢弃"检查】
+        # 事故现场：defconfig 里写的是 CONFIG_MFD_RK808=y，而 6.12 已经把这个
+        # 符号改名了（drivers/mfd/Kconfig:1251 -> config MFD_RK8XX_I2C）。
+        # Kconfig 对不认识的符号不报错、直接丢弃，于是构建"成功"，而镜像里：
+        #   没有 rk8xx-i2c 驱动 → RK808 的 12 路 DCDC/LDO 一个都不注册
+        #   → 没有 pm_power_off（关机只 halt，按 power 键再也起不来）
+        #   → cpufreq-dt 一直 deferred（等 vdd_arm 这个 regulator）
+        #   → FE2.1 hub 的 3.3V 没被打开 → 6 个 USB 口全灭
+        # 这类错误必须在构建期喊出来，不能等到刷机后看 dmesg。
+        # ========================================================
+        echo "===== defconfig 符号存活检查 ====="
+        dropped=0
+        while read -r sym; do
+          [ -n "$sym" ] || continue
+          if ! grep -q "^${sym}=" .config; then
+            echo "  ⚠️  被丢弃: ${sym}（Kconfig 里不存在或依赖不满足）"
+            dropped=$((dropped + 1))
+          fi
+        done < <(grep -oE '^CONFIG_[A-Za-z0-9_]+' \
+                   "$GITHUB_WORKSPACE/kernel/configs/rk3188_defconfig" | sort -u)
+        echo "  （被丢弃共 ${dropped} 个；仅告警，关键符号由下面单独硬校验）"
 
         echo "===== 关键符号校验 ====="
         # ========================================================
@@ -379,6 +403,23 @@ jobs:
           grep -q "^${sym}=y" .config || { echo "❌ ${sym} 未启用"; exit 1; }
           echo "  ✅ ${sym}=y"
         done
+        # ========================================================
+        # 【第八十六轮】RK808 电源管理链路（硬校验）
+        # ttL-78 实机证据：/sys/bus/i2c/drivers 下没有 rk8xx-i2c；/sys/class/regulator
+        # 只有 dummy/vsys/vcc_io（全是 DTS 里的 regulator-fixed）；debugfs 的
+        # devices_deferred 只剩 cpufreq-dt。也就是说 PMIC 驱动整个不存在。
+        # 6.12 的符号链：MFD_RK8XX_I2C → select MFD_RK8XX ← REGULATOR_RK808 依赖它。
+        # 三个缺一个，regulator/poweroff/cpufreq 全废，USB 也跟着没电。
+        # ========================================================
+        for sym in CONFIG_MFD_RK8XX CONFIG_MFD_RK8XX_I2C CONFIG_REGULATOR_RK808; do
+          grep -q "^${sym}=y" .config \
+            || { echo "❌ ${sym} 未启用（注意：6.12 已把 MFD_RK808 改名为 MFD_RK8XX_I2C）"; exit 1; }
+          echo "  ✅ ${sym}=y"
+        done
+        # clkout 是可选项，缺了不影响关机/USB，只告警
+        grep -q "^CONFIG_COMMON_CLK_RK808=y" .config \
+          && echo "  ✅ CONFIG_COMMON_CLK_RK808=y" \
+          || echo "  ⚠️  CONFIG_COMMON_CLK_RK808 未启用（无 consumer，可忽略）"
         # 网口符号：=y 或 =m 都算通过。
         # 第三十四轮起改成 =m（CONFIG_ARC_EMAC_CORE=m / CONFIG_EMAC_ROCKCHIP=m），
         # 靠 rootfs 里的 emac-late.service 在 systemd 早期之后再 modprobe，
