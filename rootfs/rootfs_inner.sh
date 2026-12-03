@@ -436,51 +436,55 @@ rm -f /etc/systemd/system/local-fs.target.wants/tmp.mount 2>/dev/null || true
 systemctl set-default multi-user.target 2>/dev/null || true
 systemctl enable serial-getty@ttyS2.service 2>/dev/null || true
 
-# ---- 第八十八~八十九轮：电源轻触开关的行为定义 ----
-# 硬件事实（PCB 实物 + RK808 datasheet Rev1.6 + 实机验证）：
-#   * 板载电源轻触开关只有一路 make 触点，接在 SoC 的 gpio0-4（gpio-keys
-#     "Key Power"，低有效）与 GND 之间；同一条网络同时进 RK808 的 PWRON(pin51)。
-#   * 实测证据：停掉 systemd-logind 后长按电源键 8~10 秒，PMIC 自己切断电源；
-#     手动写 DEV_OFF（0x4b bit0）让板子掉电后按住电源键 2 秒，能重新跑码上电。
-#     即 PWRON 唤醒通路是好的。
-#   * 剩下的是软件问题：上游 rk8xx 把处理器注册成 POWER_OFF_PREPARE 且 RK808
-#     写的是 DEV_OFF_RST，结果 poweroff 只 halt、还唤不醒。见
-#     kernel/patches/0004-mfd-rk8xx-dev-off-and-poweroff-handler.patch。
-# 默认行为：短按 = 干净关机（真断电），再短按 = 开机。
-# 要改成"按一下重启、不断电"：powerkey-mode reboot
+# ---- 第八十八~九十轮：电源轻触开关的行为定义（最终结论）----
+# 硬件事实（PCB 实物 + RK808 datasheet Rev1.6 + 三轮实机验证）：
+#   * 开关模块 = 6x6 轻触开关 + 红色 LED + 一颗 SOT-23 锁存电路。
+#     按一下 → 锁存置位 → 红灯常亮，同时把 RK808 的 PWRON(pin51) 持续拉低。
+#     灯亮 == PWRON 低，是同一根线的两个表现；再按不会释放，只有整机断电才复位。
+#   * 因此：Linux 运行时 PWRON 一直低，但驱动禁用了 PMIC 长按关机，所以不关；
+#     一旦软件写 DEV_OFF 让 PMIC 掉电，OFF 状态机把"PWRON 低"当成按键请求，
+#     立刻重新上电 —— 实测 ttl-79：`reboot: Power down` 之后紧接 DDR 初始化，
+#     间隔不到 1 秒，红灯全程亮着。
+#   * 也就是说：只要按过键（latch 置位），这块板子就无法靠 PMIC 断电停住，
+#     任何"关机"都会变成一次冷启动；只有拔 DC 才能复位 latch。
+#     原厂"通电跑码一小段停住"能成立，是因为那一刻 latch 还没置位（PWRON 高）。
+#     => 这颗键的实际语义从来就是"复位/开机"，不是"开关"。
+# 所以默认取"短按 = 干净重启"（不碰断电，不受 latch 影响，按一下必然有反应）；
+#   想要观感上的关机用 powerkey-mode halt（停系统、串口停住，但导轨仍带电）。
+# 注：0004 补丁仍然保留 —— 它修的是"poweroff 只 halt 不断电"的通用 bug，
+#   只是在这块板子上断电会被 latch 立刻拉起，所以不再作为默认电源键行为。
 mkdir -p /etc/systemd/logind.conf.d
 cat > /etc/systemd/logind.conf.d/90-powerkey.conf << 'LOGIND'
 [Login]
-HandlePowerKey=poweroff
-HandlePowerKeyLongPress=poweroff
+HandlePowerKey=reboot
+HandlePowerKeyLongPress=reboot
 HandleSuspendKey=ignore
 HandleHibernateKey=ignore
 HandleLidSwitch=ignore
 LOGIND
 cat > /usr/local/sbin/powerkey-mode << 'PKMODE'
 #!/bin/bash
-# 用法：powerkey-mode reboot | off | show
-#   off    : 按一下电源键 = 关机（真断电，再按一下开机）——默认
-#   reboot : 按一下电源键 = 重启（不断电，适合不想误关机的场合）
+# 用法：powerkey-mode reboot | halt | off | show
+#   reboot : 按一下电源键 = 干净重启（默认；等同原厂"按一下从头跑码"）
+#   halt   : 按一下电源键 = 停机。串口停住、红灯亮、不再输出，观感像关机；
+#            要再起来请长按 8 秒（PMIC 硬断电后被 latch 拉起 = 冷启动）。
+#   off    : 按一下电源键 = poweroff。本机会真断电，但 PWRON 仍被 latch 拉低，
+#            约 1 秒内自动重新上电，实际效果等于重启，不推荐。
 F=/etc/systemd/logind.conf.d/90-powerkey.conf
 [ -f "$F" ] || { echo "missing $F"; exit 1; }
+set_kp() {
+  sed -i "s/^HandlePowerKey=.*/HandlePowerKey=$1/; s/^HandlePowerKeyLongPress=.*/HandlePowerKeyLongPress=$1/" "$F"
+  systemctl restart systemd-logind 2>/dev/null || true
+  echo "--- 当前设置 ---"
+  grep -E '^HandlePowerKey' "$F"
+}
 case "$1" in
-  reboot)
-    sed -i 's/^HandlePowerKey=.*/HandlePowerKey=reboot/; s/^HandlePowerKeyLongPress=.*/HandlePowerKeyLongPress=reboot/' "$F"
-    ;;
-  off)
-    sed -i 's/^HandlePowerKey=.*/HandlePowerKey=poweroff/; s/^HandlePowerKeyLongPress=.*/HandlePowerKeyLongPress=poweroff/' "$F"
-    ;;
-  show|"")
-    grep -E '^HandlePowerKey' "$F"; exit 0
-    ;;
-  *)
-    echo "usage: powerkey-mode reboot|off|show"; exit 1
-    ;;
+  reboot) set_kp reboot ;;
+  halt)   set_kp halt ;;
+  off)    set_kp poweroff ;;
+  show|"") grep -E '^HandlePowerKey' "$F"; exit 0 ;;
+  *) echo "usage: powerkey-mode reboot|halt|off|show"; exit 1 ;;
 esac
-systemctl restart systemd-logind 2>/dev/null || true
-echo "--- 当前设置 ---"
-grep -E '^HandlePowerKey' "$F"
 PKMODE
 chmod +x /usr/local/sbin/powerkey-mode
 
