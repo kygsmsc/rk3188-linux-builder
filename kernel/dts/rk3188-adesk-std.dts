@@ -285,7 +285,14 @@
 			 * 若换到供电能力不同的板子，改这两个值即可，不用动内核。 */
 			vdd_cpu: DCDC_REG1 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <850000>; regulator-max-microvolt = <1400000>; regulator-name = "vdd_arm"; };
 			vdd_core: DCDC_REG2 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <1100000>; regulator-max-microvolt = <1100000>; regulator-name = "vdd_core"; };
-			vcc_ddr: DCDC_REG3 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <1200000>; regulator-max-microvolt = <1200000>; regulator-name = "vcc_ddr"; };
+			/* 第八十七轮：这里**不能**写 regulator-min/max-microvolt。
+			 * rk808-regulator.c 里 DCDC_REG3 是固定 1.2V（type=VOLTAGE、
+			 * n_voltages=1、ops=rk808_switch_ops、没有 list_voltage），
+			 * 写了 min/max 之后 regulator core 会去 map 1200000uV，
+			 * 没有可用的 list_voltage → 返回 -EINVAL，整个 regulator 子设备
+			 * probe 失败（实机：failed to register 2 regulator / error -22）。
+			 * 上游 rk3288-evb-rk808.dts 的 vcc_ddr 同样只写 always-on 和名字。 */
+			vcc_ddr: DCDC_REG3 { regulator-always-on; regulator-boot-on; regulator-name = "vcc_ddr"; };
 			vcc_io_rk: DCDC_REG4 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <3300000>; regulator-max-microvolt = <3300000>; regulator-name = "vcc_io"; };
 			vcc_33: LDO_REG1 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <3300000>; regulator-max-microvolt = <3300000>; regulator-name = "vcc_33"; };
 			vcc_18: LDO_REG2 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <1800000>; regulator-max-microvolt = <1800000>; regulator-name = "vcc_18"; };

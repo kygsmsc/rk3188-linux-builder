@@ -2858,6 +2858,21 @@ Kconfig 不认识、直接丢弃、构建照常成功 —— 于是三件事同�
 修法：defconfig 换成 `CONFIG_MFD_RK8XX_I2C=y`，并在 CI 里加"符号存活检查"
 （defconfig 写了但 `.config` 里没有的符号全部列出来）+ 三个 PMIC 符号硬校验。
 
+**改完还有第二道坎（第八十七轮）**：驱动进去以后，RK808 的 MFD 层 probe 成功
+（`/sys/bus/i2c/drivers/rk8xx-i2c/1-001b` 出现软链），但 regulator 子设备失败：
+
+```
+rk808-regulator rk808-regulator.1.auto: error -EINVAL: failed to register 2 regulator
+rk808-regulator rk808-regulator.1.auto: probe with driver rk808-regulator failed with error -22
+```
+
+`2` 是 `rk808_reg[]` 的下标，对应 **DCDC_REG3（vcc_ddr）**。它是固定 1.2V 轨：
+`type=VOLTAGE / n_voltages=1 / ops=rk808_switch_ops`，**没有 `list_voltage`**。
+DTS 里给它写 `regulator-min-microvolt/max-microvolt = <1200000>` 之后，regulator
+core 会去 map 这个电压，找不到可用的 `list_voltage` → `-EINVAL`，整个子设备
+probe 中止，12 路轨一个都不注册。上游 `rk3288-evb-rk808.dts` 的 `vcc_ddr` 就
+只写 `regulator-always-on` 和名字，没有 min/max。CI 里已加守卫禁止再写。
+
 ### 用 `cpufreq-diag.txt` 一次问清楚
 
 纯 ASCII、无 CR、`sh -n` 通过，只读（第 9 步会尝试设 governor）。
