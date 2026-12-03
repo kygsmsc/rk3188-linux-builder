@@ -640,12 +640,13 @@ jobs:
         # 两个点都要守住，少一个就退回"poweroff 只是 halt、按一下键还得拔 DC"：
         #   1) 注册成 SYS_OFF_MODE_POWER_OFF（PREPARE 会让 kernel_can_power_off()
         #      恒为 false，最后只打一句 "System halted instead"）；
-        #   2) RK808 写 DEV_OFF(bit0)，不能写 DEV_OFF_RST(bit3) —— 后者会把寄存器
-        #      全复位，PMIC 之后不再响应 PWRON，实测只能拔 DC 恢复。
+        #   2) RK808 写 DEV_OFF(bit0)，不写 DEV_OFF_RST(bit3) —— 两个位都能断电、
+        #      也都能被 PWRON 唤醒（实测），但 bit3 会把 PMIC 寄存器全复位成默认值，
+        #      普通关机不该有副作用，所以坚持用 bit0。
         grep -q "SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_HIGH" drivers/mfd/rk8xx-core.c \
           || { echo "❌ rk8xx 补丁未生效：POWER_OFF 处理器没注册（poweroff 会退化成 halt）"; exit 1; }
         if grep -A14 "case RK808_ID:" drivers/mfd/rk8xx-core.c | grep -q "bit = DEV_OFF_RST;"; then
-          echo "❌ RK808 还在写 DEV_OFF_RST（关机后 PWRON 唤不醒）"; exit 1
+          echo "❌ RK808 还在写 DEV_OFF_RST（会把 PMIC 寄存器全复位，应改 bit0 DEV_OFF）"; exit 1
         fi
         grep -A14 "case RK808_ID:" drivers/mfd/rk8xx-core.c | grep -q "bit = DEV_OFF;" \
           || { echo "❌ RK808 分支没有写 DEV_OFF"; exit 1; }
