@@ -436,6 +436,54 @@ rm -f /etc/systemd/system/local-fs.target.wants/tmp.mount 2>/dev/null || true
 systemctl set-default multi-user.target 2>/dev/null || true
 systemctl enable serial-getty@ttyS2.service 2>/dev/null || true
 
+# ---- 第八十八~八十九轮：电源轻触开关的行为定义 ----
+# 硬件事实（PCB 实物 + RK808 datasheet Rev1.6 + 实机验证）：
+#   * 板载电源轻触开关只有一路 make 触点，接在 SoC 的 gpio0-4（gpio-keys
+#     "Key Power"，低有效）与 GND 之间；同一条网络同时进 RK808 的 PWRON(pin51)。
+#   * 实测证据：停掉 systemd-logind 后长按电源键 8~10 秒，PMIC 自己切断电源；
+#     手动写 DEV_OFF（0x4b bit0）让板子掉电后按住电源键 2 秒，能重新跑码上电。
+#     即 PWRON 唤醒通路是好的。
+#   * 剩下的是软件问题：上游 rk8xx 把处理器注册成 POWER_OFF_PREPARE 且 RK808
+#     写的是 DEV_OFF_RST，结果 poweroff 只 halt、还唤不醒。见
+#     kernel/patches/0004-mfd-rk8xx-dev-off-and-poweroff-handler.patch。
+# 默认行为：短按 = 干净关机（真断电），再短按 = 开机。
+# 要改成"按一下重启、不断电"：powerkey-mode reboot
+mkdir -p /etc/systemd/logind.conf.d
+cat > /etc/systemd/logind.conf.d/90-powerkey.conf << 'LOGIND'
+[Login]
+HandlePowerKey=poweroff
+HandlePowerKeyLongPress=poweroff
+HandleSuspendKey=ignore
+HandleHibernateKey=ignore
+HandleLidSwitch=ignore
+LOGIND
+cat > /usr/local/sbin/powerkey-mode << 'PKMODE'
+#!/bin/bash
+# 用法：powerkey-mode reboot | off | show
+#   off    : 按一下电源键 = 关机（真断电，再按一下开机）——默认
+#   reboot : 按一下电源键 = 重启（不断电，适合不想误关机的场合）
+F=/etc/systemd/logind.conf.d/90-powerkey.conf
+[ -f "$F" ] || { echo "missing $F"; exit 1; }
+case "$1" in
+  reboot)
+    sed -i 's/^HandlePowerKey=.*/HandlePowerKey=reboot/; s/^HandlePowerKeyLongPress=.*/HandlePowerKeyLongPress=reboot/' "$F"
+    ;;
+  off)
+    sed -i 's/^HandlePowerKey=.*/HandlePowerKey=poweroff/; s/^HandlePowerKeyLongPress=.*/HandlePowerKeyLongPress=poweroff/' "$F"
+    ;;
+  show|"")
+    grep -E '^HandlePowerKey' "$F"; exit 0
+    ;;
+  *)
+    echo "usage: powerkey-mode reboot|off|show"; exit 1
+    ;;
+esac
+systemctl restart systemd-logind 2>/dev/null || true
+echo "--- 当前设置 ---"
+grep -E '^HandlePowerKey' "$F"
+PKMODE
+chmod +x /usr/local/sbin/powerkey-mode
+
 # ---- 第三十四~三十七轮：网口迟到初始化 + 自愈网络守护 ----
 # 实测时间线（ttl-27 ~ ttl-36）：
 #   * emac =y 内建时，eth0 在启动早期就存在 → PID1 在 4~6s 的 manager_preset_all()

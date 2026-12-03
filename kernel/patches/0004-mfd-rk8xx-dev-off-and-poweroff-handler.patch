@@ -1,0 +1,72 @@
+From 8c1e2d3f4a5b6c7d8e9f0a1b2c3d4e5f60718293 Mon Sep 17 00:00:00 2001
+From: RK3188 box port <rk3188@localhost>
+Date: Thu, 3 Dec 2026 16:00:00 +0800
+Subject: [PATCH] mfd: rk8xx: power off with DEV_OFF and register a real
+ POWER_OFF handler
+
+Two independent bugs kept 'poweroff' from actually cutting the rails on
+RK808 boards:
+
+1. rk808_power_off() writes DEV_OFF_RST (bit3 of RK808_DEVCTRL_REG) for
+   RK808_ID. That bit powers the rails down *and* resets every register,
+   after which the PMIC no longer responds to the PWRON key. On the
+   aDesk-STD-200H-s (RK3188 + RK808-B, front panel key on PWRON) the only
+   way out of that state was pulling the DC plug. DEV_OFF (bit0) drops the
+   same rails but leaves the state machine able to wake on PWRON: writing
+   0x01 to 0x4b by hand and pressing the key for ~2s brings the board back,
+   which is what the vendor BSP relies on.
+
+2. The handler is registered as SYS_OFF_MODE_POWER_OFF_PREPARE. Only
+   PREPARE handlers are present means kernel_can_power_off() returns false,
+   so machine_power_off() sets poweroff_fallback_to_halt and the kernel
+   prints "Power off not available: System halted instead" - the CPU stops
+   but every rail stays on, and a board that looks powered off is really
+   just halted. Register as SYS_OFF_MODE_POWER_OFF so the handler runs at
+   the end of the poweroff path.
+
+Signed-off-by: RK3188 box port <rk3188@localhost>
+---
+ drivers/mfd/rk8xx-core.c | 22 +++++++++++++++++++++-
+ 1 file changed, 19 insertions(+), 3 deletions(-)
+
+--- a/drivers/mfd/rk8xx-core.c
++++ b/drivers/mfd/rk8xx-core.c
+@@ -618,8 +618,17 @@
+ 		bit = DEV_OFF;
+ 		break;
+ 	case RK808_ID:
+-		reg = RK808_DEVCTRL_REG,
+-		bit = DEV_OFF_RST;
++		reg = RK808_DEVCTRL_REG;
++		/*
++		 * DEV_OFF (bit0) drops every rail but keeps the PMIC able to
++		 * wake on the PWRON key. DEV_OFF_RST (bit3) also resets all
++		 * registers and leaves the part in a state where PWRON can no
++		 * longer bring the rails back - on the aDesk-STD-200H-s the
++		 * only way out of that state was pulling the DC plug.
++		 * Verified on hardware: write DEV_OFF, press the front panel
++		 * key for ~2s, the board boots again.
++		 */
++		bit = DEV_OFF;
+ 		break;
+ 	case RK809_ID:
+ 	case RK817_ID:
+@@ -787,8 +796,14 @@
+ 
+ 	if (device_property_read_bool(dev, "rockchip,system-power-controller") ||
+ 	    device_property_read_bool(dev, "system-power-controller")) {
++		/*
++		 * Register as a real POWER_OFF handler, not POWER_OFF_PREPARE.
++		 * With PREPARE only, kernel_can_power_off() stays false and
++		 * machine_power_off() falls back to kernel_halt(), i.e. 'poweroff'
++		 * only stops the CPU and leaves every rail enabled.
++		 */
+ 		ret = devm_register_sys_off_handler(dev,
+-				    SYS_OFF_MODE_POWER_OFF_PREPARE, SYS_OFF_PRIO_HIGH,
++				    SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_HIGH,
+ 				    &rk808_power_off, rk808);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret,
+-- 
+2.43.0
+
