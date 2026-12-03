@@ -876,6 +876,24 @@ jobs:
         assert re.search(r'mmc1\s*=\s*&emmc', aliases), \
             '❌ aliases 必须保留 mmc1 = &emmc（否则 eMMC 会变成 mmcblk0，root=/dev/mmcblk1p1 失效）'
         print('  ✅ aliases 保留 mmc1 = &emmc（eMMC 固定 /dev/mmcblk1）')
+
+        # ========================================================
+        # 【第八十七轮】DCDC_REG3 不许写 min/max 电压
+        # rk808-regulator.c: rk808_reg[] 里 DCDC_REG3 是
+        #   .type = REGULATOR_VOLTAGE, .n_voltages = 1,
+        #   .ops = &rk808_switch_ops   (没有 list_voltage / map_voltage)
+        # 一旦 DTS 写了 regulator-min/max-microvolt，regulator core 会去 map
+        # 1200000uV，找不到可用的 list_voltage → -EINVAL，整个 regulator 子设备
+        # probe 失败（实机：failed to register 2 regulator / error -22），
+        # 结果 12 路轨一个都不注册。上游 rk3288-evb-rk808.dts 的 vcc_ddr
+        # 也只写 always-on 和名字。
+        # ========================================================
+        m = re.search(r'DCDC_REG3\s*\{([^}]*)\}', src)
+        assert m, '❌ dts 里找不到 DCDC_REG3'
+        _d3 = m.group(1)
+        assert 'regulator-min-microvolt' not in _d3 and 'regulator-max-microvolt' not in _d3, \
+            '❌ DCDC_REG3(vcc_ddr) 是固定 1.2V，不能写 regulator-min/max-microvolt（会让整个 PMIC 注册失败）'
+        print('  ✅ DCDC_REG3 未写 min/max（固定轨写法正确）')
         PY
 
     # ============================================================
