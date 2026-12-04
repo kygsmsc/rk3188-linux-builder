@@ -135,6 +135,34 @@
 	};
 
 	/* ============================================================
+	 * 第九十一轮：USB 供电使能脚（gpio0-3 = GPIO0_A3）
+	 * ============================================================
+	 * 实机证据：
+	 *   gpioset 0 3=1 之后，万用表在 USB 口上量到 5V；
+	 *   进程释放后 5V 消失。说明这根脚就是这 6 个口的总电源开关。
+	 *
+	 * 为什么做成 fixed regulator：
+	 *   regulator-always-on 会让内核在初始化阶段就把它拉高，
+	 *   跟原厂 Android 上电即给口的做法一致，不再依赖手动 gpioset。
+	 *   （同 SoC 的 Radxa Rock 板也是用 gpio0 的 pin3 控制 host VBUS，
+	 *     写法是 regulator-fixed + enable-active-high。）
+	 *
+	 * 若后续实测发现它其实是 FE2.1 的 XRSTJ（pin50）而不是 5V 开关，
+	 * 本节点同样适用 —— 复位脚也要常高，只是 regulator-name 名不副实，
+	 * 功能不受影响。
+	 * ============================================================ */
+	usb_pwr: usb-pwr-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc5v0_usb";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&gpio0 RK_PA3 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/* ============================================================
 	 * 第二十三轮：MDIO 改成 GPIO 软件模拟总线（bit-bang）
 	 * ============================================================
 	 * 依据一（原厂固件）：从原机 kernel.img 里提取到的字符串是
@@ -198,6 +226,18 @@
 		phy7: ethernet-phy@7 { reg = <7>; };
 	};
 
+	/* 第九十一轮：删掉 gpio-keys 的电源键节点。
+	 * 原因有两层：
+	 *  1) 这颗键的真实语义是"开机/复位"（见 rootfs 里 latch 机制说明）。系统
+	 *     运行中按键不该有任何动作，交给 logind 处理恰恰是之前"按一下就重启、
+	 *     红灯常亮、无限循环"的来源；
+	 *  2) 更关键的是：gpio-keys 一注册，gpio0-4 这条线就被内核独占，
+	 *     用户态的 gpioget 读它会报 "Device or resource busy"，我们想做的
+	 *     "开机门禁"（没按键就停住）就没法判断按键状态。
+	 * 删掉之后：按键在 Linux 里不再产生任何事件（按了没反应，正是要的效果），
+	 * 同时这条线被释放，powerkey-gate 脚本可以用 gpioget 直接读电平。
+	 * 需要恢复"短按=重启"时，把下面这段恢复即可（但要同时关掉 powerkey-gate）。
+	 *
 	gpio-keys {
 		compatible = "gpio-keys";
 		autorepeat;
@@ -209,6 +249,26 @@
 			wakeup-source;
 			debounce-interval = <100>;
 		};
+	};
+	*/
+
+	/* 第九十一轮：USB 5V 使能。
+	 * 实机验证（第 91 轮）：把 gpio0-3 拉高，6 个 USB 口的 VBUS 立刻有 5V；
+	 * 拉低则全部为 0V。也就是说这颗脚就是 USB 供电的负载开关使能，而 Linux 侧
+	 * 从来没有任何代码去拉它 —— 这正是"U 盘灯不亮、口上量不到 5V"的直接原因。
+	 * 写法照 Rockchip 自家参考板 rk3188-radxarock.dts 的 vcc_host：
+	 * regulator-fixed + enable-active-high + always-on，内核 probe 时自动拉高。
+	 * 注意：它只负责"口上有 5V"；FE2.1 hub 芯片自身的 3.3V/复位是另一条线，
+	 * 那部分要靠万用表量 pin9/pin16/pin50 才能定位，不在这个节点里。 */
+	usb_5v: usb-5v-regulator {
+		compatible = "regulator-fixed";
+		enable-active-high;
+		gpio = <&gpio0 RK_PA3 GPIO_ACTIVE_HIGH>;
+		regulator-name = "usb-5v";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		regulator-always-on;
+		regulator-boot-on;
 	};
 
 	gpio-leds {

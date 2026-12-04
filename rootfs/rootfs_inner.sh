@@ -137,7 +137,7 @@ if [ -x /usr/sbin/iptables-legacy ]; then
 fi
 
 apt-get install -y -qq --no-install-recommends \
-  util-linux usbutils dosfstools ntfs-3g exfat-fuse eject
+  util-linux usbutils dosfstools ntfs-3g exfat-fuse eject i2c-tools gpiod
 
 cat > /etc/udev/rules.d/99-usb-storage-mount.rules << 'UDEV'
 ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z][0-9]", ENV{SYSTEMD_WANTS}+="usb-mount@%k.service"
@@ -449,44 +449,92 @@ systemctl enable serial-getty@ttyS2.service 2>/dev/null || true
 #     任何"关机"都会变成一次冷启动；只有拔 DC 才能复位 latch。
 #     原厂"通电跑码一小段停住"能成立，是因为那一刻 latch 还没置位（PWRON 高）。
 #     => 这颗键的实际语义从来就是"复位/开机"，不是"开关"。
-# 所以默认取"短按 = 干净重启"（不碰断电，不受 latch 影响，按一下必然有反应）；
-#   想要观感上的关机用 powerkey-mode halt（停系统、串口停住，但导轨仍带电）。
-# 注：0004 补丁仍然保留 —— 它修的是"poweroff 只 halt 不断电"的通用 bug，
-#   只是在这块板子上断电会被 latch 立刻拉起，所以不再作为默认电源键行为。
+# 第九十一轮：按用户要求改成"开机门禁"语义 ——
+#   * 插拔 DC 后，若没人按键，启动到一半（systemd 早期）主动写 DEV_OFF 让 PMIC
+#     断电停住。此刻 latch 尚未置位、PWRON 为高，PMIC 会老老实实停在 OFF；
+#   * 短按电源键 → latch 置位、PWRON 变低 → PMIC 上电 → 这次门禁读到低电平，
+#     放行，一路跑到登录；
+#   * 进系统后 gpio-keys 节点已删（见 DTS），按键不再产生任何事件，按了没反应；
+#   * 想再来一次只能拔插 DC（latch 只有在整机断电后才复位）。
+# 注：0004 补丁仍然保留 —— 它修的是"poweroff 只 halt 不断电"的通用 bug。
 mkdir -p /etc/systemd/logind.conf.d
 cat > /etc/systemd/logind.conf.d/90-powerkey.conf << 'LOGIND'
 [Login]
-HandlePowerKey=reboot
-HandlePowerKeyLongPress=reboot
+HandlePowerKey=ignore
+HandlePowerKeyLongPress=ignore
 HandleSuspendKey=ignore
 HandleHibernateKey=ignore
 HandleLidSwitch=ignore
 LOGIND
+
+# ---- 第九十一轮：开机门禁 powerkey-gate ----
+# 目标行为（用户原话）：
+#   插拔 DC → 跑码一小段就停住 → 短按电源键（红灯亮）→ 重新跑码到登录
+#   → 进系统后按键不再有任何作用，除非重新拔插 DC。
+# 实现要点：
+#   1) gpio0-4 是按键线（低有效）。DTS 里已删掉 gpio-keys，这条线不再被内核独占，
+#      用户态可以用 gpioget 直接读电平；
+#   2) 读到低（已经按过 / latch 置位）→ 直接放行，正常启动；
+#      连续 5 秒读到高（没人按键）→ 写 /var/lib/powerkey-gate.once 后写 PMIC
+#      DEV_OFF(0x4b bit0) 断电。此时 PWRON 为高，PMIC 停在 OFF 不会自己起来；
+#   3) 下一次开机只要看到 .once 就先删掉它并放行 —— 这是防呆：万一这条线读不到
+#      低电平，也不会出现"永远开不了机"的死循环，最多是每次冷启动多停一次。
+#   4) 任一工具缺失或读线报错，一律正常启动，绝不因为门禁把自己锁死。
+cat > /usr/local/sbin/powerkey-gate << 'PGATE'
+#!/bin/bash
+ONCE=/var/lib/powerkey-gate.once
+if [ -f "$ONCE" ]; then
+    rm -f "$ONCE"
+    exit 0
+fi
+command -v gpioget >/dev/null 2>&1 || exit 0
+command -v i2cset >/dev/null 2>&1 || exit 0
+i=0
+while [ "$i" -lt 25 ]; do
+    v=$(gpioget 0 4)
+    [ $? -ne 0 ] && exit 0
+    [ "$v" = "0" ] && exit 0
+    sleep 0.2
+    i=$((i + 1))
+done
+mkdir -p /var/lib
+touch "$ONCE"
+sync
+i2cset -y -f 1 0x1b 0x4b 0x01
+exit 0
+PGATE
+chmod +x /usr/local/sbin/powerkey-gate
+
+cat > /etc/systemd/system/powerkey-gate.service << 'PGSVC'
+[Unit]
+Description=Power key boot gate (第91轮)
+After=local-fs.target
+Before=systemd-user-sessions.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/powerkey-gate
+TimeoutStartSec=30
+[Install]
+WantedBy=multi-user.target
+PGSVC
+
 cat > /usr/local/sbin/powerkey-mode << 'PKMODE'
 #!/bin/bash
-# 用法：powerkey-mode reboot | halt | off | show
-#   reboot : 按一下电源键 = 干净重启（默认；等同原厂"按一下从头跑码"）
-#   halt   : 按一下电源键 = 停机。串口停住、红灯亮、不再输出，观感像关机；
-#            要再起来请长按 8 秒（PMIC 硬断电后被 latch 拉起 = 冷启动）。
-#   off    : 按一下电源键 = poweroff。本机会真断电，但 PWRON 仍被 latch 拉低，
-#            约 1 秒内自动重新上电，实际效果等于重启，不推荐。
-F=/etc/systemd/logind.conf.d/90-powerkey.conf
-[ -f "$F" ] || { echo "missing $F"; exit 1; }
-set_kp() {
-  sed -i "s/^HandlePowerKey=.*/HandlePowerKey=$1/; s/^HandlePowerKeyLongPress=.*/HandlePowerKeyLongPress=$1/" "$F"
-  systemctl restart systemd-logind 2>/dev/null || true
-  echo "--- 当前设置 ---"
-  grep -E '^HandlePowerKey' "$F"
-}
+# 用法：powerkey-mode gate | off | show
+#   gate : 启用开机门禁（默认）—— 插拔 DC 后必须短按电源键才会继续启动
+#   off  : 关闭门禁 —— 插电直接进系统；按键在系统里本来就没有任何作用
+#   show : 查看当前状态
+SVC=powerkey-gate.service
 case "$1" in
-  reboot) set_kp reboot ;;
-  halt)   set_kp halt ;;
-  off)    set_kp poweroff ;;
-  show|"") grep -E '^HandlePowerKey' "$F"; exit 0 ;;
-  *) echo "usage: powerkey-mode reboot|halt|off|show"; exit 1 ;;
+  gate) systemctl enable --now "$SVC" 2>/dev/null; echo "开机门禁: 已启用（插电后需按一下电源键才继续启动）" ;;
+  off|ignore) systemctl disable --now "$SVC" 2>/dev/null; echo "开机门禁: 已关闭（插电直接进系统）" ;;
+  show|"") systemctl is-enabled "$SVC" 2>/dev/null || echo disabled ;;
+  *) echo "usage: powerkey-mode gate|off|show"; exit 1 ;;
 esac
 PKMODE
 chmod +x /usr/local/sbin/powerkey-mode
+
+systemctl enable powerkey-gate.service 2>/dev/null || true
 
 # ---- 第三十四~三十七轮：网口迟到初始化 + 自愈网络守护 ----
 # 实测时间线（ttl-27 ~ ttl-36）：
