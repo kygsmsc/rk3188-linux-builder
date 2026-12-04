@@ -507,15 +507,20 @@ chmod +x /usr/local/sbin/powerkey-gate
 
 cat > /etc/systemd/system/powerkey-gate.service << 'PGSVC'
 [Unit]
-Description=Power key boot gate (第91轮)
+Description=Power key boot gate (第92轮·提前到 sysinit)
+# 第92轮：停机点从 multi-user(~10s) 提前到 sysinit(~2s)，观感上"跑码几十行就停"。
+# DefaultDependencies=no 是为了允许排在 sysinit.target 之前；
+# After=local-fs.target 保证 rootfs 已可写（.once 标记写在 /var/lib）。
+# 脚本本身有防呆：gpioget/i2cset 缺失或读线失败一律放行，不会把机器锁死。
+DefaultDependencies=no
 After=local-fs.target
-Before=systemd-user-sessions.service
+Before=sysinit.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/powerkey-gate
 TimeoutStartSec=30
 [Install]
-WantedBy=multi-user.target
+WantedBy=sysinit.target
 PGSVC
 
 cat > /usr/local/sbin/powerkey-mode << 'PKMODE'
@@ -535,6 +540,35 @@ PKMODE
 chmod +x /usr/local/sbin/powerkey-mode
 
 systemctl enable powerkey-gate.service 2>/dev/null || true
+
+# ---- 第九十二轮：禁止 USB 自动挂起（dwc2 hibernation 修复的运行时兜底） ----
+# 背景见 docs/92-USB休眠与更早门禁.md。cmdline 已经加了
+#   usbcore.autosuspend=-1 dwc2.power_down=0
+# 这里再在系统侧钉一遍，双保险（cmdline 优先，此处只是运行期兜底/可现场调整）。
+cat > /usr/local/sbin/usb-no-autosuspend << 'USBPF'
+#!/bin/bash
+# 禁止 USB 设备自动挂起：避免根 hub autosuspend 触发 dwc2 的 hibernation，
+# 一旦进入 hibernation，0x101c0000 整块寄存器读回 0、写入被丢弃、端口再也回不来。
+echo -1 > /sys/module/usbcore/parameters/autosuspend 2>/dev/null
+for d in /sys/bus/usb/devices/usb*; do
+    [ -d "$d/power" ] || continue
+    echo on > "$d/power/control" 2>/dev/null
+done
+exit 0
+USBPF
+chmod +x /usr/local/sbin/usb-no-autosuspend
+
+cat > /etc/systemd/system/usb-no-autosuspend.service << 'USBSVC'
+[Unit]
+Description=USB 禁止自动挂起（第92轮）
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/usb-no-autosuspend
+[Install]
+WantedBy=multi-user.target
+USBSVC
+systemctl enable usb-no-autosuspend.service 2>/dev/null || true
+
 
 # ---- 第三十四~三十七轮：网口迟到初始化 + 自愈网络守护 ----
 # 实测时间线（ttl-27 ~ ttl-36）：
