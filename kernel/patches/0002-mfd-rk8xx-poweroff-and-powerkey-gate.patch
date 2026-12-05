@@ -59,7 +59,7 @@ Two things for aDesk-STD-200H-s (RK3188 + RK808-B):
  		break;
  	case RK809_ID:
  	case RK817_ID:
-@@ -664,6 +674,83 @@
+@@ -664,6 +674,92 @@
  	return NOTIFY_DONE;
  }
  
@@ -112,6 +112,15 @@ Two things for aDesk-STD-200H-s (RK3188 + RK808-B):
 +	}
 +	if (!key) {
 +		dev_warn(dev, "powerkey-gate: no key gpio, booting through\n");
++		return;
++	}
++
++	/* 一次冷启动只拦一次：开机瞬间这条线若已经处于“按下”，说明锁存早就置位了
++	 * （面板键按过、或长按 10s 硬件复位后的重启），必须直接放行，
++	 * 否则会变成“断电→锁存把 PWRON 拉回上电→再断电”的死循环。 */
++	val = gpiod_get_value_cansleep(key);
++	if (val > 0) {
++		dev_info(dev, "powerkey-gate: key already asserted, booting straight on\n");
 +		return;
 +	}
 +
