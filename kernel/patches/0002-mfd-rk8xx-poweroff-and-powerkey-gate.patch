@@ -1,0 +1,170 @@
+From 8c1e2d3f4a5b6c7d8e9f0a1b2c3d4e5f60718293 Mon Sep 17 00:00:00 2001
+From: RK3188 box port <rk3188@localhost>
+Date: Sat, 5 Dec 2026 11:30:00 +0800
+Subject: [PATCH] mfd: rk8xx: real POWER_OFF handler + DT-driven boot gate
+
+Two things for aDesk-STD-200H-s (RK3188 + RK808-B):
+
+1. 'poweroff' never cut the rails: rk8xx registered its handler as
+   SYS_OFF_MODE_POWER_OFF_PREPARE, so kernel_can_power_off() stayed false,
+   sys_reboot() rewrote the request into a halt ("System halted instead")
+   and the handler was never reached.  Register SYS_OFF_MODE_POWER_OFF
+   instead, and have the RK808 branch write DEV_OFF (bit0) rather than
+   DEV_OFF_RST (bit3): both cut power, but bit3 also resets every PMIC
+   register to its OTP default, which a plain power off should not do.
+
+2. Opt-in boot gate, so the "plug DC in, press the key, boot continues"
+   behaviour can live in DTB + driver instead of a userspace script:
+   when the PMIC node carries
+
+       adesk,powerkey-gpios = <&gpio0 4 GPIO_ACTIVE_LOW>;
+       adesk,powerkey-timeout-ms = <4000>;
+
+   rk8xx_probe() polls that key for the given timeout before returning.
+   Probe runs in initcall context, so sleeping there keeps init from
+   starting at all - the console stops in the middle of the kernel boot,
+   which is what the vendor Android image looks like.  Pressing the key
+   at any moment releases the boot; no press within the timeout writes
+   DEV_OFF and the board powers down.  Boards without the property are
+   untouched, and any failure (no gpio, bad value) falls through to a
+   normal boot so the gate can never lock the board out.
+
+--- a/drivers/mfd/rk8xx-core.c
++++ b/drivers/mfd/rk8xx-core.c
+@@ -12,6 +12,8 @@
+ 
+ #include <linux/interrupt.h>
+ #include <linux/mfd/rk808.h>
++#include <linux/gpio/consumer.h>
++#include <linux/delay.h>
+ #include <linux/mfd/core.h>
+ #include <linux/module.h>
+ #include <linux/property.h>
+@@ -618,8 +620,16 @@
+ 		bit = DEV_OFF;
+ 		break;
+ 	case RK808_ID:
+-		reg = RK808_DEVCTRL_REG,
+-		bit = DEV_OFF_RST;
++		reg = RK808_DEVCTRL_REG;
++		/*
++		 * DEV_OFF (bit0) drops every rail and leaves the PMIC state
++		 * machine intact, so PWRON can bring the board back.
++		 * DEV_OFF_RST (bit3) also works (verified on hardware: write
++		 * it, hold the key ~2s, the board boots), but it resets all
++		 * registers to OTP defaults on the way out - not something a
++		 * plain power off should do.
++		 */
++		bit = DEV_OFF;
+ 		break;
+ 	case RK809_ID:
+ 	case RK817_ID:
+@@ -664,6 +674,83 @@
+ 	return NOTIFY_DONE;
+ }
+ 
++/* ------------------------------------------------------------------
++ * Board boot gate (DT opt-in, DTB + driver, no userspace script).
++ *
++ * On this board (aDesk-STD-200H-s) the front panel key is a latched
++ * push button: one press holds PWRON low and the PMIC powers the rails
++ * up; only pulling DC resets the latch.  Plugging DC in therefore boots
++ * the SoC even when nobody touched the key.
++ *
++ * The gate runs inside rk8xx_probe(), i.e. in initcall context, and
++ * sleeps in 50 ms steps until either the key is pressed or the timeout
++ * expires.  Sleeping here blocks the remaining initcalls, so init never
++ * starts and the console simply stops in the middle of the kernel boot
++ * output - the same look the vendor Android image has.
++ *
++ * If anything is not available (no gpio, no DT property) the gate stays
++ * silent and the board boots normally: it must never be able to lock the
++ * board out.
++ * ------------------------------------------------------------------ */
++static bool rk8xx_powerkey_gate = true;
++module_param_named(powerkey_gate, rk8xx_powerkey_gate, bool, 0644);
++MODULE_PARM_DESC(powerkey_gate,
++		 "Hold the boot until the power key is pressed (needs adesk,powerkey-gpios and adesk,powerkey-timeout-ms in DT). Set to 0 to disable.");
++
++static void rk8xx_powerkey_gate_wait(struct rk808 *rk808)
++{
++	struct device *dev = rk808->dev;
++	struct gpio_desc *key;
++	struct sys_off_data data = { .cb_data = rk808 };
++	unsigned int timeout_ms = 0;
++	unsigned int i, steps;
++	int val = 0;
++
++	if (!rk8xx_powerkey_gate)
++		return;
++
++	if (device_property_read_u32(dev, "adesk,powerkey-timeout-ms",
++				     &timeout_ms))
++		return;			/* property absent: not this board */
++	if (timeout_ms < 500 || timeout_ms > 30000)
++		return;
++
++	key = devm_gpiod_get_optional(dev, "adesk,powerkey", GPIOD_IN);
++	if (IS_ERR(key)) {
++		dev_warn(dev, "powerkey-gate: key gpio error %ld, booting through\n",
++			 PTR_ERR(key));
++		return;
++	}
++	if (!key) {
++		dev_warn(dev, "powerkey-gate: no key gpio, booting through\n");
++		return;
++	}
++
++	dev_info(dev, "powerkey-gate: armed, waiting up to %u ms for the key\n",
++		 timeout_ms);
++
++	steps = timeout_ms / 50;
++	for (i = 0; i < steps; i++) {
++		val = gpiod_get_value_cansleep(key);
++		if (val > 0)	/* ACTIVE_LOW in DT: 1 means the key is held */
++			break;
++		msleep(50);
++	}
++
++	if (val > 0) {
++		dev_info(dev, "powerkey-gate: key pressed, booting on\n");
++		return;
++	}
++
++	dev_warn(dev, "powerkey-gate: no key within %u ms, cutting power\n",
++		 timeout_ms);
++	rk808_power_off(&data);
++
++	/* DEV_OFF did not drop the rails: never keep the board stuck. */
++	msleep(200);
++	dev_err(dev, "powerkey-gate: DEV_OFF did not cut power, booting anyway\n");
++}
++
+ void rk8xx_shutdown(struct device *dev)
+ {
+ 	struct rk808 *rk808 = dev_get_drvdata(dev);
+@@ -787,8 +874,14 @@
+ 
+ 	if (device_property_read_bool(dev, "rockchip,system-power-controller") ||
+ 	    device_property_read_bool(dev, "system-power-controller")) {
++		/*
++		 * Register as a real POWER_OFF handler, not POWER_OFF_PREPARE.
++		 * With PREPARE only, kernel_can_power_off() stays false, the
++		 * poweroff syscall is rewritten into a halt, and this handler
++		 * is never reached - 'poweroff' just stops the CPU.
++		 */
+ 		ret = devm_register_sys_off_handler(dev,
+-				    SYS_OFF_MODE_POWER_OFF_PREPARE, SYS_OFF_PRIO_HIGH,
++				    SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_HIGH,
+ 				    &rk808_power_off, rk808);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret,
+@@ -809,6 +902,8 @@
+ 		}
+ 	}
+ 
++	rk8xx_powerkey_gate_wait(rk808);
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(rk8xx_probe);

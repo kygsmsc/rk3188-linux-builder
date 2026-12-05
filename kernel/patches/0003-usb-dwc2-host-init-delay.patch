@@ -1,0 +1,71 @@
+From 8c1e2d3f4a5b6c7d8e9f0a1b2c3d4e5f60718293 Mon Sep 17 00:00:00 2001
+From: RK3188 box port <rk3188@localhost>
+Date: Sat, 5 Dec 2026 10:30:00 +0800
+Subject: [PATCH] usb: dwc2: defer host init so a slow external hub settles
+
+On aDesk-STD-200H-s (RK3188) the five USB-A ports hang off a FE2.1 7-port
+hub wired to usb_host@101c0000.  The hub needs ~3-5 s after power-up before
+it holds D+ stably and it drops the pull-up once during its self-check.
+dwc2 powers the port and does the 100 ms connect debounce inside probe,
+hits that glitch and the generic hub driver gives up:
+
+    usb usb2-port1: connect-debounce failed
+
+It then disables the port; from that point the core raises no further port
+change interrupt, HPRT0 reads 0x21401 (connected, powered, full speed) but
+bit2 (port enable) stays 0 forever, and HPRT0 writes are dropped.  No
+userspace workaround (PrtRst / PrtPwr poke, unbind-rebind) can recover it.
+
+Fix: read "snps,host-init-delay-ms" from DT and sleep that long before
+dwc2_hcd_init() - which is where dwc2_core_host_init() powers the port and
+where the first debounce starts.  With the port powered only after the hub
+has settled, the first attempt succeeds and the hub enumerates normally.
+Controllers without the property are untouched.
+
+--- a/drivers/usb/dwc2/platform.c
++++ b/drivers/usb/dwc2/platform.c
+@@ -11,6 +11,7 @@
+ #include <linux/clk.h>
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
++#include <linux/delay.h>
+ #include <linux/of.h>
+ #include <linux/mutex.h>
+ #include <linux/platform_device.h>
+@@ -441,6 +442,7 @@
+ 	struct dwc2_hsotg *hsotg;
+ 	struct resource *res;
+ 	int retval;
++	u32 host_init_delay_ms = 0;
+ 
+ 	hsotg = devm_kzalloc(&dev->dev, sizeof(*hsotg), GFP_KERNEL);
+ 	if (!hsotg)
+@@ -594,6 +596,28 @@
+ 		hsotg->reset_phy_on_wake = false;
+ 	}
+ 
++	/*
++	 * RK3188 (aDesk-STD-200H-s): usb_host@101c0000 has a FE2.1 7-port hub
++	 * on its upstream port.  That chip takes ~3-5 s after power-up before
++	 * it holds D+ stably, and it briefly drops the pull-up once during its
++	 * own self-check.  The host powers the port and does its 100 ms connect
++	 * debounce during probe, lands exactly on that glitch, prints
++	 * "connect-debounce failed, port 1 disabled" and never looks again -
++	 * the port stays disabled, no further port change interrupt is raised
++	 * and all five downstream ports are dead.
++	 *
++	 * Defer host init (which is where the port gets powered) by the amount
++	 * given in DT, so the first debounce happens after the hub has settled.
++	 * No effect on controllers without the property.
++	 */
++	if (!device_property_read_u32(&dev->dev, "snps,host-init-delay-ms",
++				      &host_init_delay_ms) &&
++	    host_init_delay_ms) {
++		dev_info(&dev->dev, "host init delayed by %u ms\n",
++			 host_init_delay_ms);
++		msleep(host_init_delay_ms);
++	}
++
+ 	if (hsotg->dr_mode != USB_DR_MODE_PERIPHERAL) {
+ 		retval = dwc2_hcd_init(hsotg);
+ 		if (retval) {

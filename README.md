@@ -1,0 +1,82 @@
+# RK3188 瘦终端 Linux 移植（aDesk-STD-200H-s / WI3310A_V20）
+
+把一台 Lenovo 杂牌 RK3188 瘦终端刷成能跑 CWNAS 的 Ubuntu 22.04 系统：
+内核 **6.12.116 armhf** + Ubuntu Base 22.04 armhf + GitHub Actions 在线构建。
+
+**设计原则**：板级差异全部落在 **DTS**，需要驱动配合的落在 **`kernel/patches/`**，**rootfs 里不写任何硬件相关脚本**。
+
+---
+
+## 先看哪里
+
+| 想做什么 | 看这里 |
+|---|---|
+| 换一块 RK3188 板 / 重新移植 | `docs/移植指南.md`（唯一需要读的文档） |
+| 查某个老问题的结论 | `docs/问题档案.md`（现象 → 证据 → 结论 → 修法） |
+| 早期 1~76 轮的完整推导 | `docs/历史/部署推导-1至76轮.md` |
+| 直接刷机 | 把整个仓库推上去跑 Actions，产物里有 `boot.img` / `rootfs.img` / `parameter.txt` |
+| 救砖进 shell | 刷 `parameter-shell.txt`（`init=/bin/sh`） |
+
+---
+
+## 目录结构（第 94 轮整理后）
+
+```
+.
+├── .github/workflows/build.yml   Actions 主流程（取内核 → 打补丁 → 编内核 → boot.img → rootfs.img → 自检）
+├── build_rootfs.sh               rootfs 构建入口（薄壳，调 rootfs/common.sh）
+├── kernel/
+│   ├── configs/rk3188_defconfig  内核配置（HZ=100、SMP 四核、governor=performance…）
+│   ├── dts/rk3188-adesk-std.dts  板级 DTS（唯一真源）
+│   └── patches/                  3 个补丁，见下表
+├── rootfs/
+│   ├── common.sh                 下载 Ubuntu Base → chroot → 审计
+│   └── rootfs_inner.sh           chroot 内脚本（用户、服务、网络、zram、瘦身）
+├── flash/
+│   ├── parameter.txt             主刷 cmdline（唯一来源）
+│   └── parameter-shell.txt       救砖（init=/bin/sh）
+├── tools/
+│   ├── mkinitramfs.py            造/校验 newc cpio+gzip（救援 initramfs）
+│   └── inspect_rk_img.sh         镜像体检（ANDROID! 头、CMDLINE、分区）
+└── docs/
+    ├── 移植指南.md
+    ├── 问题档案.md
+    ├── 参考/                      PCB 标注图、RK808 引脚参考图
+    └── 历史/                      1~76 轮推导（不进构建）
+```
+
+---
+
+## 三个补丁
+
+| 文件 | 内容 |
+|---|---|
+| `0001-net-rk3188-emac.patch` | RTL8201F 的 RMII 主从 + rx 相位（DT 驱动，probe 写一次 / up 按需补写，**不做 BMCR 复位**）+ binding + `arc_emac` 断链日志修正 |
+| `0002-mfd-rk8xx-poweroff-and-powerkey-gate.patch` | rk8xx 注册真正的 `POWER_OFF`（`DEV_OFF`），外加 DT 驱动的开机门禁（`rk8xx_probe()` 里轮询电源键，超时 `DEV_OFF`） |
+| `0003-usb-dwc2-host-init-delay.patch` | dwc2 的 host 初始化按 DT 延时，规避 FE2.1 hub 上电抖动 |
+
+---
+
+## 当前状态
+
+| 功能 | 状态 | 关键实现 |
+|---|---|---|
+| eMMC 启动 / 串口 / 四核调频 | ✅ | DTS + defconfig |
+| 网口（RTL8201FN 百兆） | ✅ 实机验收 | DTS `realtek,rmii-*` + `0001` |
+| USB 5V 供电 | ✅ 实机验收 | DTS `usb_5v`（`gpio0-3`） |
+| 前 5 个 USB 口（FE2.1 七口 hub） | ✅ 实机验收（7 口全部枚举） | DTS `snps,host-init-delay-ms` + `0003` |
+| 第 6 个 USB 口（OTG 直连） | ✅ | 原生 |
+| `poweroff` 真断电 | ✅ | `0002` 的 `SYS_OFF_MODE_POWER_OFF` |
+| 电源键开机门禁（停在内核 boot） | ✅ 第 94 轮新形态，待实机验收 | DTS `adesk,powerkey-*` + `0002` |
+| ES8316 音频 | ❌ 未动（`ASoC error -6`） | 见 `移植指南` 第 9 节 |
+| MS7210 HDMI | ❌ 未动（`No available vop found`） | 同上 |
+
+---
+
+## 刷机前值得知道的三条
+
+1. **console 是 `ttyS2`，不是 `ttyS0`。**
+2. **`arc_emac` 必须 `=m`**（改成 `=y` 会卡在 PID1 枚举 unit 阶段 4~6 秒）。
+3. **别多行粘贴脚本**：这台机器的串口会吞换行；一律 `wget` 下来再执行。
+
+> 注：部分内容由豆包 AI 生成。
