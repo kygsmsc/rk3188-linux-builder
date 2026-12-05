@@ -671,16 +671,21 @@ jobs:
           || { echo "❌ 门禁没读 adesk,powerkey-timeout-ms（DT 开关形同虚设）"; exit 1; }
         grep -q "devm_gpiod_get_optional" drivers/mfd/rk8xx-core.c \
           || { echo "❌ 门禁没取 gpio，属性挂了也没用"; exit 1; }
-        grep -q "adesk,powerkey-gpios" "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts" \
-          || { echo "❌ DTS 的 rk808 节点没挂 adesk,powerkey-gpios"; exit 1; }
-        grep -q "adesk,powerkey-timeout-ms" "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts" \
-          || { echo "❌ DTS 的 rk808 节点没挂 adesk,powerkey-timeout-ms"; exit 1; }
+        # 第九十五轮：门禁默认关闭。第 94 轮的内核门禁实机是无限重启循环——
+        # 一断电，只要面板键锁存还置位，PMIC 就立刻把 PWRON 低当按键重新上电。
+        # 这是硬件语义（这块板子不存在"软件关机"），不是代码 bug，所以：
+        # 驱动代码保留为可选功能，但不再强制 DTS 里挂属性。
+        if grep -qE "^[[:space:]]*adesk,powerkey-gpios" "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts"; then
+          echo "  ⚠️ DTS 里门禁是启用状态：超时断电会立刻被锁存拉回上电 → 重启循环，仅试验时这样编"
+        else
+          echo "  ℹ️ DTS 里门禁未启用（第 95 轮决策：这块板子不能靠软件断电）"
+        fi
         if grep -qE "powerkey-gate|powerkey-mode" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh"; then
           echo "❌ rootfs 里又冒出用户态门禁（powerkey-gate/powerkey-mode）：会和内核门禁打架"; exit 1
         fi
-        echo "  ✅ 开机门禁只在内核：DTB 属性 + rk8xx_probe() 轮询，rootfs 无残留"
+        echo "  ✅ 开机门禁只存在于内核（rk8xx_probe() 可选功能），rootfs 无残留"
 
-        # ---- 第九十三轮：FE2.1 七口 hub 的枚举延时（0005）----
+        # ---- 第九十三轮：FE2.1 七口 hub 的枚举延时（0003）----
         # 现象：前 5 个 USB-A 口全灭，dmesg 只有一句 "connect-debounce failed"，
         # 之后 HPRT0 恒为 0x21401（连着、有电、全速，但端口使能=0），
         # 寄存器写、unbind/rebind 都救不回来（后者还会 Oops）。
