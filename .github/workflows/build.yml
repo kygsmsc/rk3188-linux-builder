@@ -689,10 +689,14 @@ jobs:
         #   而这块板子的按键是"上电前按"，超时断电永远等不到那一次按键 → 死循环。
         grep -q "!timeout_ms || i < steps" drivers/mfd/rk8xx-core.c \
           || { echo "❌ 门禁不支持 timeout=0 无限等待（会退回断电重启循环）"; exit 1; }
-        grep -q "board-state: pmic sts1=" drivers/mfd/rk8xx-core.c \
-          || { echo "❌ 缺 board-state 诊断打印（没法定位上电来源）"; exit 1; }
-        grep -q "board-state gpio0:" drivers/mfd/rk8xx-core.c \
-          || { echo "❌ 缺 GPIO bank 快照（找 system_on_flags 全靠它）"; exit 1; }
+        # 第 99 轮：禁止在驱动里盲读 GPIO 寄存器页。
+        #   第 98 轮 ioremap(0x2000a000,0x4000) + print_hex_dump 直接把内核打死：
+        #   RK3188 的四个 bank 是 0x2000a000/0x2003c000/0x2003e000/0x20080000，
+        #   不是 stride 0x1000，读到 0x2000b000 就是 imprecise external abort
+        #   -> "Attempted to kill init"。引脚状态改由用户态 debugfs 抓。
+        if grep -q "print_hex_dump\|ioremap(0x2000a000" drivers/mfd/rk8xx-core.c; then
+          echo "❌ 驱动里又出现裸寄存器 dump（会 panic），必须删掉"; exit 1
+        fi
         # 第九十八轮：门禁属性默认注释掉（按键=整机掉电重启，任何"等按键"门禁
         #   都会让机器永远停在等待点）。这里只在属性被放开时提示，不再强制。
         if grep -qE "^[[:space:]]*adesk,powerkey-gpios" "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts"; then
