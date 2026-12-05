@@ -348,6 +348,14 @@ jobs:
         scripts/config --enable  CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER
         scripts/config --disable CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_EXTEND
 
+        # 【第九十七轮：镜像自证版本号】
+        # 事故现场：第 96 轮刷完仍有 [ 17.600645] 门禁日志，而 4000ms 延时下门禁
+        # 不可能在 17.6s 触发——这说明刷进去的是第 94 轮旧镜像，不是代码没改。
+        # 所以把 Actions 的运行编号烧进内核版本里，之后 uname -r 一眼可辨：
+        #   Linux rk3188 6.12.116-rk3188-b123 ...
+        scripts/config --set-str CONFIG_LOCALVERSION "-rk3188-b${GITHUB_RUN_NUMBER}" \
+          || echo "⚠️ LOCALVERSION 设置失败，版本号保持默认（不影响功能）"
+
         make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" olddefconfig
 
         # ========================================================
@@ -677,6 +685,12 @@ jobs:
         # 少了 a 就退回第 94/95 轮的"断电→锁存拉回上电→再断电"无限重启循环。
         grep -q "key already asserted" drivers/mfd/rk8xx-core.c \
           || { echo "❌ 门禁缺\"开机已置位直接放行\"分支，会退回第 94 轮的重启循环"; exit 1; }
+        # 第九十七轮：timeout=0 必须被解释成"无限等待"，否则又会退回超时断电路径，
+        #   而这块板子的按键是"上电前按"，超时断电永远等不到那一次按键 → 死循环。
+        grep -q "!timeout_ms || i < steps" drivers/mfd/rk8xx-core.c \
+          || { echo "❌ 门禁不支持 timeout=0 无限等待（会退回断电重启循环）"; exit 1; }
+        grep -q "pmic sts1=" drivers/mfd/rk8xx-core.c \
+          || { echo "❌ 门禁缺 PMIC 状态诊断打印（没法定位上电来源）"; exit 1; }
         grep -qE "^[[:space:]]*adesk,powerkey-gpios" "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts" \
           || { echo "❌ DTS 的 rk808 节点没挂 adesk,powerkey-gpios（门禁形同虚设）"; exit 1; }
         grep -qE "^[[:space:]]*adesk,powerkey-timeout-ms" "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts" \
@@ -984,6 +998,27 @@ jobs:
         set -euo pipefail
         FINAL_DIR="rk-flash-${DEVICE_MODEL}-${DISTRO}-${CODENAME}-K${KERNEL_VERSION}"
         mkdir -p "$FINAL_DIR"
+
+        # 【第九十七轮】构建指纹：产物自带身份证，杜绝"刷了旧镜像去怪新代码"
+        DTS_FILE="$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts"
+        USB_DELAY=$(grep -o 'host-init-delay-ms = <[0-9]*>' "$DTS_FILE" | grep -o '[0-9]*' || true)
+        if grep -qE '^[[:space:]]*adesk,powerkey-gpios' "$DTS_FILE"; then
+          PK_GATE="启用（timeout $(grep -o 'adesk,powerkey-timeout-ms = <[0-9]*>' "$DTS_FILE" | grep -o '[0-9]*')ms）"
+        else
+          PK_GATE="关闭"
+        fi
+        {
+          echo "构建编号   : b${GITHUB_RUN_NUMBER}"
+          echo "提交       : ${GITHUB_SHA}"
+          echo "构建时间   : $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "内核       : ${KERNEL_VERSION}-rk3188-b${GITHUB_RUN_NUMBER}   ← uname -r 应与此一致"
+          echo "板级 DTS   : $(basename "$DTS_FILE")"
+          echo "USB 延时   : ${USB_DELAY:-未设置} ms   ← dmesg 里 host init delayed by N ms 应与此一致"
+          echo "电源门禁   : ${PK_GATE}"
+          echo "补丁指纹   :"
+          ( cd "$GITHUB_WORKSPACE/kernel/patches" && sha256sum ./*.patch )
+        } | tee "$FINAL_DIR/BUILD-INFO.txt"
+        echo "::notice title=本次构建指纹::b${GITHUB_RUN_NUMBER} / USB ${USB_DELAY:-未设置}ms / 门禁 ${PK_GATE}"
 
         ROOTFS_MB=$(sudo du -sm usb_pure_rootfs | cut -f1)
         AUTO_MB=$(( ROOTFS_MB * 130 / 100 ))
