@@ -323,16 +323,24 @@
 		#clock-cells = <1>;
 		clock-output-names = "rk808-clkout1", "rk808-clkout2";
 
-		/* 第九十四轮：开机门禁内置到驱动里（DTB + 驱动，rootfs 不参与）。
-		 * gpio0-4 是面板电源键（低有效，锁存：按一下 PWRON 一直低、红灯常亮，
-		 * 只有拔 DC 才复位）。rk8xx_probe() 会在这条线上轮询 timeout 毫秒：
-		 *   - 期间按键 → 放行，正常启动；
-		 *   - 超时没人按 → 直接写 PMIC DEV_OFF 断电。
-		 * probe 在 initcall 阶段，它一睡 init 就起不来，所以串口会"停在内核
-		 * boot 中间"，这正是原厂安卓那种观感。
-		 * 删掉这两行 = 关掉门禁；命令行 rk8xx.powerkey_gate=0 也能临时关。 */
-		adesk,powerkey-gpios = <&gpio0 RK_PA4 GPIO_ACTIVE_LOW>;
-		adesk,powerkey-timeout-ms = <4000>;
+		/* 第九十五轮：门禁默认关闭（两块板子的实测结论）。
+		 *
+		 * 第 94 轮把门禁搬进内核（rk8xx_probe 里轮询 gpio0-4，超时写 DEV_OFF），
+		 * 实机结果是无限重启循环：门禁一断电，只要锁存已置位（按过键就是置位
+		 * 且只有拔 DC 才复位），PMIC 的 OFF 状态机立刻把 PWRON 低当按键请求重新
+		 * 上电 → 又跑到门禁 → 又断电 → 再上电，4 秒一轮，永远进不了系统。
+		 *
+		 * 根因是硬件语义，不是代码 bug：这块板子**不存在"软件关机"**，
+		 * 只要按键之后锁存还在，任何主动断电都会立刻复活（poweroff 命令同理，
+		 * 见 ttl-79）。唯一能真正断电的办法是拔 DC（顺带复位锁存）。
+		 *
+		 * 所以那两个属性默认注释掉，驱动里的门禁代码保留为可选功能。
+		 * 真要再试，只建议用"无限等待"（timeout 给 0），绝不要再给超时值：
+		 *   adesk,powerkey-gpios = <&gpio0 RK_PA4 GPIO_ACTIVE_LOW>;
+		 *   adesk,powerkey-timeout-ms = <4000>;
+		 * 注意：无限等待会让 reboot / systemd 重启也卡在这里（锁存没复位、
+		 * 线上读不到"已按过"），只适合单次冷启动试验。
+		 */
 
 		vcc1-supply = <&vcc_sys>;
 		vcc2-supply = <&vcc_sys>;
@@ -518,9 +526,18 @@
 	 * 给端口上电并做 100ms 的连接 debounce，正好撞上那次抖动 →
 	 * "connect-debounce failed" → 端口被禁用后再也不产生连接变化中断，
 	 * 5 个口从此全灭（HPRT0 读到 0x21401：连着、有电、全速，但 bit2 使能为 0）。
-	 * 配合 0005 补丁：把 host 初始化（端口上电就在里面）整体延后 10 秒，
-	 * 让第一次 debounce 落在 hub 稳定之后。只影响这一路，OTG 口不受影响。 */
-	snps,host-init-delay-ms = <10000>;
+	 * 配合 0003 补丁：把 host 初始化（端口上电就在里面）整体延后，
+	 * 让第一次 debounce 落在 hub 稳定之后。只影响这一路，OTG 口不受影响。
+	 *
+	 * 第九十五轮：10000 → 4000。实测数据是这么定的：
+	 *   - usb_5v 在约 1.5s 上电（VBUS 一到，hub 就开始自己的 3~5s 自检）；
+	 *   - 这一路 probe 在 2.0s，原来撞上的失败点固定在 5.46s（≈VBUS 后 4s）；
+	 *   - 给 10000 时端口 12.6s 才上电，hub 0.4s 后就被认出来，等于白等了 6 秒。
+	 * 4000 让端口在约 6.0s 上电（VBUS 后 ≈4.5s），仍留 0.5s 余量。
+	 * 若刷入后 `dmesg | grep "hub 2-1"` 里没有 7 ports，说明这台 hub 的稳定
+	 * 时间比实测更长，把这里改回 6000 再编一次（只改这一行即可）。
+	 * 想彻底不等待只能改成 0，但按现有实测必然回到 connect-debounce failed。 */
+	snps,host-init-delay-ms = <4000>;
 };
 &usb_otg { status = "okay"; };
 
