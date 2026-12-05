@@ -689,12 +689,17 @@ jobs:
         #   而这块板子的按键是"上电前按"，超时断电永远等不到那一次按键 → 死循环。
         grep -q "!timeout_ms || i < steps" drivers/mfd/rk8xx-core.c \
           || { echo "❌ 门禁不支持 timeout=0 无限等待（会退回断电重启循环）"; exit 1; }
-        grep -q "pmic sts1=" drivers/mfd/rk8xx-core.c \
-          || { echo "❌ 门禁缺 PMIC 状态诊断打印（没法定位上电来源）"; exit 1; }
-        grep -qE "^[[:space:]]*adesk,powerkey-gpios" "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts" \
-          || { echo "❌ DTS 的 rk808 节点没挂 adesk,powerkey-gpios（门禁形同虚设）"; exit 1; }
-        grep -qE "^[[:space:]]*adesk,powerkey-timeout-ms" "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts" \
-          || { echo "❌ DTS 没给 adesk,powerkey-timeout-ms"; exit 1; }
+        grep -q "board-state: pmic sts1=" drivers/mfd/rk8xx-core.c \
+          || { echo "❌ 缺 board-state 诊断打印（没法定位上电来源）"; exit 1; }
+        grep -q "board-state gpio0:" drivers/mfd/rk8xx-core.c \
+          || { echo "❌ 缺 GPIO bank 快照（找 system_on_flags 全靠它）"; exit 1; }
+        # 第九十八轮：门禁属性默认注释掉（按键=整机掉电重启，任何"等按键"门禁
+        #   都会让机器永远停在等待点）。这里只在属性被放开时提示，不再强制。
+        if grep -qE "^[[:space:]]*adesk,powerkey-gpios" "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts"; then
+          echo "  ⚠️ DTS 里门禁是启用状态：按键=整机掉电重启，机器会停在门禁上不可用，仅试验时这样编"
+        else
+          echo "  ℹ️ DTS 里门禁未启用（第 98 轮决策），板级状态快照照常打印"
+        fi
         if grep -qE "powerkey-gate|powerkey-mode" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh"; then
           echo "❌ rootfs 里又冒出用户态门禁（powerkey-gate/powerkey-mode）：会和内核门禁打架"; exit 1
         fi
