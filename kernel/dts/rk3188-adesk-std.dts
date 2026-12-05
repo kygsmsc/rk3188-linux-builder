@@ -499,7 +499,18 @@
 };
 
 &usbphy { status = "okay"; };
-&usb_host { status = "okay"; };
+&usb_host {
+	status = "okay";
+	/* 第九十三轮：FE2.1 七口 hub 的上电抖动。
+	 * 这一路（bus2 / 前 5 个 USB-A 口）上游挂的是 FE2.1，它自身从 VBUS 到
+	 * 稳定拉住 D+ 要 3~5 秒，中途还会掉一次上拉做自检。主机在 probe 里就
+	 * 给端口上电并做 100ms 的连接 debounce，正好撞上那次抖动 →
+	 * "connect-debounce failed" → 端口被禁用后再也不产生连接变化中断，
+	 * 5 个口从此全灭（HPRT0 读到 0x21401：连着、有电、全速，但 bit2 使能为 0）。
+	 * 配合 0005 补丁：把 host 初始化（端口上电就在里面）整体延后 10 秒，
+	 * 让第一次 debounce 落在 hub 稳定之后。只影响这一路，OTG 口不受影响。 */
+	snps,host-init-delay-ms = <10000>;
+};
 &usb_otg { status = "okay"; };
 
 &i2c4 {
