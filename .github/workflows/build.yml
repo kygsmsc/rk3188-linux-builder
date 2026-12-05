@@ -566,9 +566,17 @@ jobs:
         # 补丁能 review、能回滚、能 git bisect，内核函数体一改也是"打不上"这种
         # 明确失败，而不是静默没注入。
         #
-        # 补丁内容（0001）：RTL8201F 的 RMII 主从 + rx 采样点，从 DT 属性读，
-        #   probe 写一次、每次 up 读回不对再补写一次，全程不做 BMCR 复位。
-        # 补丁内容（0002）：上面两个属性的 binding 文档。
+        # 【第九十四轮：补丁按子系统合并成 3 个】
+        #
+        # 0001-net-rk3188-emac.patch
+        #   RTL8201F 的 RMII 主从 + rx 采样点（从 DT 读，probe 写一次、每次 up
+        #   读回不对再补写；全程不做 BMCR 复位）+ 两个属性的 binding 文档 +
+        #   arc_emac 断链时不再打 "speed 4294967295"。
+        # 0002-mfd-rk8xx-poweroff-and-powerkey-gate.patch
+        #   rk8xx 注册真正的 POWER_OFF 处理器（DEV_OFF，不是 DEV_OFF_RST），
+        #   外加 DT 驱动的开机门禁：rk8xx_probe() 里轮询面板电源键，超时写 DEV_OFF。
+        # 0003-usb-dwc2-host-init-delay.patch
+        #   dwc2 的 host 初始化按 DT 延时，规避 FE2.1 hub 上电抖动。
         #
         # 补丁是对 ${KERNEL_VERSION} 生成的，内核大版本/小版本一换必须重新生成，
         # 所以先 --dry-run，打不上就报清楚，不让它静默跳过。
@@ -652,6 +660,26 @@ jobs:
           || { echo "❌ RK808 分支没有写 DEV_OFF"; exit 1; }
         echo "  ✅ rk8xx 补丁已生效：SYS_OFF_MODE_POWER_OFF + RK808 用 DEV_OFF"
 
+        # ---- 第九十四轮：开机门禁只允许存在于内核（DTB + 驱动）----
+        # 旧形态：rootfs 里 bash 脚本 powerkey-gate.service + powerkey-mode 切换工具，
+        #   停机点在 sysinit（约 2s，systemd 已经起来、串口已经刷了一屏）。
+        # 新形态：轮询放进 rk8xx_probe()，probe 属 initcall 阶段，init 根本没开始跑，
+        #   串口自然停在内核 boot 中间。两套门禁绝不能同时存在（会互相打架）。
+        grep -q "rk8xx_powerkey_gate_wait" drivers/mfd/rk8xx-core.c \
+          || { echo "❌ rk8xx 补丁里没有门禁函数 rk8xx_powerkey_gate_wait()"; exit 1; }
+        grep -q "adesk,powerkey-timeout-ms" drivers/mfd/rk8xx-core.c \
+          || { echo "❌ 门禁没读 adesk,powerkey-timeout-ms（DT 开关形同虚设）"; exit 1; }
+        grep -q "devm_gpiod_get_optional" drivers/mfd/rk8xx-core.c \
+          || { echo "❌ 门禁没取 gpio，属性挂了也没用"; exit 1; }
+        grep -q "adesk,powerkey-gpios" "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts" \
+          || { echo "❌ DTS 的 rk808 节点没挂 adesk,powerkey-gpios"; exit 1; }
+        grep -q "adesk,powerkey-timeout-ms" "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts" \
+          || { echo "❌ DTS 的 rk808 节点没挂 adesk,powerkey-timeout-ms"; exit 1; }
+        if grep -qE "powerkey-gate|powerkey-mode" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh"; then
+          echo "❌ rootfs 里又冒出用户态门禁（powerkey-gate/powerkey-mode）：会和内核门禁打架"; exit 1
+        fi
+        echo "  ✅ 开机门禁只在内核：DTB 属性 + rk8xx_probe() 轮询，rootfs 无残留"
+
         # ---- 第九十三轮：FE2.1 七口 hub 的枚举延时（0005）----
         # 现象：前 5 个 USB-A 口全灭，dmesg 只有一句 "connect-debounce failed"，
         # 之后 HPRT0 恒为 0x21401（连着、有电、全速，但端口使能=0），
@@ -659,7 +687,7 @@ jobs:
         # 根因是主机 probe 时给端口上电太快，撞上 FE2.1 上电自检时那次掉上拉。
         # 修法：DT 属性 + dwc2 里 host 初始化前 msleep。
         # 三处缺一不可：补丁段存在、msleep 真的在、DTS 属性真的挂上。
-        if ls "$GITHUB_WORKSPACE"/kernel/patches/0005-*.patch >/dev/null 2>&1; then
+        if ls "$GITHUB_WORKSPACE"/kernel/patches/0003-*.patch >/dev/null 2>&1; then
           grep -q "snps,host-init-delay-ms" drivers/usb/dwc2/platform.c \
             || { echo "❌ dwc2 补丁没读到 snps,host-init-delay-ms（延时不会生效）"; exit 1; }
           grep -q "msleep(host_init_delay_ms)" drivers/usb/dwc2/platform.c \
@@ -679,7 +707,7 @@ jobs:
           [ $? -eq 0 ] || exit 1
           echo "  ✅ dwc2 host 初始化延时补丁已生效（端口上电推迟到 hub 稳定之后）"
         else
-          echo "  ⚠️ kernel/patches/0005-*.patch 不存在：USB 前 5 口仍会全灭"
+          echo "  ⚠️ kernel/patches/0003-*.patch 不存在：USB 前 5 口仍会全灭"
         fi
 
         # ========================================================
