@@ -323,29 +323,24 @@
 		#clock-cells = <1>;
 		clock-output-names = "rk808-clkout1", "rk808-clkout2";
 
-		/* 第九十七轮：门禁改成"无限等待，永不主动断电"。
+		/* 第九十八轮：门禁关掉（原厂日志把根因定死了）。
 		 *
-		 * 第 96 轮的实机结果说明 gpio0-4 是**瞬时按键线**（松手就回高电平），
-		 * 读不到锁存状态。于是"超时 4 秒没人按就断电"永远等不到那一次按键——
-		 * 因为人是先按键让机器上电、再看着它启动的，等门禁开始轮询时手早就松了。
-		 * 结果就是：断电 → 按一下 → 上电 → 又断电，11 秒一轮的死循环。
+		 * 原厂 Android 那次"停住"发生在内核 0.711s，用户短按之后日志从
+		 * "RK310B DDR Version 1.04" 重新开始 —— DDR 重新初始化，说明按一下
+		 * 等于**整机掉电再上电**，不是让当前这次启动继续。
 		 *
-		 * 所以现在不给超时（0 = 一直等）：
-		 *   - 拔 DC 后上电 → 停在这里等 → 短按 → 一气呵成到 login；
-		 *   - 绝不会主动断电，循环在物理上就不可能发生。
-		 * 代价：本次上电如果本来就是按键触发的（长按 10s 重启、或从断电状态
-		 * 按键开机），这里还会再停一次，需要再按一下。要做到"长按重启直通"，
-		 * 必须找到能区分"本次上电是否由按键触发"的信号——门禁里已经加了
-		 * PMIC 状态打印（pmic sts1=.. msk1=.. sts2=.. msk2=.. devctrl=..），
-		 * 三种场景各抓一次就能定。
+		 * 所以：内核里的任何"等按键"门禁都不可能看到这次按键（按键换来的是
+		 * 一次全新启动），而只要门禁在等，机器就会一直停在那儿、每次按都重启
+		 * 回同一个等待点 —— 等于不可用。第 97 轮的无限等待必须撤。
 		 *
-		 * 判据（串口）：
-		 *   armed, waiting for the key (no timeout)   ← 停住
-		 *   key pressed, booting on                    ← 按下后继续
-		 * 临时关掉门禁：cmdline 加 rk8xx.powerkey_gate=0。
+		 * 现在的做法：门禁属性注释掉（驱动里代码保留，拿不到属性就原样放行），
+		 * 板子插电直接启动；同时在 rk8xx_probe 里无条件打印一份板级状态快照
+		 * （board-state: pmic sts1=.. 与 gpio0~3 寄存器页，纯读不写），用来找出
+		 * 原厂那根叫 system_on_flags 的脚。
+		 *
+		 *   adesk,powerkey-gpios = <&gpio0 RK_PA4 GPIO_ACTIVE_LOW>;
+		 *   adesk,powerkey-timeout-ms = <0>;
 		 */
-		adesk,powerkey-gpios = <&gpio0 RK_PA4 GPIO_ACTIVE_LOW>;
-		adesk,powerkey-timeout-ms = <0>;
 
 		vcc1-supply = <&vcc_sys>;
 		vcc2-supply = <&vcc_sys>;

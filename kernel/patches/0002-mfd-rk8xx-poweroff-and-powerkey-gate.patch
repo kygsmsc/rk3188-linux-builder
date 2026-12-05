@@ -31,16 +31,18 @@ Two things for aDesk-STD-200H-s (RK3188 + RK808-B):
 
 --- a/drivers/mfd/rk8xx-core.c
 +++ b/drivers/mfd/rk8xx-core.c
-@@ -12,6 +12,8 @@
+@@ -12,6 +12,10 @@
  
  #include <linux/interrupt.h>
  #include <linux/mfd/rk808.h>
 +#include <linux/gpio/consumer.h>
 +#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/printk.h>
  #include <linux/mfd/core.h>
  #include <linux/module.h>
  #include <linux/property.h>
-@@ -618,8 +620,16 @@
+@@ -618,8 +622,16 @@
  		bit = DEV_OFF;
  		break;
  	case RK808_ID:
@@ -59,7 +61,7 @@ Two things for aDesk-STD-200H-s (RK3188 + RK808-B):
  		break;
  	case RK809_ID:
  	case RK817_ID:
-@@ -664,6 +674,116 @@
+@@ -664,6 +676,138 @@
  	return NOTIFY_DONE;
  }
  
@@ -85,6 +87,45 @@ Two things for aDesk-STD-200H-s (RK3188 + RK808-B):
 +module_param_named(powerkey_gate, rk8xx_powerkey_gate, bool, 0644);
 +MODULE_PARM_DESC(powerkey_gate,
 +		 "Hold the boot until the power key is pressed (needs adesk,powerkey-gpios and adesk,powerkey-timeout-ms in DT). Set to 0 to disable.");
++
++/* 第 98 轮：板级状态快照（纯读，不写任何 GPIO/PMIC 位）。
++ * 目的：原厂 Android 内核里有一根叫 system_on_flags 的脚，用来判断"这次是不是
++ * 冷启动、要不要等电源键"。找到它最省事的办法，是让两种启动各打一份快照，
++ * 人工对比出那个翻转的位：
++ *   A：拔 DC 上电（锁存松）
++ *   B：长按 10s 硬复位之后（锁存仍置位）
++ * 两个 dump 的 GPIO 行只要有一位不同，那个位就是 system_on_flags。
++ */
++static void rk8xx_board_state_dump(struct rk808 *rk808)
++{
++	struct device *dev = rk808->dev;
++	unsigned int sts1 = 0, msk1 = 0, sts2 = 0, msk2 = 0, devctl = 0;
++	void __iomem *g;
++
++	regmap_read(rk808->regmap, RK808_INT_STS_REG1, &sts1);
++	regmap_read(rk808->regmap, RK808_INT_STS_MSK_REG1, &msk1);
++	regmap_read(rk808->regmap, RK808_INT_STS_REG2, &sts2);
++	regmap_read(rk808->regmap, RK808_INT_STS_MSK_REG2, &msk2);
++	regmap_read(rk808->regmap, RK808_DEVCTRL_REG, &devctl);
++	dev_info(dev,
++		 "board-state: pmic sts1=%02x msk1=%02x sts2=%02x msk2=%02x devctrl=%02x\n",
++		 sts1, msk1, sts2, msk2, devctl);
++
++	g = ioremap(0x2000a000, 0x4000);
++	if (!g) {
++		dev_warn(dev, "board-state: ioremap gpio banks failed\n");
++		return;
++	}
++	print_hex_dump(KERN_INFO, "board-state gpio0: ", DUMP_PREFIX_OFFSET,
++		       32, 4, g, 0x64, true);
++	print_hex_dump(KERN_INFO, "board-state gpio1: ", DUMP_PREFIX_OFFSET,
++		       32, 4, g + 0x1000, 0x64, true);
++	print_hex_dump(KERN_INFO, "board-state gpio2: ", DUMP_PREFIX_OFFSET,
++		       32, 4, g + 0x2000, 0x64, true);
++	print_hex_dump(KERN_INFO, "board-state gpio3: ", DUMP_PREFIX_OFFSET,
++		       32, 4, g + 0x3000, 0x64, true);
++	iounmap(g);
++}
 +
 +static void rk8xx_powerkey_gate_wait(struct rk808 *rk808)
 +{
@@ -115,23 +156,6 @@ Two things for aDesk-STD-200H-s (RK3188 + RK808-B):
 +	if (!key) {
 +		dev_warn(dev, "powerkey-gate: no key gpio, booting through\n");
 +		return;
-+	}
-+
-+	/* 第 97 轮加点诊断：把 PMIC 的中断状态/使能/DEVCTRL 打出来，
-+	 * 目的是在"拔 DC 冷启动"和"按键上电""长按 10s 重启"三种场景下
-+	 * 各抓一次，看有没有一个位能区分"本次上电由按键触发"。
-+	 * 找到了就能让门禁只看这个位，不再依赖 gpio0-4 的电平。 */
-+	{
-+		unsigned int sts1 = 0, msk1 = 0, sts2 = 0, msk2 = 0, devctl = 0;
-+
-+		regmap_read(rk808->regmap, RK808_INT_STS_REG1, &sts1);
-+		regmap_read(rk808->regmap, RK808_INT_STS_MSK_REG1, &msk1);
-+		regmap_read(rk808->regmap, RK808_INT_STS_REG2, &sts2);
-+		regmap_read(rk808->regmap, RK808_INT_STS_MSK_REG2, &msk2);
-+		regmap_read(rk808->regmap, RK808_DEVCTRL_REG, &devctl);
-+		dev_info(dev,
-+			 "powerkey-gate: pmic sts1=%02x msk1=%02x sts2=%02x msk2=%02x devctrl=%02x\n",
-+			 sts1, msk1, sts2, msk2, devctl);
 +	}
 +
 +	/* 一次冷启动只拦一次：开机瞬间这条线若已经处于“按下”，说明锁存早就置位了
@@ -176,7 +200,7 @@ Two things for aDesk-STD-200H-s (RK3188 + RK808-B):
  void rk8xx_shutdown(struct device *dev)
  {
  	struct rk808 *rk808 = dev_get_drvdata(dev);
-@@ -787,8 +874,14 @@
+@@ -787,8 +931,14 @@
  
  	if (device_property_read_bool(dev, "rockchip,system-power-controller") ||
  	    device_property_read_bool(dev, "system-power-controller")) {
@@ -192,10 +216,11 @@ Two things for aDesk-STD-200H-s (RK3188 + RK808-B):
  				    &rk808_power_off, rk808);
  		if (ret)
  			return dev_err_probe(dev, ret,
-@@ -809,6 +902,8 @@
+@@ -809,6 +959,9 @@
  		}
  	}
  
++	rk8xx_board_state_dump(rk808);
 +	rk8xx_powerkey_gate_wait(rk808);
 +
  	return 0;
