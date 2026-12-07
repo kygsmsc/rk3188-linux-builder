@@ -144,7 +144,14 @@ apt-get install -y -qq --no-install-recommends \
   alsa-utils
 
 # ---- 第 102 轮：音量工具 audio-vol（0~10 级）+ 开机恢复服务 ----
-install -m 755 /tmp/audio-vol /usr/local/bin/audio-vol
+# 脚本本体已由 common.sh 在进入 chroot 前装好（/usr/local/bin/audio-vol）。
+# 这里只做存在性检查，缺了就明确告警，不要以 set -e 把整次构建打挂。
+if [ -f /usr/local/bin/audio-vol ]; then
+    chmod 755 /usr/local/bin/audio-vol
+    echo "==> audio-vol 已就位（$(wc -c < /usr/local/bin/audio-vol) 字节）"
+else
+    echo "!! 警告：/usr/local/bin/audio-vol 缺失，本镜像不带音量工具" >&2
+fi
 
 cat > /etc/systemd/system/audio-vol.service << 'AVSVC'
 [Unit]
