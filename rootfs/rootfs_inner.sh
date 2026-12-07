@@ -136,8 +136,32 @@ if [ -x /usr/sbin/iptables-legacy ]; then
     update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy 2>/dev/null || true
 fi
 
+# 第 102 轮：补 alsa-utils（aplay / amixer / speaker-test）。
+#   起因：刷完第 101 轮包后 aplay 不存在，音频验收做不了（上一轮是手工装的，
+#   重刷就没了）。alsa-utils 体积约 600KB，却决定"能不能验证声音"。
 apt-get install -y -qq --no-install-recommends \
-  util-linux usbutils dosfstools ntfs-3g exfat-fuse eject i2c-tools gpiod
+  util-linux usbutils dosfstools ntfs-3g exfat-fuse eject i2c-tools gpiod \
+  alsa-utils
+
+# ---- 第 102 轮：音量工具 audio-vol（0~10 级）+ 开机恢复服务 ----
+install -m 755 /tmp/audio-vol /usr/local/bin/audio-vol
+
+cat > /etc/systemd/system/audio-vol.service << 'AVSVC'
+[Unit]
+Description=RK3188 / ES8316 音量服务（0~10 级，开机恢复）
+After=sound.target basic.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/audio-vol daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+AVSVC
+
+systemctl enable audio-vol.service 2>/dev/null || true
 
 cat > /etc/udev/rules.d/99-usb-storage-mount.rules << 'UDEV'
 ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z][0-9]", ENV{SYSTEMD_WANTS}+="usb-mount@%k.service"

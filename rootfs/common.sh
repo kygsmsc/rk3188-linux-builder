@@ -343,6 +343,8 @@ write_inner_script() {
   log "生成 Chroot 内配置脚本..."
   chmod +x "$LIB_DIR/rootfs_inner.sh"
   $SUDO cp "$LIB_DIR/rootfs_inner.sh" "$ROOTFS_DIR/tmp/rootfs_inner.sh"
+  # 第 102 轮：音量工具一起送进 chroot（tools/ 不随 rootfs_inner.sh 打包）
+  $SUDO cp "$LIB_DIR/../tools/audio-vol" "$ROOTFS_DIR/tmp/audio-vol"
 }
 
 run_inner() {
@@ -360,7 +362,7 @@ run_inner() {
 
 finish() {
   cleanup_mounts
-  $SUDO rm -f "$ROOTFS_DIR/tmp/rootfs_inner.sh" "$ROOTFS_DIR/usr/bin/qemu-arm-static" 2>/dev/null || true
+  $SUDO rm -f "$ROOTFS_DIR/tmp/rootfs_inner.sh" "$ROOTFS_DIR/tmp/audio-vol" "$ROOTFS_DIR/usr/bin/qemu-arm-static" 2>/dev/null || true
   log "rootfs 发版前审计"
   local FAIL=0
   local SUSPECT=(

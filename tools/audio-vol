@@ -1,0 +1,152 @@
+#!/bin/sh
+# ============================================================
+# audio-vol —— RK3188 / ES8316 耳机音量，0~10 级
+#
+#   0  = 静音（HP 与 DAC 都推到 0）
+#   1  = 最小可闻（DAC -40.5dB）
+#   10 = 最大（DAC 0dB）
+#
+# 为什么不用 `Headphone Playback Volume` 做主音量：
+#   它只有 0/-24/-12/0dB 四档（12dB 一跳），0 档是 -48dB 近乎静音，
+#   只靠它做不到 10 级。所以模拟增益固定在最合适的点
+#   （HP 0dB + HPMIX 0dB），用 DAC 数字音量（0~192，0.5dB/step，
+#   0xC0=0dB）做 9 个 4.5dB 的台阶。
+#
+# 用法：
+#   audio-vol            打印当前级别
+#   audio-vol 7          设成 7 级（同时存盘，重启后自动恢复）
+#   audio-vol up|down    加/减一级
+#   audio-vol restore    按存盘值恢复（开机服务用）
+#   audio-vol daemon     常驻，监听 FIFO /run/audio-vol/ctl
+#                        （`echo 5 > /run/audio-vol/ctl` 即可调音量）
+#
+# 环境变量 AUDIO_CARD 可指定声卡号，默认 0。
+# ============================================================
+set -u
+
+CARD="${AUDIO_CARD:-0}"
+STATE_DIR=/var/lib/audio-vol
+STATE="$STATE_DIR/level"
+FIFO=/run/audio-vol/ctl
+DEFAULT_LEVEL=8
+MAX_DAC=192          # DAC Playback Volume 上限 0xc0 = 0 dB
+DAC_STEP=9           # 每级 4.5 dB（DAC 每 step 0.5 dB）
+
+level_get() {
+    if [ -s "$STATE" ]; then
+        n=$(cat "$STATE" 2>/dev/null)
+        case "$n" in
+            ''|*[!0-9]*) n=$DEFAULT_LEVEL ;;
+        esac
+        [ "$n" -ge 0 ] && [ "$n" -le 10 ] || n=$DEFAULT_LEVEL
+        echo "$n"
+    else
+        echo "$DEFAULT_LEVEL"
+    fi
+}
+
+# 控件名可能因内核版本略有差异，失败不致命（分支里有 || true）
+mixer() {
+    amixer -q -c "$CARD" cset iface=MIXER,name="$1" "$2" >/dev/null 2>&1 || true
+}
+
+wait_card() {
+    i=0
+    while [ $i -lt 60 ]; do
+        [ -e "/proc/asound/card$CARD/pcm0p" ] && return 0
+        i=$((i + 1))
+        sleep 0.5
+    done
+    return 1
+}
+
+apply() {
+    n="$1"
+    # DAC 通往耳机混音器的两个开关必须打开，否则 DAPM 判定链路断开，
+    # 整条模拟链不会上电（这是 101 轮修的根因，这里每次幂等再设一遍）。
+    mixer 'Left Headphone Mixer Left DAC Switch' on
+    mixer 'Right Headphone Mixer Right DAC Switch' on
+
+    if [ "$n" -eq 0 ]; then
+        mixer 'Headphone Playback Volume' 0,0
+        mixer 'DAC Playback Volume' 0,0
+        return 0
+    fi
+
+    dac=$((MAX_DAC - (10 - n) * DAC_STEP))
+    [ "$dac" -lt 1 ] && dac=1
+
+    mixer 'Headphone Playback Volume' 3,3        # 0 dB
+    mixer 'Headphone Mixer Volume' 11,11         # 0 dB
+    mixer 'DAC Playback Volume' "$dac,$dac"
+}
+
+save() {
+    mkdir -p "$STATE_DIR" 2>/dev/null
+    echo "$1" >"$STATE" 2>/dev/null
+}
+
+set_level() {
+    n="$1"
+    apply "$n"
+    save "$n"
+}
+
+bump() {
+    n=$(level_get)
+    if [ "$1" = "up" ]; then
+        [ "$n" -lt 10 ] && n=$((n + 1))
+    else
+        [ "$n" -gt 0 ] && n=$((n - 1))
+    fi
+    set_level "$n"
+    echo "$n"
+}
+
+usage() {
+    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+    exit 1
+}
+
+cmd="${1:-show}"
+
+case "$cmd" in
+    show|'')
+        echo "$(level_get)"
+        ;;
+    restore)
+        wait_card || true
+        apply "$(level_get)"
+        ;;
+    up|down)
+        bump "$cmd"
+        ;;
+    daemon)
+        wait_card || true
+        apply "$(level_get)"
+        mkdir -p "$(dirname "$FIFO")" 2>/dev/null
+        [ -p "$FIFO" ] || mkfifo -m 0666 "$FIFO" 2>/dev/null
+        exec 3<>"$FIFO"
+        while IFS= read -r line <&3; do
+            set -- $line
+            case "${1:-}" in
+                ''|show) echo "$(level_get)" ;;
+                up|down) bump "$1" >/dev/null ;;
+                restore) apply "$(level_get)" ;;
+                *[!0-9]*) : ;;
+                *) [ "$1" -ge 0 ] && [ "$1" -le 10 ] && set_level "$1" ;;
+            esac
+        done
+        ;;
+    [0-9]|1[0-9])
+        [ "$cmd" -le 10 ] || usage
+        set_level "$cmd"
+        echo "$cmd"
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        usage
+        ;;
+esac
