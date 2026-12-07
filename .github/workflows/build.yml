@@ -668,46 +668,40 @@ jobs:
           || { echo "❌ RK808 分支没有写 DEV_OFF"; exit 1; }
         echo "  ✅ rk8xx 补丁已生效：SYS_OFF_MODE_POWER_OFF + RK808 用 DEV_OFF"
 
-        # ---- 第九十四轮：开机门禁只允许存在于内核（DTB + 驱动）----
-        # 旧形态：rootfs 里 bash 脚本 powerkey-gate.service + powerkey-mode 切换工具，
-        #   停机点在 sysinit（约 2s，systemd 已经起来、串口已经刷了一屏）。
-        # 新形态：轮询放进 rk8xx_probe()，probe 属 initcall 阶段，init 根本没开始跑，
-        #   串口自然停在内核 boot 中间。两套门禁绝不能同时存在（会互相打架）。
-        grep -q "rk8xx_powerkey_gate_wait" drivers/mfd/rk8xx-core.c \
-          || { echo "❌ rk8xx 补丁里没有门禁函数 rk8xx_powerkey_gate_wait()"; exit 1; }
-        grep -q "adesk,powerkey-timeout-ms" drivers/mfd/rk8xx-core.c \
-          || { echo "❌ 门禁没读 adesk,powerkey-timeout-ms（DT 开关形同虚设）"; exit 1; }
-        grep -q "devm_gpiod_get_optional" drivers/mfd/rk8xx-core.c \
-          || { echo "❌ 门禁没取 gpio，属性挂了也没用"; exit 1; }
-        # 第九十六轮：门禁改成"一次冷启动只拦一次"，两处缺一不可——
-        #   a) 上电瞬间线已置位 → 直接放行（锁存置位 = 不是冷启动，再断电必死循环）
-        #   b) 线是松开 → 才真的等；等满 timeout 没人按 → 锁存确定没置位，断电是真停
-        # 少了 a 就退回第 94/95 轮的"断电→锁存拉回上电→再断电"无限重启循环。
-        grep -q "key already asserted" drivers/mfd/rk8xx-core.c \
-          || { echo "❌ 门禁缺\"开机已置位直接放行\"分支，会退回第 94 轮的重启循环"; exit 1; }
-        # 第九十七轮：timeout=0 必须被解释成"无限等待"，否则又会退回超时断电路径，
-        #   而这块板子的按键是"上电前按"，超时断电永远等不到那一次按键 → 死循环。
-        grep -q "!timeout_ms || i < steps" drivers/mfd/rk8xx-core.c \
-          || { echo "❌ 门禁不支持 timeout=0 无限等待（会退回断电重启循环）"; exit 1; }
-        # 第 99 轮：禁止在驱动里盲读 GPIO 寄存器页。
-        #   第 98 轮 ioremap(0x2000a000,0x4000) + print_hex_dump 直接把内核打死：
-        #   RK3188 的四个 bank 是 0x2000a000/0x2003c000/0x2003e000/0x20080000，
-        #   不是 stride 0x1000，读到 0x2000b000 就是 imprecise external abort
-        #   -> "Attempted to kill init"。引脚状态改由用户态 debugfs 抓。
+        # ---- 第一百轮：冷启动门禁 = PMIC RTC 域标记 + DEV_OFF ----
+        # 判据不是"读现成信号"，那三条路都实测否证了：
+        #   a) PMIC INT_STS/DEVCTRL：两种启动都读 0x00，DEVCTRL 唤醒时被 PMIC 自清；
+        #   b) GPIO 寄存器差异：是活信号相位噪声（运行中也在跳），不是状态；
+        #   c) 易失 PMIC 寄存器（0x39/0x4a/0x4b）：绕开内核直接写 DEV_OFF 掉电，
+        #      唤醒后全被清零，存不住任何标记。
+        # 唯一具备"软件掉电不清、拔 DC 才清"特性的存储是 RTC 域 0x13（实测：
+        # poweroff/reboot/长按 10s 都保留 0x5a，拔 DC 后回 0x00）。
+        grep -q "rk8xx_cold_boot_gate_check" drivers/mfd/rk8xx-core.c \
+          || { echo "❌ rk8xx 补丁里没有门禁函数 rk8xx_cold_boot_gate_check()"; exit 1; }
+        grep -q "adesk,cold-boot-gate" drivers/mfd/rk8xx-core.c \
+          || { echo "❌ 门禁没读 adesk,cold-boot-gate（DT 开关形同虚设）"; exit 1; }
+        grep -q "RK808_RTC_COMP_LSB_REG" drivers/mfd/rk8xx-core.c \
+          || { echo "❌ 标记没落在 RTC 域 0x13：易失寄存器会被 PMIC 在唤醒时清零，门禁将永远放行"; exit 1; }
+        grep -q "ADESK_BOOT_MARK_MAGIC" drivers/mfd/rk8xx-core.c \
+          || { echo "❌ 门禁缺标记魔数 ADESK_BOOT_MARK_MAGIC"; exit 1; }
+        grep -q "rk808_power_off(&data);" drivers/mfd/rk8xx-core.c \
+          || { echo "❌ 冷启动分支没有调 rk808_power_off，盒子不会停住"; exit 1; }
+        # 绝不能退回"轮询按键"形态：这块板子的按键在运行中只给一个 GPIO 脉冲，
+        # 冷启动时那一次按键换来的是整机重新上电，等按键永远等不到（第 94-97 轮死循环）。
+        if grep -q "rk8xx_powerkey_gate_wait\|gpiod_get_value_cansleep" drivers/mfd/rk8xx-core.c; then
+          echo "❌ 驱动里又出现“轮询按键”的门禁（这板子等不到键，会死循环）"; exit 1
+        fi
+        # 第 99 轮：禁止在驱动里盲读 GPIO 寄存器页（第 98 轮 0x2000b000 越界 panic）。
         if grep -q "print_hex_dump\|ioremap(0x2000a000" drivers/mfd/rk8xx-core.c; then
           echo "❌ 驱动里又出现裸寄存器 dump（会 panic），必须删掉"; exit 1
         fi
-        # 第九十八轮：门禁属性默认注释掉（按键=整机掉电重启，任何"等按键"门禁
-        #   都会让机器永远停在等待点）。这里只在属性被放开时提示，不再强制。
-        if grep -qE "^[[:space:]]*adesk,powerkey-gpios" "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts"; then
-          echo "  ⚠️ DTS 里门禁是启用状态：按键=整机掉电重启，机器会停在门禁上不可用，仅试验时这样编"
-        else
-          echo "  ℹ️ DTS 里门禁未启用（第 98 轮决策），板级状态快照照常打印"
-        fi
+        # DTS 必须真的打开门禁，否则产物就是"插电直接进系统"，功能没交付。
+        grep -qE "^[[:space:]]*adesk,cold-boot-gate;" "$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts" \
+          || { echo "❌ DTS 里没有 adesk,cold-boot-gate;（门禁不会生效，插电会直接进系统）"; exit 1; }
         if grep -qE "powerkey-gate|powerkey-mode" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh"; then
           echo "❌ rootfs 里又冒出用户态门禁（powerkey-gate/powerkey-mode）：会和内核门禁打架"; exit 1
         fi
-        echo "  ✅ 开机门禁只存在于内核（rk8xx_probe() 可选功能），rootfs 无残留"
+        echo "  ✅ 冷启动门禁：RTC 0x13 标记 + DEV_OFF，DTS 已启用，rootfs 无残留"
 
         # ---- 第九十三轮：FE2.1 七口 hub 的枚举延时（0003）----
         # 现象：前 5 个 USB-A 口全灭，dmesg 只有一句 "connect-debounce failed"，
@@ -1011,8 +1005,8 @@ jobs:
         # 【第九十七轮】构建指纹：产物自带身份证，杜绝"刷了旧镜像去怪新代码"
         DTS_FILE="$GITHUB_WORKSPACE/kernel/dts/${BOARD}.dts"
         USB_DELAY=$(grep -o 'host-init-delay-ms = <[0-9]*>' "$DTS_FILE" | grep -o '[0-9]*' || true)
-        if grep -qE '^[[:space:]]*adesk,powerkey-gpios' "$DTS_FILE"; then
-          PK_GATE="启用（timeout $(grep -o 'adesk,powerkey-timeout-ms = <[0-9]*>' "$DTS_FILE" | grep -o '[0-9]*')ms）"
+        if grep -qE '^[[:space:]]*adesk,cold-boot-gate;' "$DTS_FILE"; then
+          PK_GATE="启用（RTC 0x13=0x5a 标记，冷启动 DEV_OFF 停住）"
         else
           PK_GATE="关闭"
         fi
@@ -1504,6 +1498,18 @@ jobs:
         fi
 
         cp "$GITHUB_WORKSPACE/flash/parameter.txt" "$FINAL_DIR/parameter.txt"
+        # 调试变体：cmdline 里 init=/bin/sh（同一个 boot.img，不需要重编内核）。
+        # 第 99 轮踩过：仓库里有这个文件，但打包没带上，用户手里只剩 parameter-rescue.txt。
+        if [ -f "$GITHUB_WORKSPACE/flash/parameter-shell.txt" ]; then
+          cp "$GITHUB_WORKSPACE/flash/parameter-shell.txt" "$FINAL_DIR/parameter-shell.txt"
+          if grep -q 'init=/bin/sh' "$FINAL_DIR/parameter-shell.txt"; then
+            echo "✅ parameter-shell.txt（init=/bin/sh，串口进 shell 排查用）"
+          else
+            echo "❌ parameter-shell.txt 的 CMDLINE 里没有 init=/bin/sh"; exit 1
+          fi
+        else
+          echo "❌ 仓库缺 flash/parameter-shell.txt（排查卡死全靠它）"; exit 1
+        fi
         # 救援件配套参数（唯一差别：CMDLINE 保留 initrd=），只给 boot-rescue.img 用。
         # 仓库里有就用仓库的；没有就从 parameter.txt 现派生一份，保证 blkdevparts
         # 与主参数永远一致（避免两份文件各改各的）。
