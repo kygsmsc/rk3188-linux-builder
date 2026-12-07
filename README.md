@@ -72,7 +72,7 @@
 | ↳ 但**能否真断电取决于板子** | ⚠ 见下方“硬件铁律” | 锁存电路 |
 | 电源键开机门禁 | ⏸ 第 98 轮**暂停**（按键=整机掉电重启，任何等按键的门禁都会卡死） | 代码在 `0002`，DTS 属性注释 |
 | ↳ 找原厂 `system_on_flags` 脚 | 🔬 用户态 `cat /sys/kernel/debug/gpio` 抓 A/B 两份对比 | 内核侧裸读寄存器已禁用（会 panic） |
-| ES8316 音频 | ❌ 未动（`ASoC error -6`） | 见 `移植指南` 第 9 节 |
+| ES8316 音频 | ✅ 已出声（`0004` 补丁 + `everest,hp-mixer-dac-default-on;`：HP 混音器 DAC 开关默认接通，DAPM 才能自动上电） | 见 `移植指南` 第 9 节 |
 | MS7210 HDMI | ❌ 未动（`No available vop found`） | 同上 |
 
 ---

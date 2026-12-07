@@ -558,6 +558,10 @@
 		clocks = <&cru SCLK_I2S0>;
 		clock-names = "mclk";
 		#sound-dai-cells = <0>;
+		/* 板上无 line-in 通路：把 HP 混音器的两个 DAC 输入开关默认接通，
+		   否则 DAPM 认为播放路由断开，整条 codec 链拒绝上电（表现为播放
+		   在跑但完全无声）。对应 0004 补丁。 */
+		everest,hp-mixer-dac-default-on;
 	};
 };
 
