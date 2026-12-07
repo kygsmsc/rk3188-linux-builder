@@ -122,8 +122,14 @@ case "$cmd" in
         bump "$cmd"
         ;;
     daemon)
-        wait_card || true
-        apply "$(level_get)"
+        if ! wait_card; then
+            echo "audio-vol: card$CARD 未出现，仍在等（之后照常监听 FIFO）" >&2
+        fi
+        n=$(level_get)
+        # 第一次开机没有状态文件：显式落盘默认级别，避免 show 与实际不一致
+        [ -s "$STATE" ] || save "$n"
+        echo "audio-vol: 启动，级别 $n"
+        apply "$n"
         mkdir -p "$(dirname "$FIFO")" 2>/dev/null
         [ -p "$FIFO" ] || mkfifo -m 0666 "$FIFO" 2>/dev/null
         exec 3<>"$FIFO"
