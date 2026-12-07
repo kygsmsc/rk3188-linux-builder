@@ -54,7 +54,7 @@
 | 文件 | 内容 |
 |---|---|
 | `0001-net-rk3188-emac.patch` | RTL8201F 的 RMII 主从 + rx 相位（DT 驱动，probe 写一次 / up 按需补写，**不做 BMCR 复位**）+ binding + `arc_emac` 断链日志修正 |
-| `0002-mfd-rk8xx-poweroff-and-powerkey-gate.patch` | rk8xx 注册真正的 `POWER_OFF`（`DEV_OFF`），外加 DT 驱动的开机门禁（`rk8xx_probe()` 里轮询电源键，超时 `DEV_OFF`） |
+| `0002-mfd-rk8xx-poweroff-and-powerkey-gate.patch` | rk8xx 注册真正的 `POWER_OFF`（`DEV_OFF`）；冷启动门禁：RK808 RTC 域 `0x13` 写标记，插 DC 那次写标记后 `DEV_OFF` 停住，按键后读到标记直通 |
 | `0003-usb-dwc2-host-init-delay.patch` | dwc2 的 host 初始化按 DT 延时，规避 FE2.1 hub 上电抖动 |
 
 ---
@@ -68,7 +68,7 @@
 | USB 5V 供电 | ✅ 实机验收 | DTS `usb_5v`（`gpio0-3`） |
 | 前 5 个 USB 口（FE2.1 七口 hub） | ✅ 实机验收（延时收到 4000，6.69s 认出 7 口） | DTS `snps,host-init-delay-ms` + `0003` |
 | 第 6 个 USB 口（OTG 直连） | ✅ | 原生 |
-| `poweroff` 写 `DEV_OFF` | ✅ 寄存器层面生效 | `0002` 的 `SYS_OFF_MODE_POWER_OFF` |
+| `poweroff` 写 `DEV_OFF` | ✅ 实机验收：真的保持断电，短按才回来 | `0002` 的 `SYS_OFF_MODE_POWER_OFF` |
 | ↳ 但**能否真断电取决于板子** | ⚠ 见下方“硬件铁律” | 锁存电路 |
 | 电源键开机门禁 | ⏸ 第 98 轮**暂停**（按键=整机掉电重启，任何等按键的门禁都会卡死） | 代码在 `0002`，DTS 属性注释 |
 | ↳ 找原厂 `system_on_flags` 脚 | 🔬 用户态 `cat /sys/kernel/debug/gpio` 抓 A/B 两份对比 | 内核侧裸读寄存器已禁用（会 panic） |
@@ -77,15 +77,25 @@
 
 ---
 
-## 硬件铁律（比任何代码都硬）
+## 硬件事实（第 100 轮实测定稿）
 
-**这块板子不存在“软件关机”。** 面板电源键是锁存电路，按一下就把 RK808 的 `PWRON` 永久拉低、红灯常亮，只有**拔 DC** 才复位。只要锁存还在，任何软件主动断电（`poweroff`、门禁超时）都会让 PMIC 立刻把它当按键请求重新上电 —— 于是变成 4 秒一轮的重启循环（第 94 轮实机印证，ttl-79 也是同一现象）。
+**面板键是瞬时按键，不是锁存。** 运行中短按只让 `gpio0-4` 出现一个脉冲，PMIC 不响应，系统毫无反应；`poweroff`（`DEV_OFF`，bit0）之后板子**真的黑着**，不会自己回来，短按才上电。此前"按一下无限重启"是用了 `DEV_OFF_RST`（bit3，顺带复位所有 PMIC 寄存器）叠加误判造成的。
 
-推论：① `poweroff` 只在“本次上电后没按过键”时才真断电；② 想要断电 = 拔 DC；③ 所以门禁必须先判断“锁存是否已置位”——已置位就只能放行、绝不能断电（见 `0002` 补丁里的 `key already asserted` 分支），这是第 96 轮的定案。
+**板上没有"这次是谁开的机"这根信号。** 原厂靠 `system_on_flags` 那根锁存脚，本板没接到 SoC；PMIC 状态/中断、GPIO 电平、所有易失寄存器在两种启动之间都没有静态差异（否证过程见 `docs/问题档案.md` §5）。
 
-## 启动形态（第 95 轮实测定稿）
+**于是用 RK808 的 RTC 域当自己的锁存**：`0x00–0x14` 吃 VIN，扛得住 `DEV_OFF`，拔 DC 才复位。门禁用 `0x13`（补偿低字节，树里没人写）：
 
-插 DC → 内核跑码 → 直接进 login，**中间不停、不需要按电源键**。长按电源键 ≥10 秒是 RK808 芯片内部的硬件复位定时器，会整机重启并同样一气呵成跑进系统，软件关不掉这个行为。
+| 事件 | `0x13` |
+|---|---|
+| `poweroff` / `reboot` / 长按 10s 之后 | `0x5a`（保留） |
+| 拔 DC 再插回 | `0x00`（复位） |
+
+## 启动形态（第 100 轮定稿）
+
+- **插 DC**：内核跑到 `rk8xx_probe`（1~2 秒），打 `cold-boot-gate: no marker ... marking and cutting power`，写完标记 `DEV_OFF`，盒子黑着等短按；
+- **短按**：上电，读到 `0x5a`，打 `cold-boot-gate: marker 0x5a present, warm boot`，直通到 login；
+- **长按 ≥10s**：RK808 硬件复位，标记仍在 → 直通；
+- **`reboot` / `poweroff` 后再短按**：标记仍在 → 直通。
 
 ## 刷机前值得知道的三条
 

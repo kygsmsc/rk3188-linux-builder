@@ -323,24 +323,32 @@
 		#clock-cells = <1>;
 		clock-output-names = "rk808-clkout1", "rk808-clkout2";
 
-		/* 第九十八轮：门禁关掉（原厂日志把根因定死了）。
+		/* 第一百轮：冷启动门禁，判据换成 PMIC 的 RTC 域标记。
 		 *
-		 * 原厂 Android 那次"停住"发生在内核 0.711s，用户短按之后日志从
-		 * "RK310B DDR Version 1.04" 重新开始 —— DDR 重新初始化，说明按一下
-		 * 等于**整机掉电再上电**，不是让当前这次启动继续。
+		 * 原厂 Android 就是"插电跑一小段→整机掉电停住→短按→重新上电跑到
+		 * login"，它靠的那根 system_on_flags 锁存脚在这块 PCB 上没接到 SoC。
+		 * 我们逐条否证了所有软件可见的替代信号：
+		 *   - PMIC 的 INT_STS/DEVCTRL：两种启动都读 0x00，DEVCTRL 在唤醒时
+		 *     被 PMIC 自己复位（写 0x30→掉电→按键→读 0x00，实测）；
+		 *   - GPIO 四个 bank 的寄存器：COLD/KEY 的差异位在机器运行时也在跳，
+		 *     是采样相位噪声，不是状态；
+		 *   - 所有易失 PMIC 寄存器（BUCK4_SLP_VSEL 0x39、LDO8_SLP_VSEL 0x4a、
+		 *     DEVCTRL 0x4b）：连绕开内核直接写 DEV_OFF 掉电，唤醒后也全被清零。
 		 *
-		 * 所以：内核里的任何"等按键"门禁都不可能看到这次按键（按键换来的是
-		 * 一次全新启动），而只要门禁在等，机器就会一直停在那儿、每次按都重启
-		 * 回同一个等待点 —— 等于不可用。第 97 轮的无限等待必须撤。
+		 * 活下来的是 RTC 域（0x00-0x14）：它吃 VIN，所以扛得住 DEV_OFF，
+		 * 而拔掉 DC 就整体复位。实测 RK808_RTC_COMP_LSB_REG（0x13）：
+		 *   写 0x5a → poweroff → 短按         : 0x5a（保留）
+		 *   写 0x5a → reboot                  : 0x5a（保留）
+		 *   写 0x5a → 长按 10s 硬复位         : 0x5a（保留）
+		 *   写 0x5a → 拔 DC、等 10s、插回      : 0x00（复位）
 		 *
-		 * 现在的做法：门禁属性注释掉（驱动里代码保留，拿不到属性就原样放行），
-		 * 板子插电直接启动；同时在 rk8xx_probe 里无条件打印一份板级状态快照
-		 * （board-state: pmic sts1=.. 与 gpio0~3 寄存器页，纯读不写），用来找出
-		 * 原厂那根叫 system_on_flags 的脚。
+		 * 所以 0x13 就是这块板子的 system_on_flags：读到 0x5a 说明是"我们自己
+		 * 掉电/复位之后的再次上电"，直接放行；读不到说明 DC 刚插上，驱动写标记
+		 * 后立即 DEV_OFF，盒子黑着等短按，按下去再上电就读到标记、直通到 login。
 		 *
-		 *   adesk,powerkey-gpios = <&gpio0 RK_PA4 GPIO_ACTIVE_LOW>;
-		 *   adesk,powerkey-timeout-ms = <0>;
-		 */
+		 * 只影响 RK808 这一路，删掉下面这行或加 rk8xx_core.cold_boot_gate=0
+		 * 就回到"插电直接启动"的老行为。 */
+		adesk,cold-boot-gate;
 
 		vcc1-supply = <&vcc_sys>;
 		vcc2-supply = <&vcc_sys>;

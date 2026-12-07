@@ -189,6 +189,18 @@ esac
 SCRIPT
 chmod +x /usr/local/sbin/usb-mount.sh
 
+# 日志只放内存：这块板子做移植调试，难免硬断电/panic，一旦 /var/log/journal
+# 落盘时被切断就会留下"corrupted or uncleanly shut down"的坏 journal，
+# 下次启动 journald 花时间收拾它，系统看起来就像卡在 udevd 上不动。
+# 第 99 轮实测踩到过：日志里能看到 renaming and replacing 之后一切正常。
+mkdir -p /etc/systemd/journald.conf.d
+cat > /etc/systemd/journald.conf.d/10-volatile.conf << 'JCONF'
+[Journal]
+Storage=volatile
+RuntimeMaxUse=64M
+SystemMaxUse=64M
+JCONF
+
 echo "$HOSTNAME" > /etc/hostname
 hostname "$HOSTNAME" 2>/dev/null || true
 cat > /etc/hosts << HOSTS
@@ -437,19 +449,16 @@ systemctl set-default multi-user.target 2>/dev/null || true
 systemctl enable serial-getty@ttyS2.service 2>/dev/null || true
 
 # ---- 第八十八~九十四轮：电源轻触开关（最终语义：开机门禁，已内核化）----
-# 硬件事实（PCB 实物 + RK808 datasheet Rev1.6 + 多轮实机验证）：
-#   * 开关模块 = 6x6 轻触开关 + 红色 LED + SOT-23 锁存电路：按一下 → 锁存置位 →
-#     红灯常亮，同时把 RK808 的 PWRON(pin51) 持续拉低；只有整机断电才复位。
-#   * 只要 latch 置位，PMIC 的 OFF 状态机会把"PWRON 低"当成按键请求立刻上电，
-#     所以这块板子无法靠 PMIC 断电停住 —— 除非 latch 还没置位。
-#   * 这颗键的真实语义是"开机/唤醒"，不是"关机"；关机只能拔 DC。
+# 硬件事实（第 100 轮实测定稿，此前"锁存电路"的判断已被推翻）：
+#   * 面板键是瞬时轻触开关：运行中短按只让 gpio0-4 出现一个脉冲，PMIC 不响应，
+#     系统毫无反应；poweroff（DEV_OFF bit0）之后板子真的黑着，短按才回来。
+#   * 板上没有"这次是谁开的机"这根信号（原厂 system_on_flags 未接到 SoC）。
 #
-# 第九十四轮：门禁从 rootfs 脚本搬进内核（DTB + 驱动），rootfs 不再参与。
-#   * DTS：rk808 节点带 adesk,powerkey-gpios / adesk,powerkey-timeout-ms；
-#   * 驱动：0002 补丁在 rk8xx_probe() 里同步轮询这颗键，超时未按就写 DEV_OFF；
-#     probe 在 initcall 阶段，一睡 init 就起不来 —— 串口停在内核 boot 中间，
-#     这就是"像原安卓那样停在 boot 阶段"的做法。
-#   * 临时关掉：cmdline 加 rk8xx.powerkey_gate=0，或删掉 DTS 那两个属性。
+# 第一百轮：门禁在内核（DTB + 驱动），rootfs 完全不参与，这里只留说明。
+#   * DTS：rk808 节点带 adesk,cold-boot-gate;
+#   * 驱动：0002 补丁读 RK808 的 RTC 域 0x13（吃 VIN，扛得住 DEV_OFF、拔 DC 才清）：
+#     读到 0x5a 直接放行；读不到就写 0x5a 再 DEV_OFF，盒子黑着等短按。
+#   * 临时关掉：cmdline 加 rk8xx_core.cold_boot_gate=0，或删掉 DTS 那一行属性。
 #   * 进系统后按键无任何作用（DTS 无 gpio-keys，内核没有输入驱动绑这根线）。
 #   * 长按 10 秒以上会触发 RK808 芯片内部的硬件关机/复位定时器（软件关不掉），
 #     属已知边界，建议短按。

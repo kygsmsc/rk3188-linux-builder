@@ -1,7 +1,7 @@
 From 8c1e2d3f4a5b6c7d8e9f0a1b2c3d4e5f60718293 Mon Sep 17 00:00:00 2001
 From: RK3188 box port <rk3188@localhost>
-Date: Sat, 5 Dec 2026 12:10:00 +0800
-Subject: [PATCH] mfd: rk8xx: real POWER_OFF handler + DT-driven boot gate
+Date: Mon, 7 Dec 2026 11:30:00 +0800
+Subject: [PATCH] mfd: rk8xx: real POWER_OFF handler + DC-plug cold-boot gate
 
 Two things for aDesk-STD-200H-s (RK3188 + RK808-B):
 
@@ -13,39 +13,33 @@ Two things for aDesk-STD-200H-s (RK3188 + RK808-B):
    DEV_OFF_RST (bit3): both cut power, but bit3 also resets every PMIC
    register to its OTP default, which a plain power off should not do.
 
-2. Opt-in boot gate, so the "plug DC in, press the key, boot continues"
-   behaviour can live in DTB + driver instead of a userspace script:
-   when the PMIC node carries
+2. Cold-boot gate, so "plug DC in, the box waits for the power key" lives
+   in DTB + driver instead of a userspace script.  The vendor Android
+   image reads a hardware latch on a GPIO (its boot log calls it
+   system_on_flags); this PCB does not route that line to the SoC, and
+   every software-visible substitute was measured and rejected - the list
+   is in the comment above rk8xx_cold_boot_gate_check().  The one place
+   with the right persistence is the PMIC's RTC domain: it runs from VIN,
+   so it keeps its contents through DEV_OFF, while pulling DC resets it.
+   RK808_RTC_COMP_LSB_REG (0x13) is written by no other code path, so it
+   becomes the marker:
 
-       adesk,powerkey-gpios = <&gpio0 4 GPIO_ACTIVE_LOW>;
-       adesk,powerkey-timeout-ms = <0>;
+       adesk,cold-boot-gate;
 
-   rk8xx_probe() polls that key.  Probe runs in initcall context, so
-   sleeping there keeps init from starting at all - the console stops in
-   the middle of the kernel boot, which is what the vendor image looks
-   like.  Timeout 0 means "wait forever", any other value cuts the rails
-   through rk808_power_off() when it expires.  Boards without the property
-   are untouched, and every failure path (no gpio, bad value, key already
-   asserted because the latch was set by a previous press) falls through
-   to a normal boot, so the gate can never lock the board out.
+   in the PMIC node.  When the marker is missing, rk8xx_probe() writes
+   0x5a and then issues DEV_OFF: the box goes dark with the kernel console
+   stopped a couple of seconds in, exactly the look of the vendor image.
+   Pressing the key brings the rails back, the marker is found, and boot
+   runs on to login.  A plain reboot, a poweroff followed by a press, and
+   a 10 s key hold all keep the marker, so only a DC re-plug is parked.
+   Boards without the property are untouched, and every failure path
+   (no property, variant != RK808, marker read/write error) boots on, so
+   the gate can never lock the board out.  Set cold_boot_gate=0 to
+   disable it at runtime.
 
-   NOTE (round 98/99): the aDesk board's switch is a hardware latch - one
-   press = whole box power-cycles, which is why an "await keypress" gate
-   can never see that press and why the DTS ships with the two properties
-   commented out.  Code is kept for boards/bring-up where the line really is
-   a plain button.
 --- a/drivers/mfd/rk8xx-core.c
 +++ b/drivers/mfd/rk8xx-core.c
-@@ -12,6 +12,8 @@
- 
- #include <linux/interrupt.h>
- #include <linux/mfd/rk808.h>
-+#include <linux/gpio/consumer.h>
-+#include <linux/delay.h>
- #include <linux/mfd/core.h>
- #include <linux/module.h>
- #include <linux/property.h>
-@@ -618,8 +620,16 @@
+@@ -618,8 +618,16 @@
  		bit = DEV_OFF;
  		break;
  	case RK808_ID:
@@ -64,101 +58,103 @@ Two things for aDesk-STD-200H-s (RK3188 + RK808-B):
  		break;
  	case RK809_ID:
  	case RK817_ID:
-@@ -664,6 +674,99 @@
+@@ -664,6 +672,101 @@
  	return NOTIFY_DONE;
  }
  
 +/* ------------------------------------------------------------------
-+ * Board boot gate (DT opt-in, DTB + driver, no userspace script).
++ * aDesk cold-boot gate (DT opt-in: adesk,cold-boot-gate).
 + *
-+ * On this board (aDesk-STD-200H-s) the front panel key is a latched
-+ * push button: one press holds PWRON low and the PMIC powers the rails
-+ * up; only pulling DC resets the latch.  Plugging DC in therefore boots
-+ * the SoC even when nobody touched the key.
++ * The panel key of this box is a plain momentary button, not a latch:
++ * pressing it while the box is powered only pulses one GPIO line, so
++ * "was this boot started by a key press or by DC being plugged in?"
++ * cannot be answered from anything that is live at boot time.  Every
++ * candidate was measured and rejected:
 + *
-+ * The gate runs inside rk8xx_probe(), i.e. in initcall context, and
-+ * sleeps in 50 ms steps until either the key is pressed or the timeout
-+ * expires.  Sleeping here blocks the remaining initcalls, so init never
-+ * starts and the console simply stops in the middle of the kernel boot
-+ * output - the same look the vendor Android image has.
++ *   - PMIC INT/status registers: INT_STS reads 0 on both kinds of boot,
++ *     INT masks keep PWRON masked, and DEVCTRL is reset by the PMIC on
++ *     power-up (write 0x30, DEV_OFF, press -> reads 0x00);
++ *   - GPIO bank registers: the only differences between a cold boot and
++ *     a key boot are bits that also toggled 30 times in a row while the
++ *     box was up, i.e. sampling phase noise, not state;
++ *   - every volatile PMIC register (BUCK4_SLP_VSEL, LDO8_SLP_VSEL,
++ *     DEVCTRL) is wiped by the PMIC when it wakes, even when the
++ *     power-off is issued straight from userspace over i2c, so no
++ *     rail/control register can hold a marker across a power cycle.
 + *
-+ * If anything is not available (no gpio, no DT property) the gate stays
-+ * silent and the board boots normally: it must never be able to lock the
-+ * board out.
++ * What does survive is the RTC domain (0x00-0x14): it runs from VIN, so
++ * it keeps its contents through DEV_OFF, while pulling DC resets it.
++ * Verified on hardware with RK808_RTC_COMP_LSB_REG (0x13):
++ *
++ *   write 0x5a -> poweroff -> press      : 0x5a  (survives)
++ *   write 0x5a -> reboot                 : 0x5a  (survives)
++ *   write 0x5a -> hold key 10s, reset    : 0x5a  (survives)
++ *   write 0x5a -> unplug DC, plug back   : 0x00  (reset)
++ *
++ * So 0x13 doubles as the "system_on_flags" the vendor kernel reads from
++ * a GPIO this PCB does not route to the SoC:
++ *
++ *   marker == 0x5a -> this power-up followed a power-off or reset of our
++ *                     own (rails were already on): boot straight on.
++ *   marker != 0x5a -> DC was just applied.  Write the marker and then
++ *                     DEV_OFF: the box goes dark and waits for the key.
++ *                     Pressing it brings the rails back and the next
++ *                     boot finds the marker and runs on to login.
++ *
++ * 0x13 is the RTC compensation LSB.  The mainline rk808-rtc driver and
++ * the regulator driver only ever read it, no code path writes it, and
++ * the value just shifts the RTC's drift compensation slightly - a free
++ * byte that happens to survive exactly as long as VIN does.
 + * ------------------------------------------------------------------ */
-+static bool rk8xx_powerkey_gate = true;
-+module_param_named(powerkey_gate, rk8xx_powerkey_gate, bool, 0644);
-+MODULE_PARM_DESC(powerkey_gate,
-+		 "Hold the boot until the power key is pressed (needs adesk,powerkey-gpios and adesk,powerkey-timeout-ms in DT). Set to 0 to disable.");
++#define ADESK_BOOT_MARK_REG	RK808_RTC_COMP_LSB_REG
++#define ADESK_BOOT_MARK_MAGIC	0x5a
 +
-+static void rk8xx_powerkey_gate_wait(struct rk808 *rk808)
++static bool rk8xx_cold_boot_gate = true;
++module_param_named(cold_boot_gate, rk8xx_cold_boot_gate, bool, 0644);
++MODULE_PARM_DESC(cold_boot_gate,
++		 "Park a DC-plugged boot at the PMIC until the power key is pressed (needs adesk,cold-boot-gate in DT). 0 disables.");
++
++static void rk8xx_cold_boot_gate_check(struct rk808 *rk808)
 +{
 +	struct device *dev = rk808->dev;
-+	struct gpio_desc *key;
 +	struct sys_off_data data = { .cb_data = rk808 };
-+	unsigned int timeout_ms = 0;
-+	unsigned int i, steps;
-+	int val = 0;
++	unsigned int mark = 0;
++	int ret;
 +
-+	if (!rk8xx_powerkey_gate)
++	if (!rk8xx_cold_boot_gate || rk808->variant != RK808_ID)
++		return;
++	if (!device_property_read_bool(dev, "adesk,cold-boot-gate"))
 +		return;
 +
-+	if (device_property_read_u32(dev, "adesk,powerkey-timeout-ms",
-+				     &timeout_ms))
-+		return;			/* property absent: not this board */
-+	/* 0 = 无限等待，永不主动断电（这块板子的按键是"上电前按"，超时断电
-+	 * 永远等不到那一次按键，只会变成"断电→按键→上电→再断电"的循环） */
-+	if (timeout_ms && (timeout_ms < 500 || timeout_ms > 30000))
-+		return;
-+
-+	key = devm_gpiod_get_optional(dev, "adesk,powerkey", GPIOD_IN);
-+	if (IS_ERR(key)) {
-+		dev_warn(dev, "powerkey-gate: key gpio error %ld, booting through\n",
-+			 PTR_ERR(key));
-+		return;
-+	}
-+	if (!key) {
-+		dev_warn(dev, "powerkey-gate: no key gpio, booting through\n");
++	ret = regmap_read(rk808->regmap, ADESK_BOOT_MARK_REG, &mark);
++	if (ret) {
++		dev_err(dev, "cold-boot-gate: cannot read marker (%d), booting on\n",
++			ret);
 +		return;
 +	}
 +
-+	/* 一次冷启动只拦一次：开机瞬间这条线若已经处于“按下”，说明锁存早就置位了
-+	 * （面板键按过、或长按 10s 硬件复位后的重启），必须直接放行，
-+	 * 否则会变成“断电→锁存把 PWRON 拉回上电→再断电”的死循环。 */
-+	val = gpiod_get_value_cansleep(key);
-+	if (val > 0) {
-+		dev_info(dev, "powerkey-gate: key already asserted, booting straight on\n");
-+		return;
-+	}
-+
-+	if (timeout_ms)
++	if (mark == ADESK_BOOT_MARK_MAGIC) {
 +		dev_info(dev,
-+			 "powerkey-gate: armed, waiting up to %u ms for the key\n",
-+			 timeout_ms);
-+	else
-+		dev_info(dev,
-+			 "powerkey-gate: armed, waiting for the key (no timeout)\n");
-+
-+	steps = timeout_ms / 20;	/* 20ms 一轮：短按 0.1s 也能采到 */
-+	for (i = 0; !timeout_ms || i < steps; i++) {
-+		val = gpiod_get_value_cansleep(key);
-+		if (val > 0)	/* ACTIVE_LOW in DT: 1 means the key is held */
-+			break;
-+		msleep(20);
-+	}
-+
-+	if (val > 0) {
-+		dev_info(dev, "powerkey-gate: key pressed, booting on\n");
++			 "cold-boot-gate: marker 0x%02x present, warm boot, going on\n",
++			 mark);
 +		return;
 +	}
 +
-+	dev_warn(dev, "powerkey-gate: no key within %u ms, cutting power\n",
-+		 timeout_ms);
++	dev_warn(dev,
++		 "cold-boot-gate: no marker (0x%02x), DC was just applied - marking and cutting power, press the key to start\n",
++		 mark);
++	ret = regmap_write(rk808->regmap, ADESK_BOOT_MARK_REG,
++			   ADESK_BOOT_MARK_MAGIC);
++	if (ret) {
++		dev_err(dev, "cold-boot-gate: cannot write marker (%d), booting on\n",
++			ret);
++		return;
++	}
++
 +	rk808_power_off(&data);
 +
 +	/* DEV_OFF did not drop the rails: never keep the board stuck. */
-+	msleep(200);
-+	dev_err(dev, "powerkey-gate: DEV_OFF did not cut power, booting anyway\n");
++	dev_err(dev, "cold-boot-gate: DEV_OFF did not cut power, booting anyway\n");
 +}
 +
  void rk8xx_shutdown(struct device *dev)
@@ -184,7 +180,7 @@ Two things for aDesk-STD-200H-s (RK3188 + RK808-B):
  		}
  	}
  
-+	rk8xx_powerkey_gate_wait(rk808);
++	rk8xx_cold_boot_gate_check(rk808);
 +
  	return 0;
  }
