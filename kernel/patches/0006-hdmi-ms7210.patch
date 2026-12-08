@@ -1397,10 +1397,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	switch (ms->vic) {
 +	case 2: case 3: case 6: case 7:
 +	case 17: case 18: case 21: case 22:
-+		hc->colorimetry = HDMI_COLORIMETRY_ITU_601;
++		hc->colorimetry = HDMI_COLORIMETRY_601;
 +		break;
 +	default:
-+		hc->colorimetry = HDMI_COLORIMETRY_ITU_709;
++		hc->colorimetry = HDMI_COLORIMETRY_709;
 +		break;
 +	}
 +}
@@ -1423,7 +1423,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		.aspect_ratio = HDMI_16X9,
 +		.color_space = HDMI_RGB,
 +		.color_depth = HDMI_COLOR_DEPTH_8BIT,
-+		.colorimetry = HDMI_COLORIMETRY_ITU_709,
++		.colorimetry = HDMI_COLORIMETRY_709,
 +		.video_format = HDMI_NO_ADD_FORMAT,
 +		.h4Kx2K_vic = HDMI_4Kx2K_30HZ,
 +		.h3D_structure = HDMI_FRAME_PACKING,
