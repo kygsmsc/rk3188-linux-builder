@@ -14,40 +14,43 @@
 #
 # 注意：ES8316 的 DAC 音量寄存器是**反相**的，芯片里 0x00 才是 0dB。
 #       ALSA 值 192 → 寄存器 0x00；ALSA 值 152 → 寄存器 0x28（-20dB）。
-#       排查时直接用 i2cget 读 0x33/0x34，别按"值越大越响"理解。
+#       排查时只认 `i2cget -y -f 4 0x10 0x33`，不要看 amixer 的值：
+#       codec 休眠时 regmap 走缓存，amixer 显示成功、芯片其实没写进去。
 #
 # 用法：
-#   audio-vol            打印当前级别
-#   audio-vol 7          设成 7 级（同时存盘，重启后自动恢复）
+#   audio-vol [0-10]     设定级别（同时存盘，重启后自动恢复）
 #   audio-vol up|down    加/减一级
-#   audio-vol restore    按存盘值恢复（开机服务用）
-#   audio-vol daemon     常驻，监听 FIFO /run/audio-vol/ctl
-#                        （`echo 5 > /run/audio-vol/ctl` 即可调音量）
+#   audio-vol restore    按存盘值恢复
+#   audio-vol chip       打印芯片 0x33 + 期望值 + ALSA 值（判读用）
+#   audio-vol daemon     常驻：开机恢复 + 监听 FIFO + 每 5s 校准芯片
+#                        （`echo 5 > /run/audio-vol/ctl` 调音量）
 #
-# 环境变量 AUDIO_CARD 可指定声卡号，默认 0。
-#
-# 第 105 轮修正：开机时声卡/控件还没就绪，amixer 写失败会被 `|| true`
-# 吞掉，导致"日志说设了 10 级、机器上还是 -20dB"。现在改成：
-#   1) 等 numid=4 这个控件真的可读再动手（比等 /proc 节点可靠）；
-#   2) 写完后回读校验，不一致就重试，最终不一致就明确告警；
-#   3) 音量统一用 numid 写（名字在不同内核版本里可能对不上）。
+# 环境变量：
+#   AUDIO_CARD   声卡号，默认 0
+#   CODEC_BUS    ES8316 所在 i2c 总线，默认 4
+#   CODEC_ADDR   ES8316 地址，默认 0x10
+#   VOL_WATCH    看护周期秒数，默认 5；0 = 关闭看护
 # ============================================================
 set -u
 
 CARD="${AUDIO_CARD:-0}"
+CODEC_BUS="${CODEC_BUS:-4}"
+CODEC_ADDR="${CODEC_ADDR:-0x10}"
+WATCHDOG="${VOL_WATCH:-5}"
+
 STATE_DIR=/var/lib/audio-vol
 STATE="$STATE_DIR/level"
-# 只有"用户真的设过"才认存盘值：否则一律用默认级别。
-# 目的：任何来路不明的 0（被写坏的存盘、旧的测试残留）都不会在开机时把整机静音。
 MARKER="$STATE_DIR/.user-set"
 FIFO=/run/audio-vol/ctl
-DEFAULT_LEVEL=8
-MAX_DAC=192          # DAC Playback Volume 上限 192 = 0 dB
+DEFAULT_LEVEL=10
+MAX_DAC=192          # ALSA 侧上限 192 = 0 dB
 DAC_STEP=9           # 每级 4.5 dB（DAC 每 step 0.5 dB）
 DAC_NUMID=4
 HP_NUMID=1
 HPMIX_NUMID=2
-APPLY_TRIES=8
+
+HAVE_I2C=1
+command -v i2cget >/dev/null 2>&1 || HAVE_I2C=0
 
 level_get() {
     if [ -e "$MARKER" ] && [ -s "$STATE" ]; then
@@ -62,31 +65,24 @@ level_get() {
     fi
 }
 
-# 按名字设开关类控件（DAPM 开关），失败不致命
+# 按名字设 DAPM 开关，失败不致命
 switch_on() {
     amixer -q -c "$CARD" cset iface=MIXER,name="$1" on >/dev/null 2>&1 || true
 }
 
-# 按 numid 设音量，失败返回非 0，由调用方校验
 set_vol() {
     amixer -q -c "$CARD" cset numid="$1" "$2" >/dev/null 2>&1
 }
 
-# 读回 DAC 音量（ALSA 侧值，0~192）
 read_dac() {
     amixer -c "$CARD" cget numid=$DAC_NUMID 2>/dev/null |
         sed -n 's/^ *: values=\([0-9][0-9]*\).*/\1/p' | head -n 1
 }
 
-# 等控件真的可用：以 numid=4 能读出来为准（比等 /proc 节点更可靠）
-wait_card() {
-    i=0
-    while [ $i -lt 120 ]; do
-        [ -n "$(read_dac)" ] && return 0
-        i=$((i + 1))
-        sleep 0.5
-    done
-    return 1
+# 芯片里 0x33 的真实值，形如 0x28；读不到返回空
+chip_dac() {
+    [ "$HAVE_I2C" -eq 1 ] || return 1
+    i2cget -y -f "$CODEC_BUS" "$CODEC_ADDR" 0x33 2>/dev/null
 }
 
 dac_for_level() {
@@ -98,6 +94,22 @@ dac_for_level() {
         [ "$d" -lt 1 ] && d=1
         echo "$d"
     fi
+}
+
+# 该级别下芯片 0x33 应有的值（反相：级别越高寄存器越小）
+chip_for_level() {
+    n="$1"
+    if [ "$n" -eq 0 ]; then
+        echo 0xc0
+    else
+        printf '0x%02x' $(((10 - n) * DAC_STEP))
+    fi
+}
+
+# 放 1 秒静音把 codec 从休眠里拉起来：codec 醒着时写音量才会真正落到芯片
+wake_codec() {
+    aplay -q -D "hw:$CARD,0" -f S16_LE -r 44100 -c 2 -d 1 /dev/zero >/dev/null 2>&1 || true
+    sleep 0.5
 }
 
 apply() {
@@ -118,19 +130,25 @@ apply() {
     set_vol $DAC_NUMID "$(dac_for_level "$n"),$(dac_for_level "$n")"
 }
 
-# 写入 + 回读校验；不一致就重试。返回非 0 表示最终没写进去
+# 写 + 以芯片为准校验；芯片没变就先唤醒再写，最多 12 轮
 apply_verified() {
     n="$1"
-    want=$(dac_for_level "$n")
+    want_chip=$(chip_for_level "$n")
+    want_alsa=$(dac_for_level "$n")
     i=0
-    while [ $i -lt "$APPLY_TRIES" ]; do
+    while [ $i -lt 12 ]; do
         apply "$n"
-        have=$(read_dac)
-        [ -n "$have" ] && [ "$have" = "$want" ] && return 0
+        if [ "$HAVE_I2C" -eq 1 ]; then
+            [ "$(chip_dac)" = "$want_chip" ] && return 0
+        else
+            [ "$(read_dac)" = "$want_alsa" ] && return 0
+        fi
         i=$((i + 1))
-        sleep 0.3
+        # 前两轮直接重试（codec 可能刚好醒着）；还不行就唤醒再写
+        [ $i -eq 2 ] && wake_codec
+        sleep 0.4
     done
-    echo "audio-vol: 警告，DAC 音量回读 '${have:-空}' 与期望 '$want' 不一致（级别 $n）" >&2
+    echo "audio-vol: 警告，级别 $n 写不进芯片（0x33=$(chip_dac) 期望 $want_chip，ALSA=$(read_dac)）" >&2
     return 1
 }
 
@@ -141,9 +159,8 @@ save() {
 }
 
 set_level() {
-    n="$1"
-    apply_verified "$n"
-    save "$n"
+    apply_verified "$1"
+    save "$1"
 }
 
 bump() {
@@ -157,8 +174,19 @@ bump() {
     echo "$n"
 }
 
+handle() {
+    set -- $1
+    case "${1:-}" in
+        ''|show) echo "$(level_get)" ;;
+        up|down) bump "$1" >/dev/null ;;
+        restore) apply_verified "$(level_get)" ;;
+        *[!0-9]*) : ;;
+        *) [ "$1" -ge 0 ] && [ "$1" -le 10 ] && set_level "$1" ;;
+    esac
+}
+
 usage() {
-    sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
     exit 1
 }
 
@@ -168,41 +196,46 @@ case "$cmd" in
     show|'')
         echo "$(level_get)"
         ;;
+    chip)
+        n=$(level_get)
+        echo "0x33=$(chip_dac)  级别 $n 期望 $(chip_for_level "$n")  ALSA=$(read_dac)"
+        ;;
     restore)
-        wait_card || echo "audio-vol: 等控件超时" >&2
         apply_verified "$(level_get)"
         ;;
     up|down)
         bump "$cmd"
         ;;
     daemon)
-        if ! wait_card; then
-            echo "audio-vol: card$CARD 控件 60s 内未就绪，仍继续尝试" >&2
-        fi
         n=$(level_get)
         echo "audio-vol: 启动，级别 $n（存盘值 $(cat "$STATE" 2>/dev/null || echo 无)，用户设过 $([ -e "$MARKER" ] && echo 是 || echo 否)）"
         if apply_verified "$n"; then
-            echo "audio-vol: 已应用级别 $n（回读 $DAC_NUMID=$(read_dac)）"
+            echo "audio-vol: 已应用级别 $n（芯片 0x33=$(chip_dac)，ALSA=$(read_dac)）"
         else
-            echo "audio-vol: 级别 $n 应用失败，稍后仍可在 FIFO 上调" >&2
+            echo "audio-vol: 级别 $n 应用失败，看护会继续重试" >&2
         fi
+
         mkdir -p "$(dirname "$FIFO")" 2>/dev/null
         [ -p "$FIFO" ] || mkfifo -m 0666 "$FIFO" 2>/dev/null
-        exec 3<>"$FIFO"
-        while IFS= read -r line <&3; do
-            set -- $line
-            case "${1:-}" in
-                ''|show) echo "$(level_get)" ;;
-                up|down) bump "$1" >/dev/null ;;
-                restore) apply_verified "$(level_get)" ;;
-                *[!0-9]*) : ;;
-                *) [ "$1" -ge 0 ] && [ "$1" -le 10 ] && set_level "$1" ;;
-            esac
+
+        # 子进程阻塞读 FIFO
+        ( exec 3<>"$FIFO"; while IFS= read -r line <&3; do handle "$line"; done ) &
+        child=$!
+
+        # 看护：芯片一旦掉回默认值（codec 掉电后寄存器复位）就重新写进去
+        while kill -0 "$child" 2>/dev/null; do
+            if [ "$WATCHDOG" -gt 0 ]; then
+                sleep "$WATCHDOG"
+                n=$(level_get)
+                [ "$(chip_dac)" = "$(chip_for_level "$n")" ] ||
+                    apply_verified "$n" >/dev/null 2>&1
+            else
+                sleep 3600
+            fi
         done
         ;;
     [0-9]|1[0-9])
         [ "$cmd" -le 10 ] || usage
-        wait_card || echo "audio-vol: 等控件超时" >&2
         set_level "$cmd"
         echo "$cmd"
         ;;
