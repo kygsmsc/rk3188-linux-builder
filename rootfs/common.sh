@@ -349,6 +349,9 @@ write_inner_script() {
   $SUDO mkdir -p "$ROOTFS_DIR/usr/local/bin"
   $SUDO install -m 755 "$LIB_DIR/../tools/audio-vol" \
       "$ROOTFS_DIR/usr/local/bin/audio-vol"
+  # 第 104 轮：开机预热脚本同样直装，绕开 chroot 里被 tmpfs 覆盖的 /tmp
+  $SUDO install -m 755 "$LIB_DIR/../tools/audio-warmup" \
+      "$ROOTFS_DIR/usr/local/bin/audio-warmup"
 }
 
 run_inner() {

@@ -170,6 +170,34 @@ AVSVC
 
 systemctl enable audio-vol.service 2>/dev/null || true
 
+# ---- 第 104 轮：开机预热 audio-warmup ----
+# 冷启动后第一次 open 会失败（Broken configuration / no configurations available），
+# 预热脚本用 1 秒静音把这次失败的 open 消耗掉，失败自动重试 3 次。
+if [ -f /usr/local/bin/audio-warmup ]; then
+    chmod 755 /usr/local/bin/audio-warmup
+    echo "==> audio-warmup 已就位（$(wc -c < /usr/local/bin/audio-warmup) 字节）"
+else
+    echo "!! 警告：/usr/local/bin/audio-warmup 缺失，本镜像不带开机预热" >&2
+fi
+
+cat > /etc/systemd/system/audio-warmup.service << 'AWVC'
+[Unit]
+Description=RK3188 / ES8316 开机音频预热（消耗首次 open 失败）
+After=sound.target basic.target audio-vol.service
+Before=getty@tty1.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/audio-warmup
+RemainAfterExit=yes
+TimeoutStartSec=20
+
+[Install]
+WantedBy=multi-user.target
+AWVC
+
+systemctl enable audio-warmup.service 2>/dev/null || true
+
 cat > /etc/udev/rules.d/99-usb-storage-mount.rules << 'UDEV'
 ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z][0-9]", ENV{SYSTEMD_WANTS}+="usb-mount@%k.service"
 ACTION=="remove", SUBSYSTEM=="block", KERNEL=="sd[a-z][0-9]", ENV{SYSTEMD_WANTS}+="usb-umount@%k.service"

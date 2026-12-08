@@ -1,0 +1,34 @@
+#!/bin/sh
+# 开机音频预热（RK3188 + ES8316）
+#
+# 现象：冷启动之后"第一次播放"会失败
+#   aplay: set_params:1323: Broken configuration for this PCM:
+#                            no configurations available      (rc=1)
+# 再播一次就正常，之后一直正常。
+#
+# 做法：开机后用 1 秒静音把这条流先跑一遍，失败就隔 0.3 秒重试，最多 3 次。
+# 这条命令本身就是在补那次失败的 open，属于"消耗掉首次调用"，不改任何硬件状态。
+#
+# 约定：
+#   * 永远返回 0，避免 systemd 认为开机任务失败、也避免 set -e 把别的服务带崩；
+#   * 耳机里可能听到极轻一声"咔"，是 DAPM 上电，正常现象；
+#   * 可用环境变量 AUDIO_CARD / AUDIO_WARMUP_RATE 覆盖默认值。
+#
+# 用法：
+#   audio-warmup            # 手动跑一次
+#   audio-warmup.service    # 开机自动跑（rootfs_inner.sh 里已 enable）
+
+CARD="${AUDIO_CARD:-hw:0,0}"
+RATE="${AUDIO_WARMUP_RATE:-44100}"
+TRY_MAX="${AUDIO_WARMUP_TRIES:-3}"
+
+i=0
+while [ "$i" -lt "$TRY_MAX" ]; do
+    if aplay -D "$CARD" -f S16_LE -r "$RATE" -c 2 -d 1 /dev/zero >/dev/null 2>&1; then
+        exit 0
+    fi
+    i=$((i + 1))
+    sleep 0.3
+done
+
+exit 0
