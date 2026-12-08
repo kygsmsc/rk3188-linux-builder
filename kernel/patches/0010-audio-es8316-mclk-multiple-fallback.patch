@@ -1,0 +1,116 @@
+From 7a1c3e5f9d02468ace13579bdf24680a1c3e5f97 Mon Sep 17 00:00:00 2001
+From: RK3188 box port <rk3188@localhost>
+Date: Tue, 8 Dec 2026 16:40:00 +0800
+Subject: [PATCH] ASoC: es8316: fall back to the next supported MCLK multiple
+
+The codec needs MCLK to be a supported multiple of the sample rate, but on
+aDesk-STD-200H-s sclk_i2s0 is a fractional divider off the 891 MHz GPLL that
+rounds to ~0.2 %: 16000 x 256 = 4.096 MHz is rejected outright by the clock
+framework (-EINVAL, and the retry from the previous patch did not help
+because the mux was already on i2s0_frac), while 16000 x 768 = 12.288 MHz
+is produced exactly - 48000 has been running off that value all along.
+
+Instead of failing hw_params, try the other multiples (the retry patch already
+established that asking twice is not enough).  es8316->sysclk follows the
+value that was actually accepted, so the codec dividers and rockchip_i2s
+(which recomputes from clk_get_rate()) stay consistent.
+
+--- a/sound/soc/codecs/es8316.c
++++ b/sound/soc/codecs/es8316.c
+@@ -366,7 +366,7 @@
+ {
+ 	struct snd_soc_component *component = codec_dai->component;
+ 	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
+-	int i, ret;
++	int i;
+ 	int count = 0;
+ 
+ 	es8316->sysclk = freq;
+@@ -376,31 +376,43 @@
+ 	if (freq == 0)
+ 		return 0;
+ 
+-	ret = clk_set_rate(es8316->mclk, freq);
+-	if (ret) {
+-		/*
+-		 * sclk_i2s0 is a CLK_SET_RATE_PARENT mux whose parents are
+-		 * i2s0_pre, i2s0_frac and the fixed xin12m.  When the mux still
+-		 * points at xin12m the request is forwarded to that fixed clock
+-		 * and the framework rejects it (aDesk-STD-200H-s needs 4.096 MHz
+-		 * for 16000 x 256, and 12 MHz cannot provide it).  The first call
+-		 * has already reprogrammed i2s0_frac, and i2s0_frac's notifier
+-		 * then switches the mux over to it, so asking a second time lands
+-		 * on the fractional divider and succeeds.  Only 16000 hits this
+-		 * ordering; the other rates happen to be compatible with the
+-		 * value the mux is already on.
+-		 */
+-		unsigned long before = clk_get_rate(es8316->mclk);
+-
+-		ret = clk_set_rate(es8316->mclk, freq);
+-		if (ret) {
++	/*
++	 * The MCLK has to be a supported multiple of the sample rate (256,
++	 * 384, 400, 500, 512, 768, 1024 x), but not every of those values can
++	 * actually be produced by the clock feeding the codec.  On
++	 * aDesk-STD-200H-s sclk_i2s0 is a fractional divider off GPLL at
++	 * 891 MHz, the divider rounds to ~0.2 % and 16000 x 256 = 4.096 MHz
++	 * comes out as a request the framework rejects outright (-EINVAL),
++	 * while 16000 x 768 = 12.288 MHz is hit exactly (48000 already runs
++	 * off it).  Fall back to the next multiple instead of failing the
++	 * whole playback: both the codec dividers and the I2S side
++	 * (rockchip_i2s reads clk_get_rate()) then agree on the same clock.
++	 */
++	{
++		static const unsigned int mult[] = { 1, 3, 2, 4 };
++		unsigned int k;
++		unsigned long want = freq;
++		int err = -EINVAL;
++
++		for (k = 0; k < ARRAY_SIZE(mult); k++) {
++			unsigned long try = want * mult[k];
++
++			err = clk_set_rate(es8316->mclk, try);
++			if (!err) {
++				es8316->sysclk = try;
++				if (mult[k] != 1)
++					dev_info(component->dev,
++						 "mclk %lu Hz refused, using %lu Hz (%u x)\n",
++						 want, try, mult[k]);
++				break;
++			}
++		}
++		if (err) {
+ 			dev_err(component->dev,
+-				"Fail to set mclk %u Hz (was %lu, err %d)\n",
+-				freq, before, ret);
+-			return ret;
++				"Fail to set mclk %lu Hz (err %d)\n",
++				(unsigned long)freq, err);
++			return err;
+ 		}
+-		dev_dbg(component->dev, "mclk retry ok: %lu -> %u Hz\n",
+-			before, freq);
+ 	}
+ 
+ 	/* Limit supported sample rates to ones that can be autodetected
+@@ -409,14 +421,16 @@
+ 	for (i = 0; i < ARRAY_SIZE(supported_mclk_lrck_ratios); i++) {
+ 		const unsigned int ratio = supported_mclk_lrck_ratios[i];
+ 
+-		if (freq % ratio == 0)
+-			es8316->allowed_rates[count++] = freq / ratio;
++		if (es8316->sysclk % ratio == 0)
++			es8316->allowed_rates[count++] =
++				es8316->sysclk / ratio;
+ 
+ 		/* We also check if the halved MCLK produces a valid rate
+ 		 * since the codec supports halving the MCLK.
+ 		 */
+-		if ((freq / ratio) % 2 == 0)
+-			es8316->allowed_rates[count++] = freq / ratio / 2;
++		if ((es8316->sysclk / ratio) % 2 == 0)
++			es8316->allowed_rates[count++] =
++				es8316->sysclk / ratio / 2;
+ 	}
+ 
+ 	if (count) {
