@@ -28,7 +28,7 @@
 ├── kernel/
 │   ├── configs/rk3188_defconfig  内核配置（HZ=100、SMP 四核、governor=performance…）
 │   ├── dts/rk3188-adesk-std.dts  板级 DTS（唯一真源）
-│   └── patches/                  5 个补丁（一驱动一份），见下表
+│   └── patches/                  6 个补丁（一驱动一份），见下表
 ├── rootfs/
 │   ├── common.sh                 下载 Ubuntu Base → chroot → 审计
 │   └── rootfs_inner.sh           chroot 内脚本（用户、服务、网络、zram、瘦身）
@@ -47,7 +47,7 @@
 
 ---
 
-## 五个补丁
+## 六个补丁
 
 | 文件 | 内容 |
 |---|---|
@@ -56,6 +56,7 @@
 | `0003-usb-dwc2-host-init-delay.patch` | dwc2 的 host 初始化按 DT 延时，规避 FE2.1 hub 上电抖动 |
 | `0004-audio-es8316-board.patch` | ES8316 板级五件事：HPMIX DAC 开关、解除静音刷音量缓存、DT 默认音量、去掉陈旧采样率约束、MCLK 倍数退档 |
 | `0005-rockchip-i2s-mclk-clock.patch` | I2S 侧预热 `sclk_i2s0` + 同一套 MCLK 倍数退档（16000 Hz 靠它收尾） |
+| `0006-hdmi-ms7210.patch` | 新增 `drivers/video/ms7210/`：MS7210 只做 I2C 配置（24bit RGB / HSVSDE / SDR / 按时序出 HDMI），DRM 侧走主线 VOP + `rockchip_rgb` + `panel-dpi`。寄存器序列来自 Andrey Mitrofanov 的 GPL 驱动，删掉 `drmP.h`/EDID/CEC。**故意不做 Kconfig**：补丁在 `olddefconfig` 之后才打，新符号赶不上那轮配置 |
 
 ---
 
@@ -72,7 +73,7 @@
 | ↳ 但**能否真断电取决于板子** | ⚠ 见下方“硬件铁律” | 锁存电路 |
 | 电源键开机门禁（冷启动停住） | ✅ 第 107 轮实机验收三条全过 | `0002` + DTS `adesk,cold-boot-gate;`（RK808 `0x13=0x5a`） |
 | ES8316 音频 | ✅ 实机验收：8000/11025/16000/22050/32000/44100/48000 全通 | `0004`/`0005` 补丁；默认音量、HP 混音器开关都写在 DTS；rootfs 无音频脚本 |
-| MS7210 HDMI | ❌ 未动（`No available vop found`） | 同上 |
+| MS7210 HDMI | ⏳ 第 113 轮代码就位、等实机验证（`vop0` + `panel-dpi` 720p60 + `0006` 驱动；判据 `timing_stable`） | 主线 `rk3188-vop`；`0006`；pin 复用暂靠 loader |
 
 ---
 
