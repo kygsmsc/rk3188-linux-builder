@@ -8,9 +8,13 @@
 #
 # 为什么不用 `Headphone Playback Volume` 做主音量：
 #   它只有 0/-24/-12/0dB 四档（12dB 一跳），0 档是 -48dB 近乎静音，
-#   只靠它做不到 10 级。所以模拟增益固定在最合适的点
+#   只靠它做不到 10 级。所以模拟增益固定在最合适点
 #   （HP 0dB + HPMIX 0dB），用 DAC 数字音量（0~192，0.5dB/step，
-#   0xC0=0dB）做 9 个 4.5dB 的台阶。
+#   192=0dB）做 9 个 4.5dB 的台阶。
+#
+# 注意：ES8316 的 DAC 音量寄存器是**反相**的，芯片里 0x00 才是 0dB。
+#       ALSA 值 192 → 寄存器 0x00；ALSA 值 152 → 寄存器 0x28（-20dB）。
+#       排查时直接用 i2cget 读 0x33/0x34，别按"值越大越响"理解。
 #
 # 用法：
 #   audio-vol            打印当前级别
@@ -21,6 +25,12 @@
 #                        （`echo 5 > /run/audio-vol/ctl` 即可调音量）
 #
 # 环境变量 AUDIO_CARD 可指定声卡号，默认 0。
+#
+# 第 105 轮修正：开机时声卡/控件还没就绪，amixer 写失败会被 `|| true`
+# 吞掉，导致"日志说设了 10 级、机器上还是 -20dB"。现在改成：
+#   1) 等 numid=4 这个控件真的可读再动手（比等 /proc 节点可靠）；
+#   2) 写完后回读校验，不一致就重试，最终不一致就明确告警；
+#   3) 音量统一用 numid 写（名字在不同内核版本里可能对不上）。
 # ============================================================
 set -u
 
@@ -32,8 +42,12 @@ STATE="$STATE_DIR/level"
 MARKER="$STATE_DIR/.user-set"
 FIFO=/run/audio-vol/ctl
 DEFAULT_LEVEL=8
-MAX_DAC=192          # DAC Playback Volume 上限 0xc0 = 0 dB
+MAX_DAC=192          # DAC Playback Volume 上限 192 = 0 dB
 DAC_STEP=9           # 每级 4.5 dB（DAC 每 step 0.5 dB）
+DAC_NUMID=4
+HP_NUMID=1
+HPMIX_NUMID=2
+APPLY_TRIES=8
 
 level_get() {
     if [ -e "$MARKER" ] && [ -s "$STATE" ]; then
@@ -48,40 +62,76 @@ level_get() {
     fi
 }
 
-# 控件名可能因内核版本略有差异，失败不致命（分支里有 || true）
-mixer() {
-    amixer -q -c "$CARD" cset iface=MIXER,name="$1" "$2" >/dev/null 2>&1 || true
+# 按名字设开关类控件（DAPM 开关），失败不致命
+switch_on() {
+    amixer -q -c "$CARD" cset iface=MIXER,name="$1" on >/dev/null 2>&1 || true
 }
 
+# 按 numid 设音量，失败返回非 0，由调用方校验
+set_vol() {
+    amixer -q -c "$CARD" cset numid="$1" "$2" >/dev/null 2>&1
+}
+
+# 读回 DAC 音量（ALSA 侧值，0~192）
+read_dac() {
+    amixer -c "$CARD" cget numid=$DAC_NUMID 2>/dev/null |
+        sed -n 's/^ *: values=\([0-9][0-9]*\).*/\1/p' | head -n 1
+}
+
+# 等控件真的可用：以 numid=4 能读出来为准（比等 /proc 节点更可靠）
 wait_card() {
     i=0
-    while [ $i -lt 60 ]; do
-        [ -e "/proc/asound/card$CARD/pcm0p" ] && return 0
+    while [ $i -lt 120 ]; do
+        [ -n "$(read_dac)" ] && return 0
         i=$((i + 1))
         sleep 0.5
     done
     return 1
 }
 
+dac_for_level() {
+    n="$1"
+    if [ "$n" -eq 0 ]; then
+        echo 0
+    else
+        d=$((MAX_DAC - (10 - n) * DAC_STEP))
+        [ "$d" -lt 1 ] && d=1
+        echo "$d"
+    fi
+}
+
 apply() {
     n="$1"
     # DAC 通往耳机混音器的两个开关必须打开，否则 DAPM 判定链路断开，
     # 整条模拟链不会上电（这是 101 轮修的根因，这里每次幂等再设一遍）。
-    mixer 'Left Headphone Mixer Left DAC Switch' on
-    mixer 'Right Headphone Mixer Right DAC Switch' on
+    switch_on 'Left Headphone Mixer Left DAC Switch'
+    switch_on 'Right Headphone Mixer Right DAC Switch'
 
     if [ "$n" -eq 0 ]; then
-        mixer 'Headphone Playback Volume' 0,0
-        mixer 'DAC Playback Volume' 0,0
+        set_vol $HP_NUMID "0,0"
+        set_vol $DAC_NUMID "0,0"
         return 0
     fi
 
-    dac=$((MAX_DAC - (10 - n) * DAC_STEP))
-    [ "$dac" -lt 1 ] && dac=1
+    set_vol $HP_NUMID "3,3"          # 0 dB
+    set_vol $HPMIX_NUMID "11,11"     # 0 dB
+    set_vol $DAC_NUMID "$(dac_for_level "$n"),$(dac_for_level "$n")"
+}
 
-    mixer 'Headphone Playback Volume' 3,3        # 0 dB
-    mixer 'Headphone Mixer Volume' 11,11         # 0 dB
-    mixer 'DAC Playback Volume' "$dac,$dac"
+# 写入 + 回读校验；不一致就重试。返回非 0 表示最终没写进去
+apply_verified() {
+    n="$1"
+    want=$(dac_for_level "$n")
+    i=0
+    while [ $i -lt "$APPLY_TRIES" ]; do
+        apply "$n"
+        have=$(read_dac)
+        [ -n "$have" ] && [ "$have" = "$want" ] && return 0
+        i=$((i + 1))
+        sleep 0.3
+    done
+    echo "audio-vol: 警告，DAC 音量回读 '${have:-空}' 与期望 '$want' 不一致（级别 $n）" >&2
+    return 1
 }
 
 save() {
@@ -92,7 +142,7 @@ save() {
 
 set_level() {
     n="$1"
-    apply "$n"
+    apply_verified "$n"
     save "$n"
 }
 
@@ -119,19 +169,23 @@ case "$cmd" in
         echo "$(level_get)"
         ;;
     restore)
-        wait_card || true
-        apply "$(level_get)"
+        wait_card || echo "audio-vol: 等控件超时" >&2
+        apply_verified "$(level_get)"
         ;;
     up|down)
         bump "$cmd"
         ;;
     daemon)
         if ! wait_card; then
-            echo "audio-vol: card$CARD 未出现，仍在等（之后照常监听 FIFO）" >&2
+            echo "audio-vol: card$CARD 控件 60s 内未就绪，仍继续尝试" >&2
         fi
         n=$(level_get)
         echo "audio-vol: 启动，级别 $n（存盘值 $(cat "$STATE" 2>/dev/null || echo 无)，用户设过 $([ -e "$MARKER" ] && echo 是 || echo 否)）"
-        apply "$n"
+        if apply_verified "$n"; then
+            echo "audio-vol: 已应用级别 $n（回读 $DAC_NUMID=$(read_dac)）"
+        else
+            echo "audio-vol: 级别 $n 应用失败，稍后仍可在 FIFO 上调" >&2
+        fi
         mkdir -p "$(dirname "$FIFO")" 2>/dev/null
         [ -p "$FIFO" ] || mkfifo -m 0666 "$FIFO" 2>/dev/null
         exec 3<>"$FIFO"
@@ -140,7 +194,7 @@ case "$cmd" in
             case "${1:-}" in
                 ''|show) echo "$(level_get)" ;;
                 up|down) bump "$1" >/dev/null ;;
-                restore) apply "$(level_get)" ;;
+                restore) apply_verified "$(level_get)" ;;
                 *[!0-9]*) : ;;
                 *) [ "$1" -ge 0 ] && [ "$1" -le 10 ] && set_level "$1" ;;
             esac
@@ -148,6 +202,7 @@ case "$cmd" in
         ;;
     [0-9]|1[0-9])
         [ "$cmd" -le 10 ] || usage
+        wait_card || echo "audio-vol: 等控件超时" >&2
         set_level "$cmd"
         echo "$cmd"
         ;;

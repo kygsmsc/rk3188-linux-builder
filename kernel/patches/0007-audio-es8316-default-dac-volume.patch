@@ -1,0 +1,39 @@
+From 8d3e0f1a2b3c4d5e6f708192a3b4c5d6e7f80103 Mon Sep 17 00:00:00 2001
+From: RK3188 box port <rk3188@localhost>
+Date: Tue, 8 Dec 2026 12:30:00 +0800
+Subject: [PATCH] ASoC: es8316: give the DAC volume an audible power-on default
+
+On aDesk-STD-200H-s the codec falls back to its power-on default while
+the stream is closed and 0x33/0x34 read 0x28 (DAC volume register, which
+is inverted: 0x28 equals -20 dB) even though userspace asked for 0 dB.
+If the userspace write happens to be lost (for example because the volume
+service started before the control was usable) the board then plays at
+-20 dB, which is easily mistaken for "no sound at all".
+
+Give the DAC volume a usable default in probe(): register 0x12 is ALSA
+value 174, i.e. -9 dB, the same level audio-vol uses for its default
+step 8.  Userspace can still override it at any time, and patch 0006
+re-applies the cached value on every playback.
+
+Note the register is inverted, so 0x00 is 0 dB and 0xc0 is the lowest
+setting; do not "fix" this by writing 0xc0.
+
+--- a/sound/soc/codecs/es8316.c
++++ b/sound/soc/codecs/es8316.c
+@@ -793,6 +793,16 @@
+ 	 */
+ 	snd_soc_component_write(component, ES8316_CLKMGR_ADCOSR, 0x32);
+ 
++	/*
++	 * aDesk-STD-200H-s：这块板子的 codec 在空闲时会把音量寄存器丢回
++	 * 上电默认值（DAC 0x28 约 -20 dB），用户态那次写入没落到芯片时，
++	 * 听感就是"有流但没声音 / 声音极小"。这里在 probe 给 DAC 音量一个
++	 * 可听默认：寄存器 0x12 = ALSA 174 约 -9 dB，等价 audio-vol 的 8 级。
++	 * 注意 DAC 音量寄存器是反相的，0x00 才是 0 dB。
++	 */
++	snd_soc_component_write(component, ES8316_DAC_VOLL, 0x12);
++	snd_soc_component_write(component, ES8316_DAC_VOLR, 0x12);
++
+ 	return 0;
+ }
+ 
