@@ -1,0 +1,85 @@
+From b81f4d6e2c1039758acebdf02468031c3e5f97a6 Mon Sep 17 00:00:00 2001
+From: RK3188 box port <rk3188@localhost>
+Date: Tue, 8 Dec 2026 17:30:00 +0800
+Subject: [PATCH] ASoC: rockchip: i2s: same MCLK multiple fallback as the codec
+
+Measured on aDesk-STD-200H-s after the codec side learned to fall back
+(fes8316 ... using 12288000 Hz (3 x)):
+
+  es8316 4-0010: mclk 4096000 Hz refused, using 12288000 Hz (3 x)
+  rockchip-i2s 1011a000.i2s: Fail to set mclk -22
+  rockchip-i2s ...: ASoC: error at snd_soc_dai_set_sysclk ... -22
+  ... ASoC: error at snd_soc_link_hw_params ... -22
+
+The codec had already picked a usable clock, and then the CPU side aborted
+the whole hw_params because sclk_i2s0 still cannot produce 4.096 MHz for
+16000 x 256.  Apply the same {1,3,2,4} preference order here so both ends
+of the link settle on the same MCLK (16000 x 768 = 12.288 MHz is exact on
+this board), and keep the read-back re-apply using the chosen value. The
+read-back warning drops to dev_dbg because fractional rates legitimately
+differ by ~0.2 % on every stream.
+
+--- a/sound/soc/rockchip/rockchip_i2s.c
++++ b/sound/soc/rockchip/rockchip_i2s.c
+@@ -514,16 +514,38 @@
+ 				   unsigned int freq, int dir)
+ {
+ 	struct rk_i2s_dev *i2s = to_info(cpu_dai);
++	static const unsigned int mult[] = { 1, 3, 2, 4 };
++	unsigned int k;
++	unsigned long chosen = freq;
+ 	int ret;
+ 
+ 	if (freq == 0)
+ 		return 0;
+ 
+-	ret = clk_set_rate(i2s->mclk, freq);
++	/*
++	 * Not every multiple of the sample rate that the codec would accept can
++	 * be produced by sclk_i2s0: it is a fractional divider off the 891 MHz
++	 * GPLL, rounds to ~0.2 %, and 16000 x 256 = 4.096 MHz is rejected by
++	 * the clock framework outright (-EINVAL).  The codec falls back to
++	 * another multiple in that case (es8316_set_dai_sysclk tries 3x/2x/4x),
++	 * and if the CPU side kept failing here the whole playback would abort
++	 * right after the codec had picked a good clock.  Use the very same
++	 * preference order so both sides land on the same MCLK; the codec
++	 * value that is exact on this board is 16000 x 768 = 12.288 MHz.
++	 */
++	for (k = 0; k < ARRAY_SIZE(mult); k++) {
++		chosen = (unsigned long)freq * mult[k];
++		ret = clk_set_rate(i2s->mclk, chosen);
++		if (!ret)
++			break;
++	}
+ 	if (ret) {
+-		dev_err(i2s->dev, "Fail to set mclk %d\n", ret);
++		dev_err(i2s->dev, "Fail to set mclk %u Hz (err %d)\n", freq, ret);
+ 		return ret;
+ 	}
++	if (mult[k] != 1)
++		dev_info(i2s->dev, "mclk %u Hz refused, using %lu Hz (%u x)\n",
++			 freq, chosen, mult[k]);
+ 
+ 	/*
+ 	 * sclk_i2s0 是带 CLK_SET_RATE_PARENT 的 mux，父时钟为
+@@ -535,15 +557,15 @@
+ 	 * 第一次 mclk=12000000，第二次 mclk=11289600）。
+ 	 * 因此设完回读，不一致就再设一次，让 mux 真正切到 frac 分支。
+ 	 */
+-	if (clk_get_rate(i2s->mclk) != freq) {
+-		ret = clk_set_rate(i2s->mclk, freq);
++	if (clk_get_rate(i2s->mclk) != chosen) {
++		ret = clk_set_rate(i2s->mclk, chosen);
+ 		if (ret) {
+ 			dev_err(i2s->dev, "Fail to re-set mclk %d\n", ret);
+ 			return ret;
+ 		}
+-		if (clk_get_rate(i2s->mclk) != freq)
+-			dev_warn(i2s->dev, "mclk=%lu, want %u\n",
+-				 clk_get_rate(i2s->mclk), freq);
++		if (clk_get_rate(i2s->mclk) != chosen)
++			dev_dbg(i2s->dev, "mclk=%lu, want %lu\n",
++				clk_get_rate(i2s->mclk), chosen);
+ 	}
+ 
+ 	return ret;
