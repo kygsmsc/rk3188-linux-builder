@@ -1,0 +1,238 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RK3188 box port <rk3188@localhost>
+Date: Tue, 8 Dec 2026 19:30:00 +0800
+Subject: [PATCH] ASoC: es8316: board support for aDesk-STD-200H-s
+
+aDesk-STD-200H-s (RK3188 + ES8316) needs several unrelated fixes in the codec
+driver, previously carried as five separate patches.  Folding them into one
+patch keeps board support a single diff against upstream:
+
+1. HPMIX_SWITCH: the HP mixer's DAC path is off after reset, so DAPM never
+   powers the analogue chain and playback stays silent.  Turn the DAC side of
+   HPMIX_SWITCH on in probe (DT: everest,hp-mixer-dac-default-on).
+
+2. Volume restore: the codec returns to its power-on DAC volume (-20 dB)
+   whenever the stream is closed, so playback after idle is inaudible even
+   though userspace reports 0 dB.  On unmute, mark the regmap cache dirty and
+   sync the analogue/mixer/DAC window (SYS_REF..DAC_VOLR) back to the chip.
+   The range excludes RESET and the clock/serial registers the driver writes.
+
+3. Default volume from DT: probe writes the DAC volume from
+   everest,dac-volume-reg (raw value, inverted: 0x00 = 0 dB), defaulting to
+   0x12 (-9 dB) when the property is absent.  The value lands in the regmap
+   cache and the chip, so amixer reads the real level and fix 2 keeps it there.
+   This replaces the userspace audio-vol helper entirely.
+
+4. No stale rate constraint at startup: es8316_pcm_startup() no longer installs
+   the rate table computed by the previous set_sysclk(), which describes a
+   stale clock and rejects valid rates before hw_params() runs.
+
+5. MCLK multiple fallback: MCLK must be one of 256/384/400/500/512/768/1024 x
+   fs, but sclk_i2s0 is a fractional divider off the 891 MHz GPLL rounding to
+   about 0.2 percent, so 16000 x 256 = 4.096 MHz is refused outright and
+   16000 x 768 = 12.288 MHz is exact.  Try 1x/3x/2x/4x and keep es8316->sysclk
+   in sync with the value actually granted.
+
+Verified on the board: 8000/11025/16000/22050/32000/44100/48000 all play,
+16000 logs "mclk 4096000 Hz refused, using 12288000 Hz (3 x)".
+
+Signed-off-by: RK3188 box port <rk3188@localhost>
+---
+--- a/sound/soc/codecs/es8316.c
++++ b/sound/soc/codecs/es8316.c
+@@ -14,6 +14,7 @@
+ #include <linux/i2c.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/mutex.h>
++#include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
+@@ -366,7 +367,7 @@
+ {
+ 	struct snd_soc_component *component = codec_dai->component;
+ 	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
+-	int i, ret;
++	int i;
+ 	int count = 0;
+ 
+ 	es8316->sysclk = freq;
+@@ -376,9 +377,44 @@
+ 	if (freq == 0)
+ 		return 0;
+ 
+-	ret = clk_set_rate(es8316->mclk, freq);
+-	if (ret)
+-		return ret;
++	/*
++	 * The MCLK has to be a supported multiple of the sample rate (256,
++	 * 384, 400, 500, 512, 768, 1024 x), but not every of those values can
++	 * actually be produced by the clock feeding the codec.  On
++	 * aDesk-STD-200H-s sclk_i2s0 is a fractional divider off GPLL at
++	 * 891 MHz, the divider rounds to ~0.2 % and 16000 x 256 = 4.096 MHz
++	 * comes out as a request the framework rejects outright (-EINVAL),
++	 * while 16000 x 768 = 12.288 MHz is hit exactly (48000 already runs
++	 * off it).  Fall back to the next multiple instead of failing the
++	 * whole playback: both the codec dividers and the I2S side
++	 * (rockchip_i2s reads clk_get_rate()) then agree on the same clock.
++	 */
++	{
++		static const unsigned int mult[] = { 1, 3, 2, 4 };
++		unsigned int k;
++		unsigned long want = freq;
++		int err = -EINVAL;
++
++		for (k = 0; k < ARRAY_SIZE(mult); k++) {
++			unsigned long try = want * mult[k];
++
++			err = clk_set_rate(es8316->mclk, try);
++			if (!err) {
++				es8316->sysclk = try;
++				if (mult[k] != 1)
++					dev_info(component->dev,
++						 "mclk %lu Hz refused, using %lu Hz (%u x)\n",
++						 want, try, mult[k]);
++				break;
++			}
++		}
++		if (err) {
++			dev_err(component->dev,
++				"Fail to set mclk %lu Hz (err %d)\n",
++				(unsigned long)freq, err);
++			return err;
++		}
++	}
+ 
+ 	/* Limit supported sample rates to ones that can be autodetected
+ 	 * by the codec running in slave mode.
+@@ -386,14 +422,16 @@
+ 	for (i = 0; i < ARRAY_SIZE(supported_mclk_lrck_ratios); i++) {
+ 		const unsigned int ratio = supported_mclk_lrck_ratios[i];
+ 
+-		if (freq % ratio == 0)
+-			es8316->allowed_rates[count++] = freq / ratio;
++		if (es8316->sysclk % ratio == 0)
++			es8316->allowed_rates[count++] =
++				es8316->sysclk / ratio;
+ 
+ 		/* We also check if the halved MCLK produces a valid rate
+ 		 * since the codec supports halving the MCLK.
+ 		 */
+-		if ((freq / ratio) % 2 == 0)
+-			es8316->allowed_rates[count++] = freq / ratio / 2;
++		if ((es8316->sysclk / ratio) % 2 == 0)
++			es8316->allowed_rates[count++] =
++				es8316->sysclk / ratio / 2;
+ 	}
+ 
+ 	if (count) {
+@@ -456,14 +494,27 @@
+ static int es8316_pcm_startup(struct snd_pcm_substream *substream,
+ 			      struct snd_soc_dai *dai)
+ {
+-	struct snd_soc_component *component = dai->component;
+-	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
+-
+-	if (es8316->sysclk_constraints.list)
+-		snd_pcm_hw_constraint_list(substream->runtime, 0,
+-					   SNDRV_PCM_HW_PARAM_RATE,
+-					   &es8316->sysclk_constraints);
+-
++	/*
++	 * Do not restrict SNDRV_PCM_HW_PARAM_RATE here.
++	 *
++	 * es8316_set_dai_sysclk() fills sysclk_constraints with the rates that
++	 * the *current* MCLK can cover, but the machine driver only calls
++	 * set_dai_sysclk() from its own hw_params(), i.e. after this callback
++	 * has already run.  A startup therefore sees the list computed for the
++	 * previous stream, and any rate that is not in that stale list is
++	 * filtered out before hw_params can pick the right MCLK for it.
++	 *
++	 * On aDesk-STD-200H-s the visible victim was 16000: after a 44100
++	 * stream (MCLK 11.2896 MHz, list = {44100, 22050, 29400, 14700, 14112,
++	 * 11025, 7350, ...}) aplay -r 16000 reported "no configurations
++	 * available" even though mclk-fs = 256 gives it 4.096 MHz and the codec
++	 * divides that exactly.  Same for the reverse order.
++	 *
++	 * es8316_pcm_hw_params() still validates the requested rate against the
++	 * real MCLK (halved or full) and returns -EINVAL when no LRCK ratio
++	 * fits, so an unsupported pair fails cleanly in hw_params instead of
++	 * being hidden here.
++	 */
+ 	return 0;
+ }
+ 
+@@ -550,7 +601,25 @@
+ 
+ static int es8316_mute(struct snd_soc_dai *dai, int mute, int direction)
+ {
+-	snd_soc_component_update_bits(dai->component, ES8316_DAC_SET1, 0x20,
++	struct snd_soc_component *component = dai->component;
++	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
++
++	if (!mute) {
++		/*
++		 * On aDesk-STD-200H-s the codec loses its non-volatile
++		 * registers while the stream is closed (DAC volume comes
++		 * back as 0x28, i.e. -20 dB), so a playback started after
++		 * the board was idle runs with a stale, almost inaudible
++		 * volume even though userspace set 0 dB.  Re-apply the
++		 * cached values right after DAPM has powered the codec up,
++		 * which happens before the stream is unmuted here.
++		 */
++		regcache_mark_dirty(es8316->regmap);
++		regcache_sync_region(es8316->regmap, ES8316_SYS_REF,
++				     ES8316_DAC_VOLR);
++	}
++
++	snd_soc_component_update_bits(component, ES8316_DAC_SET1, 0x20,
+ 			    mute ? 0x20 : 0);
+ 	return 0;
+ }
+@@ -750,6 +819,26 @@
+ 	else
+ 		es8316_disable_jack_detect(component);
+ 
++	/*
++	 * 板级默认 DAC 音量取自 DTS：es8316 节点上的
++	 *   everest,dac-volume-reg = <0x00>;
++	 * 直接写 DAC_VOLL/VOLR 原始值。该寄存器是反相的：0x00 = 0 dB，
++	 * 每 0x09 约 -1.5 dB，0xc0 = -20 dB 以下。DTS 没写时给 -9 dB
++	 * （0x12），保证即便板级忘记配置也不会出现"有流没声"。
++	 * 这里走 snd_soc_component_write，regmap 缓存与芯片同时更新，
++	 * amixer 读到的值与芯片一致；播放时 0006 的逻辑再从缓存刷回芯片。
++	 */
++	{
++		u32 vol = 0x12;
++
++		device_property_read_u32(component->dev,
++					 "everest,dac-volume-reg", &vol);
++		if (vol > 0xc0)
++			vol = 0xc0;
++		snd_soc_component_write(component, ES8316_DAC_VOLL, vol);
++		snd_soc_component_write(component, ES8316_DAC_VOLR, vol);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -793,6 +882,19 @@
+ 	 */
+ 	snd_soc_component_write(component, ES8316_CLKMGR_ADCOSR, 0x32);
+ 
++	/*
++	 * The headphone mixer's DAC input switches (HPMIX_SWITCH bit 7 / bit 3)
++	 * are off after reset.  DAPM then treats the route from the I2S AIF
++	 * through the DAC to the headphone driver as disconnected and refuses
++	 * to power the DAC / charge-pump / headphone chain, so playback runs
++	 * but stays silent until userspace flips those mixer switches.
++	 * Boards without a separate line-in path can keep them connected.
++	 */
++	if (device_property_read_bool(component->dev,
++				      "everest,hp-mixer-dac-default-on"))
++		snd_soc_component_update_bits(component, ES8316_HPMIX_SWITCH,
++					      BIT(7) | BIT(3), BIT(7) | BIT(3));
++
+ 	return 0;
+ }
+ 

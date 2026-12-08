@@ -343,15 +343,6 @@ write_inner_script() {
   log "生成 Chroot 内配置脚本..."
   chmod +x "$LIB_DIR/rootfs_inner.sh"
   $SUDO cp "$LIB_DIR/rootfs_inner.sh" "$ROOTFS_DIR/tmp/rootfs_inner.sh"
-  # 第 102 轮：音量工具直接装进 rootfs。
-  # 不能走 /tmp —— rootfs_inner.sh 开头会 mount tmpfs 覆盖 /tmp，
-  # 放进去的文件在 chroot 里根本不存在。
-  $SUDO mkdir -p "$ROOTFS_DIR/usr/local/bin"
-  $SUDO install -m 755 "$LIB_DIR/../tools/audio-vol" \
-      "$ROOTFS_DIR/usr/local/bin/audio-vol"
-  # 第 104 轮：开机预热脚本同样直装，绕开 chroot 里被 tmpfs 覆盖的 /tmp
-  $SUDO install -m 755 "$LIB_DIR/../tools/audio-warmup" \
-      "$ROOTFS_DIR/usr/local/bin/audio-warmup"
 }
 
 run_inner() {

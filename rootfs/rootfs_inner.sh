@@ -143,60 +143,11 @@ apt-get install -y -qq --no-install-recommends \
   util-linux usbutils dosfstools ntfs-3g exfat-fuse eject i2c-tools gpiod \
   alsa-utils
 
-# ---- 第 102 轮：音量工具 audio-vol（0~10 级）+ 开机恢复服务 ----
-# 脚本本体已由 common.sh 在进入 chroot 前装好（/usr/local/bin/audio-vol）。
-# 这里只做存在性检查，缺了就明确告警，不要以 set -e 把整次构建打挂。
-if [ -f /usr/local/bin/audio-vol ]; then
-    chmod 755 /usr/local/bin/audio-vol
-    echo "==> audio-vol 已就位（$(wc -c < /usr/local/bin/audio-vol) 字节）"
-else
-    echo "!! 警告：/usr/local/bin/audio-vol 缺失，本镜像不带音量工具" >&2
-fi
-
-cat > /etc/systemd/system/audio-vol.service << 'AVSVC'
-[Unit]
-Description=RK3188 / ES8316 音量服务（0~10 级，开机恢复）
-After=sound.target basic.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/audio-vol daemon
-Restart=on-failure
-RestartSec=2
-
-[Install]
-WantedBy=multi-user.target
-AVSVC
-
-systemctl enable audio-vol.service 2>/dev/null || true
-
-# ---- 第 104 轮：开机预热 audio-warmup ----
-# 冷启动后第一次 open 会失败（Broken configuration / no configurations available），
-# 预热脚本用 1 秒静音把这次失败的 open 消耗掉，失败自动重试 3 次。
-if [ -f /usr/local/bin/audio-warmup ]; then
-    chmod 755 /usr/local/bin/audio-warmup
-    echo "==> audio-warmup 已就位（$(wc -c < /usr/local/bin/audio-warmup) 字节）"
-else
-    echo "!! 警告：/usr/local/bin/audio-warmup 缺失，本镜像不带开机预热" >&2
-fi
-
-cat > /etc/systemd/system/audio-warmup.service << 'AWVC'
-[Unit]
-Description=RK3188 / ES8316 开机音频预热（消耗首次 open 失败）
-After=sound.target basic.target audio-vol.service
-Before=getty@tty1.service
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/audio-warmup
-RemainAfterExit=yes
-TimeoutStartSec=20
-
-[Install]
-WantedBy=multi-user.target
-AWVC
-
-systemctl enable audio-warmup.service 2>/dev/null || true
+# 音量与开机预热都由内核 + DTS 完成，rootfs 不再装任何音频辅助脚本：
+#   默认音量   DTS 的 everest,dac-volume-reg（es8316 驱动 probe 时写寄存器）
+#   音量保持   驱动在解除静音时把 regmap 缓存刷回芯片
+#   首次播放   驱动在 DAI probe 预热 sclk_i2s0，不再需要开机预热脚本
+# 运行时调整仍用标准 ALSA：amixer -c 0 sset 'DAC Playback Volume' N
 
 cat > /etc/udev/rules.d/99-usb-storage-mount.rules << 'UDEV'
 ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z][0-9]", ENV{SYSTEMD_WANTS}+="usb-mount@%k.service"

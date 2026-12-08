@@ -14,13 +14,12 @@
 | 换一块 RK3188 板 / 重新移植 | `docs/移植指南.md`（唯一需要读的文档） |
 | 查某个老问题的结论 | `docs/问题档案.md`（现象 → 证据 → 结论 → 修法） |
 | 对照原厂 Android 固件怎么跑的 | `docs/原厂固件对照.md`（本次上传的 ttl 跑马逐条解读） |
-| 早期 1~76 轮的完整推导 | `docs/历史/部署推导-1至76轮.md` |
 | 直接刷机 | 把整个仓库推上去跑 Actions，产物里有 `boot.img` / `rootfs.img` / `parameter.txt` |
 | 救砖进 shell | 刷 `parameter-shell.txt`（`init=/bin/sh`） |
 
 ---
 
-## 目录结构（第 94 轮整理后）
+## 目录结构（第 111 轮整合后）
 
 ```
 .
@@ -29,7 +28,7 @@
 ├── kernel/
 │   ├── configs/rk3188_defconfig  内核配置（HZ=100、SMP 四核、governor=performance…）
 │   ├── dts/rk3188-adesk-std.dts  板级 DTS（唯一真源）
-│   └── patches/                  3 个补丁，见下表
+│   └── patches/                  5 个补丁（一驱动一份），见下表
 ├── rootfs/
 │   ├── common.sh                 下载 Ubuntu Base → chroot → 审计
 │   └── rootfs_inner.sh           chroot 内脚本（用户、服务、网络、zram、瘦身）
@@ -43,19 +42,20 @@
     ├── 移植指南.md
     ├── 问题档案.md
     ├── 原厂固件对照.md
-    ├── 参考/                      PCB 标注图、RK808 引脚参考图
-    └── 历史/                      1~76 轮推导（不进构建）
+    └── 参考/                      PCB 标注图、RK808 引脚参考图
 ```
 
 ---
 
-## 三个补丁
+## 五个补丁
 
 | 文件 | 内容 |
 |---|---|
 | `0001-net-rk3188-emac.patch` | RTL8201F 的 RMII 主从 + rx 相位（DT 驱动，probe 写一次 / up 按需补写，**不做 BMCR 复位**）+ binding + `arc_emac` 断链日志修正 |
 | `0002-mfd-rk8xx-poweroff-and-powerkey-gate.patch` | rk8xx 注册真正的 `POWER_OFF`（`DEV_OFF`）；冷启动门禁：RK808 RTC 域 `0x13` 写标记，插 DC 那次写标记后 `DEV_OFF` 停住，按键后读到标记直通 |
 | `0003-usb-dwc2-host-init-delay.patch` | dwc2 的 host 初始化按 DT 延时，规避 FE2.1 hub 上电抖动 |
+| `0004-audio-es8316-board.patch` | ES8316 板级五件事：HPMIX DAC 开关、解除静音刷音量缓存、DT 默认音量、去掉陈旧采样率约束、MCLK 倍数退档 |
+| `0005-rockchip-i2s-mclk-clock.patch` | I2S 侧预热 `sclk_i2s0` + 同一套 MCLK 倍数退档（16000 Hz 靠它收尾） |
 
 ---
 
@@ -70,9 +70,8 @@
 | 第 6 个 USB 口（OTG 直连） | ✅ | 原生 |
 | `poweroff` 写 `DEV_OFF` | ✅ 实机验收：真的保持断电，短按才回来 | `0002` 的 `SYS_OFF_MODE_POWER_OFF` |
 | ↳ 但**能否真断电取决于板子** | ⚠ 见下方“硬件铁律” | 锁存电路 |
-| 电源键开机门禁 | ⏸ 第 98 轮**暂停**（按键=整机掉电重启，任何等按键的门禁都会卡死） | 代码在 `0002`，DTS 属性注释 |
-| ↳ 找原厂 `system_on_flags` 脚 | 🔬 用户态 `cat /sys/kernel/debug/gpio` 抓 A/B 两份对比 | 内核侧裸读寄存器已禁用（会 panic） |
-| ES8316 音频 | ✅ 已出声（`0004` 补丁 + `everest,hp-mixer-dac-default-on;`：HP 混音器 DAC 开关默认接通，DAPM 才能自动上电；第 104 轮加 `0006` + `audio-warmup`：每次播放把音量按缓存刷回芯片、开机预热掉首次 open 失败；第 105 轮加 `0007` 给 DAC 音量可听默认、`audio-vol` 改成以芯片 `0x33` 为准校验；第 107 轮 `0008` 去掉 es8316 陈旧采样率约束、`0009` MCLK 请求重试（实测无效，保留）、`0010` codec 侧 MCLK 被拒时退到下一档整数倍、`0011` i2s 侧同样回退（修 16000）、音量默认抬到 10 级） | 见 `移植指南` 第 9 节 |
+| 电源键开机门禁（冷启动停住） | ✅ 第 107 轮实机验收三条全过 | `0002` + DTS `adesk,cold-boot-gate;`（RK808 `0x13=0x5a`） |
+| ES8316 音频 | ✅ 实机验收：8000/11025/16000/22050/32000/44100/48000 全通 | `0004`/`0005` 补丁；默认音量、HP 混音器开关都写在 DTS；rootfs 无音频脚本 |
 | MS7210 HDMI | ❌ 未动（`No available vop found`） | 同上 |
 
 ---
