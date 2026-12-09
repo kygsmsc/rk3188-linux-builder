@@ -592,15 +592,53 @@ jobs:
         #     "记住"用户在 amixer 上调过的值）；
         #   - rockchip_i2s: DAI probe 预热 sclk_i2s0 + 同一套 MCLK 倍数退档。
         # 0003-hdmi-ms7210-optional.patch
-        #   MS7210 HDMI 发送芯片驱动 + panel。本机三块板 U18 均为空焊盘，
-        #   DTS 里 hdmi@2b 保持 disabled；补焊芯片后把 status 改回 okay 即可。
+        #   MS7210 HDMI 发送芯片驱动 + panel。第 124 轮确认芯片是贴了的
+        #   （RK3188 左侧 QFN-64，丝印 MS7210；HDMI 座上方那块空焊盘是
+        #   IT66121 的替代位号），所以驱动恢复"必须真读到芯片"的语义：
+        #   probe 连读 3 次，失败打一条带排查顺序（供电/RSTN/SDA-SCL/vga_ctl）
+        #   的错误；读到就按 1280x720p60 配置。
         #
         # 补丁是对 ${KERNEL_VERSION} 生成的，内核大版本/小版本一换必须重新生成，
         # 所以先 --dry-run，打不上就报清楚，不让它静默跳过。
         # ========================================================
-        echo "===== 应用内核补丁 ====="
+        # ========================================================
+        # 【第 125 轮】历史补丁自动清理（应对“解压覆盖式升级”）
+        #   第 122 轮把 6 个补丁合并成 3 个，但如果新包是解压覆盖到旧仓库上的，
+        #   旧文件不会被删掉，glob 会一起打：先打上新的 0001-board-platform，
+        #   再打旧的 0001-net-rk3188-emac 就必然冲突 → 整轮报错。
+        #   这里在打补丁之前把废弃编号（0004/0005/0006、以及旧的 6 个名字）清掉；
+        #   清理完必须正好剩 3 个，多出来的直接列出来报错，不猜。
+        # ========================================================
+        echo "===== 清理历史补丁 ====="
+        LEGACY=(
+          0001-net-rk3188-emac.patch
+          0002-mfd-rk8xx-poweroff-and-powerkey-gate.patch
+          0003-usb-dwc2-host-init-delay.patch
+          0004-audio-es8316-board.patch
+          0005-rockchip-i2s-mclk-clock.patch
+          0006-hdmi-ms7210.patch
+        )
+        for f in "${LEGACY[@]}"; do
+          if [ -f "$GITHUB_WORKSPACE/kernel/patches/$f" ]; then
+            rm -f "$GITHUB_WORKSPACE/kernel/patches/$f"
+            echo "  🧹 删除 $f（已并入 0001/0002/0003）"
+          fi
+        done
         shopt -s nullglob
+        for f in "$GITHUB_WORKSPACE"/kernel/patches/0004-*.patch \
+                 "$GITHUB_WORKSPACE"/kernel/patches/0005-*.patch \
+                 "$GITHUB_WORKSPACE"/kernel/patches/0006-*.patch; do
+          rm -f "$f"
+          echo "  🧹 删除 $(basename "$f")（编号已废弃：内容并入 0001/0002/0003）"
+        done
         PATCHES=("$GITHUB_WORKSPACE"/kernel/patches/*.patch)
+        if [ ${#PATCHES[@]} -ne 3 ]; then
+          echo "❌ kernel/patches 下应为 3 个补丁，实际 ${#PATCHES[@]} 个："
+          for p in "${PATCHES[@]}"; do echo "   - $(basename "$p")"; done
+          echo "   应只有 0001-board-platform / 0002-audio-es8316-i2s / 0003-hdmi-ms7210-optional"
+          exit 1
+        fi
+        echo "  = 补丁清单：$(basename "${PATCHES[0]}") / $(basename "${PATCHES[1]}") / $(basename "${PATCHES[2]}")"
         [ ${#PATCHES[@]} -gt 0 ] || { echo "❌ kernel/patches 下没有 .patch"; exit 1; }
         for p in "${PATCHES[@]}"; do
           name=$(basename "$p")
@@ -977,6 +1015,51 @@ jobs:
           grep -q "$kw" /tmp/chk-dtb.dts || { echo "❌ DTB 里缺少 [$kw]"; exit 1; }
           echo "  ✅ DTB 含 $kw"
         done
+
+        # ========================================================
+        # 【第 124 轮】HDMI 守卫：芯片就在板上，显示按原厂 720p60
+        #   1) DTS：hdmi@2b 必须 okay，ms,pixel-clock 与 panel clock 都是 74.25MHz
+        #   2) 驱动：probe 必须是"连读 3 次 + 失败打印排查提示"，不许静默吞掉
+        # ========================================================
+        grep -q '读 CHIPID 失败' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 0003 补丁没打上：ms7210 probe 的排查提示缺失"; exit 1; }
+        grep -q 'vga_ctl' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 0003 补丁没打上：排查提示里应提到 vga_ctl"; exit 1; }
+        echo "  ✅ ms7210 驱动：probe 重试 3 次 + 带排查提示"
+        python3 - /tmp/chk-dtb.dts << 'PYEOF'
+        import re, sys
+        src = open(sys.argv[1], encoding='utf-8').read()
+
+        def node_body(text, token):
+            m = re.search(r'hdmi@' + re.escape(token) + r'\s*\{', text)
+            if not m:
+                return None
+            i = m.end() - 1
+            depth = 0
+            for j in range(i, len(text)):
+                if text[j] == '{':
+                    depth += 1
+                elif text[j] == '}':
+                    depth -= 1
+                    if depth == 0:
+                        return text[m.end():j]
+            return None
+
+        def cell(txt, prop):
+            m = re.search(prop + r'\s*=\s*<([0-9a-fA-Fx]+)>', txt)
+            return int(m.group(1), 0) if m else None
+
+        body = node_body(src, '2b')
+        if body is None:
+            raise SystemExit("FAIL: DTB 里没有 hdmi@2b 节点")
+        if 'status = "okay"' not in body:
+            raise SystemExit("FAIL: hdmi@2b 应为 okay（芯片已在板上，必须 probe）")
+        if cell(body, 'ms,pixel-clock') != 74250000:
+            raise SystemExit("FAIL: hdmi@2b 的 ms,pixel-clock 不是 74.25MHz（720p60）")
+        if cell(src, 'clock-frequency') != 74250000:
+            raise SystemExit("FAIL: panel-timing 不是 1280x720@60（74.25MHz）")
+        print("  OK: hdmi@2b=okay + 720p60（74.25MHz）时序")
+        PYEOF
 
         # 【第十轮·守卫】本机没有 SD/TF 卡槽：dts 里 &mmc0 必须是 disabled，
         # 且 aliases 必须保留 mmc1 = &emmc。
