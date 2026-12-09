@@ -1,6 +1,6 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: RK3188 box port <rk3188@localhost>
-Date: Tue, 8 Dec 2026 22:30:00 +0800
+Date: Wed, 9 Dec 2026 08:50:00 +0800
 Subject: [PATCH] video: add MacroSilicon MS7210 HDMI transmitter (I2C only)
 
 本板 HDMI 走的是 VOP0 的 RGB 并口 -> MS7210（数字 RGB 转 HDMI），
@@ -14,12 +14,19 @@ DRM 侧交给主线 rockchip VOP + rockchip_rgb + panel-dpi，本驱动不参与
 新增：drivers/video/ms7210/{Makefile,ms7210.c,ms7210.h}
 改动：drivers/video/Makefile 加一行 obj-y += ms7210/
 
-注意：这里故意不做 Kconfig 开关。build.yml 是 olddefconfig 之后才打补丁，
+注意一：这里故意不做 Kconfig 开关。build.yml 是 olddefconfig 之后才打补丁，
 新增的 CONFIG_ 符号赶不上那一轮配置，会被当成"未设置"。
 
+注意二：vfreq 的 64 位除法用内核的 div_u64()，不是裸 "/"。
+ARM 32 位下 u64 除法会生成 libgcc 的 __aeabi_uldivmod，而内核 vmlinux
+是 -nostdlib 链接、不带 libgcc，会直接 undefined reference。
+
+注意三：色彩空间枚举是本驱动自带的 enum HDMI_COLORIMETRY（取值直接对应寄存器
+0x00/0x01/...），不要改成 linux/hdmi.h 那套 HDMI_COLORIMETRY_ITU_601 语义。
+
 diff -ruN a/drivers/video/Makefile b/drivers/video/Makefile
---- a/drivers/video/Makefile	2026-12-08 22:31:16.239123163 +0800
-+++ b/drivers/video/Makefile	2026-12-08 22:44:35.195256067 +0800
+--- a/drivers/video/Makefile	2026-12-09 08:53:31.798291418 +0800
++++ b/drivers/video/Makefile	2026-12-09 08:53:36.006339409 +0800
 @@ -21,3 +21,5 @@
  ifeq ($(CONFIG_OF),y)
  obj-$(CONFIG_VIDEOMODE_HELPERS) += of_display_timing.o of_videomode.o
@@ -28,7 +35,7 @@ diff -ruN a/drivers/video/Makefile b/drivers/video/Makefile
 +obj-y				  += ms7210/
 diff -ruN a/drivers/video/ms7210/Makefile b/drivers/video/ms7210/Makefile
 --- a/drivers/video/ms7210/Makefile	1970-01-01 07:30:00.000000000 +0730
-+++ b/drivers/video/ms7210/Makefile	2026-12-08 22:44:35.205256032 +0800
++++ b/drivers/video/ms7210/Makefile	2026-12-09 08:53:36.005339398 +0800
 @@ -0,0 +1,7 @@
 +# SPDX-License-Identifier: GPL-2.0
 +#
@@ -39,8 +46,8 @@ diff -ruN a/drivers/video/ms7210/Makefile b/drivers/video/ms7210/Makefile
 +obj-y += ms7210.o
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
-+++ b/drivers/video/ms7210/ms7210.c	2026-12-08 22:44:35.200256049 +0800
-@@ -0,0 +1,1555 @@
++++ b/drivers/video/ms7210/ms7210.c	2026-12-09 08:53:31.874292285 +0800
+@@ -0,0 +1,1556 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -62,6 +69,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +#include <linux/slab.h>
 +#include <linux/device.h>
 +#include <linux/kernel.h>
++#include <linux/math64.h>
 +#include <linux/sysfs.h>
 +
 +#include "ms7210.h"
@@ -1377,7 +1385,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	ms->vt.vsyncwidth = ve - vs;
 +
 +	div = htotal * vtotal;
-+	ms->vt.vfreq = div ? (u32)(((u64)clk * 100) / div) : 0;	/* 0.01Hz */
++	ms->vt.vfreq = div ? (u32)div_u64((u64)clk * 100, div) : 0;	/* 0.01Hz */
 +
 +	ms->vt.polarity = 0;
 +	if (of_property_read_bool(np, "ms,hsync-negative"))
@@ -1598,7 +1606,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +MODULE_LICENSE("GPL");
 diff -ruN a/drivers/video/ms7210/ms7210.h b/drivers/video/ms7210/ms7210.h
 --- a/drivers/video/ms7210/ms7210.h	1970-01-01 07:30:00.000000000 +0730
-+++ b/drivers/video/ms7210/ms7210.h	2026-12-08 22:44:35.204256035 +0800
++++ b/drivers/video/ms7210/ms7210.h	2026-12-09 08:53:31.813291589 +0800
 @@ -0,0 +1,263 @@
 +/*
 + * MacroSilicon MS7210 HDMI transmitter driver
