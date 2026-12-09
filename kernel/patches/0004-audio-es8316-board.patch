@@ -37,22 +37,29 @@ Verified on the board: 8000/11025/16000/22050/32000/44100/48000 all play,
 16000 logs "mclk 4096000 Hz refused, using 12288000 Hz (3 x)".
 
 6. （第 116 轮）第 3 条那段"写 DT 默认音量"的代码，之前被 patch 放进了
-   es8316_set_jack()，而 aDesk 的 machine driver 从不调用 set_jack
-   （没有耳机插孔检测电路），所以 DT 写的 0x00 一次都没落到芯片上，
-   开机后 DAC 停在上电默认 0x28（-20 dB）。第 116 轮把该块移进
-   es8316_probe()，紧跟 codec 软复位之后。
+   es8316_set_jack()，而 aDesk 的 machine driver 从不调用 set_jack（没有
+   耳机插孔检测电路），所以 DT 写的 0x00 一次都没落到芯片上。第 116 轮
+   把该块移进 es8316_probe()，紧跟 codec 软复位之后。
 
-7. （第 117 轮）实机刷 116 包后读数仍是 amixer 152 / 0x33=0x28，说明
-   探测期的写入没生效（很可能写在了模拟域还没上电的时候）。因此在
-   第一次解除静音（DAPM 已把模拟链打开）时再补写一次 DT 默认值，
-   并打两条 dev_info：probe 一次、首次解除静音一次，用来在 dmesg 里
-   直接证明"这段代码真的跑了、值是多少"。build.yml 里也加了对应
-   grep 校验，补丁没打上会直接让流水线失败。
+7. （第 117 轮）117 包实测: dmesg 里出现了"代码确实跑到"的打印，但
+   0x33 读回仍是 0x28、amixer 仍是 152。说明探测阶段那两次写要么返回
+   错误（regmap 写失败不更新缓存，amixer 后来从硬件读回 0x28 缓存），
+   要么写成功但被芯片在模拟域上电/复位期间丢掉。故在第一次解除静音时
+   再补写一次，并新增两条打印作为 dmesg 证据。
+
+8. （第 118 轮）把音量写入收敛成 es8316_apply_dac_volume()：
+     - 写失败自动重试 5 次、每次间隔 20 ms（上电瞬间 I2C 不 ACK 很常见）；
+     - 写完用 regcache_cache_bypass() 绕过 regmap 缓存直接读芯片，打印
+       "dac-volume=0x%02x @<时机> rc=%d tries=%d hw=0x%02x"，一眼看出
+       到底落没落地、失败在哪个时机；
+     - 同一函数在 probe / hw_params(播放) / 解除静音 三个时机各调用一次，
+       只要其中一个时机芯片是活的，音量就一定是 DT 给的那个值。
+   build.yml 同步改成校验这个 helper 存在、三处都调用、且不在 set_jack 里。
 
 Signed-off-by: RK3188 box port <rk3188@localhost>
 ---
 --- a/sound/soc/codecs/es8316.c	2026-12-09 11:04:57.590850000 +0800
-+++ b/sound/soc/codecs/es8316.c	2026-12-09 11:05:39.930124000 +0800
++++ b/sound/soc/codecs/es8316.c	2026-12-09 11:40:46.570661000 +0800
 @@ -14,6 +14,7 @@
  #include <linux/i2c.h>
  #include <linux/mod_devicetable.h>
@@ -149,18 +156,71 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  	}
  
  	if (count) {
-@@ -456,14 +497,27 @@
- static int es8316_pcm_startup(struct snd_pcm_substream *substream,
- 			      struct snd_soc_dai *dai)
+@@ -453,17 +494,81 @@
+ 	return 0;
+ }
+ 
+-static int es8316_pcm_startup(struct snd_pcm_substream *substream,
+-			      struct snd_soc_dai *dai)
++/*
++ * 第 118 轮：把"写 DT 默认音量"收敛成一个可复用的动作。
++ *
++ * 第 117 轮的实机打印证明代码确实跑到了（"dt dac-volume=0x00 applied in probe"
++ * 出现在 dmesg），但芯片 0x33 读回仍是 0x28，amixer 也仍是 152。这说明:
++ *   - 探测阶段的那两次 I2C 写返回了错误（regmap 写失败时不会更新缓存，
++ *     所以 amixer 后来从硬件读回 0x28 并缓存下来），或
++ *   - 写成功了，但芯片在模拟域没上电/复位期间把它丢了。
++ * 两种都靠"写 + 绕过缓存读回"来判定，所以这里统一做:
++ *   1) 写失败就重试 5 次、每次隔 20 ms（上电瞬间不 ACK 很常见）；
++ *   2) 写完用 regcache_cache_bypass() 直接读芯片，把真实值打进 dmesg，
++ *      这样"到底落没落地"一眼可见，不用再猜。
++ *   3) 同一个函数在 probe / hw_params / 首次解除静音 三个时机都调用，
++ *      只要有一个时机芯片是活的，音量就一定是 0x00。
++ */
++static int es8316_apply_dac_volume(struct snd_soc_component *component, const char *tag)
  {
 -	struct snd_soc_component *component = dai->component;
--	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
--
+ 	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
++	unsigned int hw = 0xee;
++	int rc = -EINVAL;
++	int i;
++
++	if (es8316->dac_vol_default == 0xffffffff)
++		return 0;
+ 
 -	if (es8316->sysclk_constraints.list)
 -		snd_pcm_hw_constraint_list(substream->runtime, 0,
 -					   SNDRV_PCM_HW_PARAM_RATE,
 -					   &es8316->sysclk_constraints);
--
++	for (i = 0; i < 5; i++) {
++		rc = snd_soc_component_write(component, ES8316_DAC_VOLL,
++					     es8316->dac_vol_default);
++		if (rc)
++			goto retry;
++		rc = snd_soc_component_write(component, ES8316_DAC_VOLR,
++					     es8316->dac_vol_default);
++		if (!rc)
++			break;
++retry:
++		msleep(20);
++	}
++
++	regcache_cache_bypass(es8316->regmap, true);
++	regmap_read(es8316->regmap, ES8316_DAC_VOLL, &hw);
++	regcache_cache_bypass(es8316->regmap, false);
++
++	if (!rc)
++		es8316->dac_vol_applied = true;
++
++	dev_info(component->dev,
++		 "es8316: dac-volume=0x%02x @%s rc=%d tries=%d hw=0x%02x\n",
++		 es8316->dac_vol_default, tag, rc, i + 1, hw);
++	return rc;
++}
+ 
++static int es8316_pcm_startup(struct snd_pcm_substream *substream,
++			      struct snd_soc_dai *dai)
++{
 +	/*
 +	 * Do not restrict SNDRV_PCM_HW_PARAM_RATE here.
 +	 *
@@ -185,7 +245,17 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  	return 0;
  }
  
-@@ -550,7 +604,43 @@
+@@ -545,12 +650,43 @@
+ 	snd_soc_component_update_bits(component, ES8316_CLKMGR_ADCDIV2, 0xff, lrck_divider & 0xff);
+ 	snd_soc_component_update_bits(component, ES8316_CLKMGR_DACDIV1, 0x0f, lrck_divider >> 8);
+ 	snd_soc_component_update_bits(component, ES8316_CLKMGR_DACDIV2, 0xff, lrck_divider & 0xff);
++
++	/* 第 118 轮：每次配好播放参数就把默认音量重写一次并读回验证 */
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		es8316_apply_dac_volume(component, "hw_params");
++
+ 	return 0;
+ }
  
  static int es8316_mute(struct snd_soc_dai *dai, int mute, int direction)
  {
@@ -195,22 +265,12 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
 +
 +	if (!mute) {
 +		/*
-+		 * 第 117 轮：probe 里的写入有可能落在一个还没上电的
-+		 * codec 上（DAC_VOLL/VOLR 在模拟域），这时读回仍是
-+		 * 上电默认 0x28。第一次解除静音时再补写一次，此时
-+		 * DAPM 已经把模拟链打开，写入必定生效。
++		 * 第 117/118 轮：probe 和 hw_params 两个时机 codec 可能还没
++		 * 真正上电，写进去的值会被丢掉。解除静音此刻 DAPM 已经把
++		 * 模拟链打开，是最可靠的落点，所以每次解除静音都重写一次，
++		 * 并在 dmesg 里留下 rc 与芯片读回值作为证据。
 +		 */
-+		if (!es8316->dac_vol_applied &&
-+		    es8316->dac_vol_default != 0xffffffff) {
-+			snd_soc_component_write(component, ES8316_DAC_VOLL,
-+							es8316->dac_vol_default);
-+			snd_soc_component_write(component, ES8316_DAC_VOLR,
-+							es8316->dac_vol_default);
-+			es8316->dac_vol_applied = true;
-+			dev_info(component->dev,
-+				 "es8316: first unmute, dac-volume=0x%02x applied\n",
-+				 es8316->dac_vol_default);
-+		}
++		es8316_apply_dac_volume(component, "unmute");
 +
 +		/*
 +		 * On aDesk-STD-200H-s the codec loses its non-volatile
@@ -230,7 +290,7 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  			    mute ? 0x20 : 0);
  	return 0;
  }
-@@ -793,6 +883,49 @@
+@@ -793,6 +929,47 @@
  	 */
  	snd_soc_component_write(component, ES8316_CLKMGR_ADCOSR, 0x32);
  
@@ -270,11 +330,9 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
 +		if (rc || vol > 0xc0)
 +			vol = 0x12;
 +		es8316->dac_vol_default = vol;
-+		snd_soc_component_write(component, ES8316_DAC_VOLL, vol);
-+		snd_soc_component_write(component, ES8316_DAC_VOLR, vol);
 +		dev_info(component->dev,
-+			 "es8316: dt dac-volume=0x%02x (prop rc=%d), applied in probe\n",
-+			 vol, rc);
++			 "es8316: dt dac-volume-reg=0x%02x (prop rc=%d)\n", vol, rc);
++		es8316_apply_dac_volume(component, "probe");
 +	}
 +
  	return 0;

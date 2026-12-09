@@ -54,7 +54,7 @@
 | `0001-net-rk3188-emac.patch` | RTL8201F 的 RMII 主从 + rx 相位（DT 驱动，probe 写一次 / up 按需补写，**不做 BMCR 复位**）+ binding + `arc_emac` 断链日志修正 |
 | `0002-mfd-rk8xx-poweroff-and-powerkey-gate.patch` | rk8xx 注册真正的 `POWER_OFF`（`DEV_OFF`）；冷启动门禁：RK808 RTC 域 `0x13` 写标记，插 DC 那次写标记后 `DEV_OFF` 停住，按键后读到标记直通 |
 | `0003-usb-dwc2-host-init-delay.patch` | dwc2 的 host 初始化按 DT 延时，规避 FE2.1 hub 上电抖动 |
-| `0004-audio-es8316-board.patch` | ES8316 板级五件事：HPMIX DAC 开关、解除静音刷音量缓存、DT 默认音量、去掉陈旧采样率约束、MCLK 倍数退档。**第 116 轮**把 DT 默认音量从 `set_jack()`（本板从不调用）移进 `probe()`；**第 117 轮**再加「首次解除静音补写 + 两条 dev_info」，并在 `build.yml` 里加 3 道硬校验 |
+| `0004-audio-es8316-board.patch` | ES8316 板级五件事：HPMIX DAC 开关、解除静音刷音量缓存、DT 默认音量、去掉陈旧采样率约束、MCLK 倍数退档。**第 116 轮**把 DT 默认音量从 `set_jack()`（本板从不调用）移进 `probe()`；**第 117 轮**加 probing 打印；**第 118 轮**收敛成 `es8316_apply_dac_volume()`（失败重试 5 次 + 绕过缓存读回芯片值），在 probe / hw_params / 解除静音 三处各调一次，`build.yml` 同步硬校验 |
 | `0005-rockchip-i2s-mclk-clock.patch` | I2S 侧预热 `sclk_i2s0` + 同一套 MCLK 倍数退档（16000 Hz 靠它收尾） |
 | `0006-hdmi-ms7210.patch` | 新增 `drivers/video/ms7210/`：MS7210 只做 I2C 配置（24bit RGB / HSVSDE / SDR / 按时序出 HDMI），DRM 侧走主线 VOP + `rockchip_rgb` + `panel-dpi`。寄存器序列来自 Andrey Mitrofanov 的 GPL 驱动，删掉 `drmP.h`/EDID/CEC。**故意不做 Kconfig**：补丁在 `olddefconfig` 之后才打，新符号赶不上那轮配置 |
 
