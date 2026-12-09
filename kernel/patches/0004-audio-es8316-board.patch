@@ -69,10 +69,19 @@ Verified on the board: 8000/11025/16000/22050/32000/44100/48000 all play,
    mark_dirty 会让下次读把芯片出厂值读进缓存，等于把用户的设置忘掉。
    probe 用 force=true 强制写一次板级默认作为开机初始值。
 
+11. （第 121 轮）纠正一个反相错误：Headphone Playback Volume 控件是
+   SOC_DOUBLE_TLV(..., invert=1)，ALSA 值 3 对应寄存器 0。之前把 0x33
+   当成 0 dB 写进芯片，实际是 ALSA 值 0 = -48 dB（几乎静音）；
+   0x00 才是 0 dB 最大声。实测: cset numid=1 3 -> 芯片读回 0x00 且
+   "太大受不了"，而 0x33 时几乎没声，两处证据互相印证。
+   现在: 0 dB 常量改为 0x00；板级默认改为 0x11 = -12 dB（够响且不刺耳）；
+   出厂值(POR) 改为 0x22 = -24 dB（实测开机 scontents 显示 Headphone 1）。
+   用户把 numid=1 调到 3 依然是满档，调 2 就是默认的 -12 dB。
+
 Signed-off-by: RK3188 box port <rk3188@localhost>
 ---
 --- a/sound/soc/codecs/es8316.c	2026-12-09 11:04:57.590850000 +0800
-+++ b/sound/soc/codecs/es8316.c	2026-12-09 15:28:28.774584000 +0800
++++ b/sound/soc/codecs/es8316.c	2026-12-09 16:05:34.777950000 +0800
 @@ -14,6 +14,7 @@
  #include <linux/i2c.h>
  #include <linux/mod_devicetable.h>
@@ -169,7 +178,7 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  	}
  
  	if (count) {
-@@ -453,17 +494,139 @@
+@@ -453,17 +494,149 @@
  	return 0;
  }
  
@@ -198,14 +207,24 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
 + * 这里把两级都推到 0 dB（11/11 与 3/3），和 DAC 音量一起在
 + * probe / hw_params / unmute 三处重写，芯片掉电复位后也能自动补回。
 + */
-+#define ES8316_HPMIX_VOL_0DB	0xbb	/* 左右各 11 = 0 dB，bit7:4 / bit3:0 */
-+#define ES8316_HP_VOL_0DB	0x33	/* 左右各 3  = 0 dB，bit6:4 / bit2:0 */
++#define ES8316_HPMIX_VOL_0DB	0xbb	/* 左右各 11 = 0 dB，bit7:4 / bit3:0，不反相 */
++/*
++ * 注意：Headphone Playback Volume 这个控件是反相的（SOC_DOUBLE_TLV 的
++ * invert=1），ALSA 值 3 才对应寄存器 0。第 121 轮纠正：之前把 0x33 当
++ * 0 dB 是错的 —— 0x33 是 ALSA 值 0，也就是 -48 dB（几乎静音）。
++ *   寄存器 0x00 = 3/3 =   0 dB（最大声）
++ *   寄存器 0x11 = 2/2 = -12 dB（板级默认，够响又不刺耳）
++ *   寄存器 0x22 = 1/1 = -24 dB（出厂值）
++ *   寄存器 0x33 = 0/0 = -48 dB（几乎没声）
++ */
++#define ES8316_HP_VOL_0DB	0x00
++#define ES8316_HP_VOL_DEFAULT	0x11	/* -12 dB */
 +#define ES8316_HP_VOL_MASK	0x77	/* bit7 是 DAPM 的 ical 开关，别碰 */
 +
 +/* 芯片上电默认值：用来判断"是掉电复位了，还是用户自己调的" */
 +#define ES8316_DAC_VOL_POR	0x28	/* -20 dB */
 +#define ES8316_HPMIX_VOL_POR	0x00	/* -12 dB */
-+#define ES8316_HP_VOL_POR	0x11	/* 左右各 1 = -24 dB */
++#define ES8316_HP_VOL_POR	0x22	/* 1/1 = -24 dB */
 +
 +/*
 + * 第 120 轮：让"用户调完的音量能记住"，同时保证不会小声。
@@ -218,7 +237,7 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
 + *   - amixer cset 走 snd_soc_put_volsw -> regmap -> 缓存与芯片同步更新；
 + *   - 这里先读缓存（snd_soc_component_read 优先返回缓存值）拿到"用户意图"；
 + *   - 只有缓存值等于出厂值（说明从没设过，或缓存被刷成了芯片值）时，
-+ *     才退回板级默认（DT 的 0x00 / 0 dB 那套）；
++ *     才退回板级默认（DAC 取 DT 的 0x00；Mixer 0 dB；HP -12 dB）；
 + *   - 每次播放前把这份"用户意图"写回芯片，芯片掉电复位的损失就被补回来。
 + * 结果：你 cset 过的值会一直保持，默认值只在"没人设过"时生效。
 + *
@@ -248,10 +267,14 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
 +		mix = ES8316_HPMIX_VOL_0DB;
 +	if (force || hp < 0 ||
 +	    (hp & ES8316_HP_VOL_MASK) == ES8316_HP_VOL_POR)
-+		hp = ES8316_HP_VOL_0DB;
++		hp = ES8316_HP_VOL_DEFAULT;
 +	else
 +		hp &= ES8316_HP_VOL_MASK;
-+
+ 
+-	if (es8316->sysclk_constraints.list)
+-		snd_pcm_hw_constraint_list(substream->runtime, 0,
+-					   SNDRV_PCM_HW_PARAM_RATE,
+-					   &es8316->sysclk_constraints);
 +	/* 2) 写回芯片，失败重试（上电瞬间 I2C 不 ACK 很常见） */
 +	for (i = 0; i < 5; i++) {
 +		rc = snd_soc_component_write(component, ES8316_DAC_VOLL, dac);
@@ -267,11 +290,7 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
 +			break;
 +		msleep(20);
 +	}
- 
--	if (es8316->sysclk_constraints.list)
--		snd_pcm_hw_constraint_list(substream->runtime, 0,
--					   SNDRV_PCM_HW_PARAM_RATE,
--					   &es8316->sysclk_constraints);
++
 +	/* 3) 绕过缓存读回真实值，作为 dmesg 里的硬证据 */
 +	regcache_cache_bypass(es8316->regmap, true);
 +	regmap_read(es8316->regmap, ES8316_DAC_VOLL, &hw_dac);
@@ -316,7 +335,7 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  	return 0;
  }
  
-@@ -545,12 +708,36 @@
+@@ -545,12 +718,36 @@
  	snd_soc_component_update_bits(component, ES8316_CLKMGR_ADCDIV2, 0xff, lrck_divider & 0xff);
  	snd_soc_component_update_bits(component, ES8316_CLKMGR_DACDIV1, 0x0f, lrck_divider >> 8);
  	snd_soc_component_update_bits(component, ES8316_CLKMGR_DACDIV2, 0xff, lrck_divider & 0xff);
@@ -354,7 +373,7 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  			    mute ? 0x20 : 0);
  	return 0;
  }
-@@ -793,6 +980,47 @@
+@@ -793,6 +990,47 @@
  	 */
  	snd_soc_component_write(component, ES8316_CLKMGR_ADCOSR, 0x32);
  
