@@ -52,14 +52,27 @@ Verified on the board: 8000/11025/16000/22050/32000/44100/48000 all play,
      - 写完用 regcache_cache_bypass() 绕过 regmap 缓存直接读芯片，打印
        "dac-volume=0x%02x @<时机> rc=%d tries=%d hw=0x%02x"，一眼看出
        到底落没落地、失败在哪个时机；
-     - 同一函数在 probe / hw_params(播放) / 解除静音 三个时机各调用一次，
-       只要其中一个时机芯片是活的，音量就一定是 DT 给的那个值。
+     - 同一函数在 probe / hw_params(播放) / 解除静音 三个时机各调用一次。
    build.yml 同步改成校验这个 helper 存在、三处都调用、且不在 set_jack 里。
+
+10. （第 120 轮）上一版每次播放都无条件重写音量，用户在 amixer 上
+   调完的音量下次播放就被抹掉。但要"记住"不能靠读芯片判断——
+   118 轮实测过，芯片每次空闲下电都会把 DAC/耳机增益寄存器打回出厂值
+   （DAC 0x28、HPMIX 0x00、HP 0x11），读到的永远是出厂值，判不出用户改没改。
+   所以把账本改放在 regmap 缓存里：
+     - amixer cset 走 snd_soc_put_volsw，缓存与芯片同步更新；
+     - 这里先用 snd_soc_component_read 从缓存取"用户意图"；
+     - 只有缓存值等于出厂值（没人设过 / 缓存被刷成芯片值）时才退回
+       板级默认（DT 给的 0x00 + 耳机两级 0 dB）；
+     - 每次播放前把这份意图写回芯片，掉电复位的损失自动补回。
+   同时删掉 unmute 里的 regcache_sync_region() 与 regcache_mark_dirty()：
+   mark_dirty 会让下次读把芯片出厂值读进缓存，等于把用户的设置忘掉。
+   probe 用 force=true 强制写一次板级默认作为开机初始值。
 
 Signed-off-by: RK3188 box port <rk3188@localhost>
 ---
 --- a/sound/soc/codecs/es8316.c	2026-12-09 11:04:57.590850000 +0800
-+++ b/sound/soc/codecs/es8316.c	2026-12-09 11:40:46.570661000 +0800
++++ b/sound/soc/codecs/es8316.c	2026-12-09 15:28:28.774584000 +0800
 @@ -14,6 +14,7 @@
  #include <linux/i2c.h>
  #include <linux/mod_devicetable.h>
@@ -156,7 +169,7 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  	}
  
  	if (count) {
-@@ -453,17 +494,81 @@
+@@ -453,17 +494,139 @@
  	return 0;
  }
  
@@ -176,45 +189,103 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
 + *      这样"到底落没落地"一眼可见，不用再猜。
 + *   3) 同一个函数在 probe / hw_params / 首次解除静音 三个时机都调用，
 + *      只要有一个时机芯片是活的，音量就一定是 0x00。
++ *
++ * 第 119 轮：耳机链路还有两级"隐形衰减"，实机 scontents 读出来是
++ *   Headphone Mixer Volume = 0  (-12 dB)
++ *   Headphone Playback Volume = 1 (-24 dB)
++ * 也就是说 DAC 出的 0 dB 先被削 12 dB、再被削 24 dB，一共少 36 dB，
++ * 满功率只剩千分之一量级 —— 这就是"有声但声音小"的真正原因。
++ * 这里把两级都推到 0 dB（11/11 与 3/3），和 DAC 音量一起在
++ * probe / hw_params / unmute 三处重写，芯片掉电复位后也能自动补回。
 + */
-+static int es8316_apply_dac_volume(struct snd_soc_component *component, const char *tag)
++#define ES8316_HPMIX_VOL_0DB	0xbb	/* 左右各 11 = 0 dB，bit7:4 / bit3:0 */
++#define ES8316_HP_VOL_0DB	0x33	/* 左右各 3  = 0 dB，bit6:4 / bit2:0 */
++#define ES8316_HP_VOL_MASK	0x77	/* bit7 是 DAPM 的 ical 开关，别碰 */
++
++/* 芯片上电默认值：用来判断"是掉电复位了，还是用户自己调的" */
++#define ES8316_DAC_VOL_POR	0x28	/* -20 dB */
++#define ES8316_HPMIX_VOL_POR	0x00	/* -12 dB */
++#define ES8316_HP_VOL_POR	0x11	/* 左右各 1 = -24 dB */
++
++/*
++ * 第 120 轮：让"用户调完的音量能记住"，同时保证不会小声。
++ *
++ * 关键事实（118 轮实测）：芯片每次空闲下电，DAC 与耳机增益寄存器都会
++ * 回到出厂值（DAC 0x28 / HPMIX 0x00 / HP 0x11），所以"读芯片判断用户
++ * 改没改"这条路走不通——芯片掉电后永远是出厂值。
++ *
++ * 于是把账本放在 regmap 缓存里：
++ *   - amixer cset 走 snd_soc_put_volsw -> regmap -> 缓存与芯片同步更新；
++ *   - 这里先读缓存（snd_soc_component_read 优先返回缓存值）拿到"用户意图"；
++ *   - 只有缓存值等于出厂值（说明从没设过，或缓存被刷成了芯片值）时，
++ *     才退回板级默认（DT 的 0x00 / 0 dB 那套）；
++ *   - 每次播放前把这份"用户意图"写回芯片，芯片掉电复位的损失就被补回来。
++ * 结果：你 cset 过的值会一直保持，默认值只在"没人设过"时生效。
++ *
++ * probe 用 force=true 强制写成板级默认，作为开机初始值。
++ */
++static int es8316_apply_gains(struct snd_soc_component *component,
++			      const char *tag, bool force)
  {
 -	struct snd_soc_component *component = dai->component;
  	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
-+	unsigned int hw = 0xee;
-+	int rc = -EINVAL;
++	unsigned int hw_dac = 0, hw_mix = 0, hw_hp = 0;
++	int dac, mix, hp;
++	int rc = 0;
 +	int i;
 +
 +	if (es8316->dac_vol_default == 0xffffffff)
 +		return 0;
++
++	/* 1) 取"用户意图"：regmap 缓存优先，读不出来/还是出厂值就用板级默认 */
++	dac = snd_soc_component_read(component, ES8316_DAC_VOLL);
++	mix = snd_soc_component_read(component, ES8316_HPMIX_VOL);
++	hp = snd_soc_component_read(component, ES8316_CPHP_ICAL_VOL);
++
++	if (force || dac < 0 || dac == ES8316_DAC_VOL_POR || dac > 0xc0)
++		dac = es8316->dac_vol_default;
++	if (force || mix < 0 || mix == ES8316_HPMIX_VOL_POR)
++		mix = ES8316_HPMIX_VOL_0DB;
++	if (force || hp < 0 ||
++	    (hp & ES8316_HP_VOL_MASK) == ES8316_HP_VOL_POR)
++		hp = ES8316_HP_VOL_0DB;
++	else
++		hp &= ES8316_HP_VOL_MASK;
++
++	/* 2) 写回芯片，失败重试（上电瞬间 I2C 不 ACK 很常见） */
++	for (i = 0; i < 5; i++) {
++		rc = snd_soc_component_write(component, ES8316_DAC_VOLL, dac);
++		if (!rc)
++			rc = snd_soc_component_write(component, ES8316_DAC_VOLR, dac);
++		if (!rc)
++			rc = snd_soc_component_write(component, ES8316_HPMIX_VOL, mix);
++		if (!rc)
++			rc = snd_soc_component_update_bits(component,
++						ES8316_CPHP_ICAL_VOL,
++						ES8316_HP_VOL_MASK, hp);
++		if (!rc)
++			break;
++		msleep(20);
++	}
  
 -	if (es8316->sysclk_constraints.list)
 -		snd_pcm_hw_constraint_list(substream->runtime, 0,
 -					   SNDRV_PCM_HW_PARAM_RATE,
 -					   &es8316->sysclk_constraints);
-+	for (i = 0; i < 5; i++) {
-+		rc = snd_soc_component_write(component, ES8316_DAC_VOLL,
-+					     es8316->dac_vol_default);
-+		if (rc)
-+			goto retry;
-+		rc = snd_soc_component_write(component, ES8316_DAC_VOLR,
-+					     es8316->dac_vol_default);
-+		if (!rc)
-+			break;
-+retry:
-+		msleep(20);
-+	}
-+
++	/* 3) 绕过缓存读回真实值，作为 dmesg 里的硬证据 */
 +	regcache_cache_bypass(es8316->regmap, true);
-+	regmap_read(es8316->regmap, ES8316_DAC_VOLL, &hw);
++	regmap_read(es8316->regmap, ES8316_DAC_VOLL, &hw_dac);
++	regmap_read(es8316->regmap, ES8316_HPMIX_VOL, &hw_mix);
++	regmap_read(es8316->regmap, ES8316_CPHP_ICAL_VOL, &hw_hp);
 +	regcache_cache_bypass(es8316->regmap, false);
 +
 +	if (!rc)
 +		es8316->dac_vol_applied = true;
 +
 +	dev_info(component->dev,
-+		 "es8316: dac-volume=0x%02x @%s rc=%d tries=%d hw=0x%02x\n",
-+		 es8316->dac_vol_default, tag, rc, i + 1, hw);
++		 "es8316: gains @%s rc=%d tries=%d want dac=0x%02x mix=0x%02x hp=0x%02x hw dac=0x%02x mix=0x%02x hp=0x%02x\n",
++		 tag, rc, i + 1, dac, mix, hp,
++		 hw_dac, hw_mix, hw_hp & ES8316_HP_VOL_MASK);
 +	return rc;
 +}
  
@@ -245,14 +316,14 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  	return 0;
  }
  
-@@ -545,12 +650,43 @@
+@@ -545,12 +708,36 @@
  	snd_soc_component_update_bits(component, ES8316_CLKMGR_ADCDIV2, 0xff, lrck_divider & 0xff);
  	snd_soc_component_update_bits(component, ES8316_CLKMGR_DACDIV1, 0x0f, lrck_divider >> 8);
  	snd_soc_component_update_bits(component, ES8316_CLKMGR_DACDIV2, 0xff, lrck_divider & 0xff);
 +
 +	/* 第 118 轮：每次配好播放参数就把默认音量重写一次并读回验证 */
 +	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
-+		es8316_apply_dac_volume(component, "hw_params");
++		es8316_apply_gains(component, "hw_params", false);
 +
  	return 0;
  }
@@ -261,7 +332,6 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  {
 -	snd_soc_component_update_bits(dai->component, ES8316_DAC_SET1, 0x20,
 +	struct snd_soc_component *component = dai->component;
-+	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
 +
 +	if (!mute) {
 +		/*
@@ -270,27 +340,21 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
 +		 * 模拟链打开，是最可靠的落点，所以每次解除静音都重写一次，
 +		 * 并在 dmesg 里留下 rc 与芯片读回值作为证据。
 +		 */
-+		es8316_apply_dac_volume(component, "unmute");
-+
++		es8316_apply_gains(component, "unmute", false);
 +		/*
-+		 * On aDesk-STD-200H-s the codec loses its non-volatile
-+		 * registers while the stream is closed (DAC volume comes
-+		 * back as 0x28, i.e. -20 dB), so a playback started after
-+		 * the board was idle runs with a stale, almost inaudible
-+		 * volume even though userspace set 0 dB.  Re-apply the
-+		 * cached values right after DAPM has powered the codec up,
-+		 * which happens before the stream is unmuted here.
++		 * 第 120 轮：这里既不再 regcache_sync_region()，也不 mark_dirty。
++		 * 原因是 regmap 缓存现在是"用户调过的音量"的账本：sync 会把它
++		 * 当成真相刷回去（没问题），但 mark_dirty 会让下一次读把芯片的
++		 * 出厂值读进缓存，等于把用户的设置忘掉。所以缓存保持干净、
++		 * 只由 es8316_apply_gains() 单向"缓存 -> 芯片"写入。
 +		 */
-+		regcache_mark_dirty(es8316->regmap);
-+		regcache_sync_region(es8316->regmap, ES8316_SYS_REF,
-+				     ES8316_DAC_VOLR);
 +	}
 +
 +	snd_soc_component_update_bits(component, ES8316_DAC_SET1, 0x20,
  			    mute ? 0x20 : 0);
  	return 0;
  }
-@@ -793,6 +929,47 @@
+@@ -793,6 +980,47 @@
  	 */
  	snd_soc_component_write(component, ES8316_CLKMGR_ADCOSR, 0x32);
  
@@ -332,7 +396,7 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
 +		es8316->dac_vol_default = vol;
 +		dev_info(component->dev,
 +			 "es8316: dt dac-volume-reg=0x%02x (prop rc=%d)\n", vol, rc);
-+		es8316_apply_dac_volume(component, "probe");
++		es8316_apply_gains(component, "probe", true);
 +	}
 +
  	return 0;
