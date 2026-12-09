@@ -611,26 +611,33 @@ jobs:
           echo "  ✅ $name"
         done
         # ============================================================
-        # 【第 117/118 轮】音频默认音量的硬校验
-        #   117 轮的包刷上去后，dmesg 里已经有"代码跑了"的打印，但芯片
-        #   0x33 仍读回 0x28。118 轮把写入收敛成一个 helper 函数
-        #   es8316_apply_dac_volume()，并在 probe / hw_params / 解除静音
-        #   三个时机各调一次、每次写完都绕过缓存读回真实值。这里在编译
-        #   期把"helper 在、三处都调、不在 set_jack 里"钉死，补丁打歪了
-        #   直接让流水线失败，不再静默出一个"看起来正常"的包。
+        # 【第 120 轮】音频增益代码的硬校验
+        #   118/119 轮证明了"写会落地"，但也发现芯片空闲下电会丢寄存器；
+        #   120 轮改成"只在芯片回到出厂值时补默认值，用户调过的不动"。
+        #   这里在编译期钉死四件事，补丁打歪就直接让流水线失败:
+        #     1) es8316_apply_gains() 存在且带 force 参数
+        #     2) probe(hw_params/unmute) 三处调用都在，且 probe 是 force=true
+        #     3) 三个芯片出厂默认值常量在（用来判"掉电复位"还是"用户改的"）
+        #     4) 耳机两级 0 dB 常量在
         # ============================================================
-        grep -q "es8316: dac-volume=0x%02x @%s rc=%d tries=%d hw=0x%02x" sound/soc/codecs/es8316.c \
-          || { echo "❌ 0004 补丁没打上：默认音量 helper 缺失（芯片会停在上电默认 -20 dB）"; exit 1; }
-        for tag in probe hw_params unmute; do
-          grep -q "es8316_apply_dac_volume(component, \"$tag\")" sound/soc/codecs/es8316.c \
-            || { echo "❌ 0004 补丁缺 \"$tag\" 这个时机的音量写入"; exit 1; }
+        grep -q "es8316_apply_gains(struct snd_soc_component \*component" sound/soc/codecs/es8316.c \
+          || { echo "❌ 0004 补丁没打上：增益恢复函数缺失"; exit 1; }
+        for call in "probe\", true" "hw_params\", false" "unmute\", false"; do
+          grep -q "es8316_apply_gains(component, \"$call)" sound/soc/codecs/es8316.c \
+            || { echo "❌ 0004 补丁缺 \"$call\" 这个调用点"; exit 1; }
         done
-        grep -q "regcache_cache_bypass" sound/soc/codecs/es8316.c \
-          || { echo "❌ 0004 补丁缺\"绕过缓存读回芯片真实音量\"的验证代码"; exit 1; }
+        for c in ES8316_DAC_VOL_POR ES8316_HPMIX_VOL_POR ES8316_HP_VOL_POR \
+                 ES8316_HPMIX_VOL_0DB ES8316_HP_VOL_0DB ES8316_HP_VOL_MASK; do
+          grep -q "$c" sound/soc/codecs/es8316.c \
+            || { echo "❌ 0004 补丁缺常量 $c"; exit 1; }
+        done
+        grep -q "gains @%s rc=%d tries=%d want dac=" sound/soc/codecs/es8316.c \
+          || { echo "❌ 0004 补丁缺增益恢复的落点打印"; exit 1; }
+        grep -q "snd_soc_component_read(component, ES8316_DAC_VOLL)" sound/soc/codecs/es8316.c \
+          || { echo "❌ 0004 补丁缺\"从 regmap 缓存取用户设定\"的代码（用户调过的音量会记不住）"; exit 1; }
         python3 - <<'PY'
         import sys
         src = open('sound/soc/codecs/es8316.c').read()
-        # 取 es8316_probe 函数体，确认默认音量逻辑在里面（而不是在 set_jack 里）
         i = src.index('static int es8316_probe(')
         j = src.index('static void es8316_remove(')
         probe = src[i:j]
@@ -643,9 +650,17 @@ jobs:
         if 'everest,dac-volume-reg' in setjack:
             print('❌ 默认音量代码还残留在 es8316_set_jack() 里（板级不会调用）')
             sys.exit(1)
+        i3 = src.index('static int es8316_mute(')
+        j3 = src.index('static const struct snd_soc_dai_ops')
+        if 'regcache_mark_dirty' in src[i3:j3]:
+            print('❌ es8316_mute() 里还在 mark_dirty：会把用户调的音量忘掉')
+            sys.exit(1)
+        if 'regcache_sync_region(es8316->regmap' in src:
+            print('❌ 还在用 regcache_sync_region：会把下电时读到的出厂值刷回芯片')
+            sys.exit(1)
         PY
         [ $? -eq 0 ] || exit 1
-        echo "  ✅ ES8316 默认音量：helper 在、probe/hw_params/unmute 三处都调用、带回读验证"
+        echo "  ✅ ES8316 增益：只在芯片掉电复位时补默认值，用户调过的不覆盖"
         grep -q "rtl8201f_rmii_config_init" drivers/net/phy/realtek.c \
           || { echo "❌ realtek.c 补丁未生效"; exit 1; }
         for hook in \
