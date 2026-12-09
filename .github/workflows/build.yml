@@ -610,6 +610,37 @@ jobs:
           patch -p1 --forward --no-backup-if-mismatch < "$p" > /dev/null
           echo "  ✅ $name"
         done
+        # ============================================================
+        # 【第 117 轮】音频默认音量的两处硬校验
+        #   第 116 轮的包刷上去后读数仍是 amixer 152 / 0x33=0x28，说明那段
+        #   "写 DT 默认音量"的代码没有真正跑起来。这里在编译期就把两件事
+        #   钉死，补丁没打上/打歪了直接失败，不再静默出一个"看起来正常"的包：
+        #     1) 代码必须在 es8316_probe() 里（不能再回到 set_jack() 那条不走的分支）
+        #     2) 必须有"首次解除静音补写 + dev_info"的打印，dmesg 才拿得到证据
+        # ============================================================
+        grep -q "es8316: dt dac-volume=" sound/soc/codecs/es8316.c \
+          || { echo "❌ 0004 补丁没打上：DT 默认音量不会生效（芯片会停在上电默认 -20 dB）"; exit 1; }
+        grep -q "es8316: first unmute, dac-volume=" sound/soc/codecs/es8316.c \
+          || { echo "❌ 0004 补丁缺\"首次解除静音时补写音量\"这一段"; exit 1; }
+        python3 - <<'PY'
+        import sys
+        src = open('sound/soc/codecs/es8316.c').read()
+        # 取 es8316_probe 函数体，确认音量块在里面（而不是在 set_jack 里）
+        i = src.index('static int es8316_probe(')
+        j = src.index('static void es8316_remove(')
+        probe = src[i:j]
+        i2 = src.index('static int es8316_set_jack(')
+        j2 = src.index('static int es8316_probe(')
+        setjack = src[i2:j2]
+        if 'everest,dac-volume-reg' not in probe:
+            print('❌ 默认音量代码不在 es8316_probe() 里')
+            sys.exit(1)
+        if 'everest,dac-volume-reg' in setjack:
+            print('❌ 默认音量代码还残留在 es8316_set_jack() 里（板级不会调用）')
+            sys.exit(1)
+        PY
+        [ $? -eq 0 ] || exit 1
+        echo "  ✅ ES8316 默认音量：代码在 probe() 里，且带首次解除静音的补写与打印"
         grep -q "rtl8201f_rmii_config_init" drivers/net/phy/realtek.c \
           || { echo "❌ realtek.c 补丁未生效"; exit 1; }
         for hook in \
