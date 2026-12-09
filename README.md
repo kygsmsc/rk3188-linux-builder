@@ -47,16 +47,13 @@
 
 ---
 
-## 六个补丁
+## 三个补丁（第 122 轮把 6 个收敛成 3 个）
 
 | 文件 | 内容 |
 |---|---|
-| `0001-net-rk3188-emac.patch` | RTL8201F 的 RMII 主从 + rx 相位（DT 驱动，probe 写一次 / up 按需补写，**不做 BMCR 复位**）+ binding + `arc_emac` 断链日志修正 |
-| `0002-mfd-rk8xx-poweroff-and-powerkey-gate.patch` | rk8xx 注册真正的 `POWER_OFF`（`DEV_OFF`）；冷启动门禁：RK808 RTC 域 `0x13` 写标记，插 DC 那次写标记后 `DEV_OFF` 停住，按键后读到标记直通 |
-| `0003-usb-dwc2-host-init-delay.patch` | dwc2 的 host 初始化按 DT 延时，规避 FE2.1 hub 上电抖动 |
-| `0004-audio-es8316-board.patch` | ES8316 板级五件事：HPMIX DAC 开关、解除静音刷音量缓存、DT 默认音量、去掉陈旧采样率约束、MCLK 倍数退档。**第 116 轮**把 DT 默认音量从 `set_jack()`（本板从不调用）移进 `probe()`；**第 117 轮**加 probing 打印；**第 118 轮**收敛成 `es8316_apply_gains()`（失败重试 5 次 + 绕过缓存读回芯片值）；**第 119 轮**把耳机两级增益（HP Mixer、HP Playback）推到 0 dB；**第 120 轮**把「用户调过的音量」记在 regmap 缓存里、播放前写回芯片（芯片掉电复位也不丢），并去掉会污染缓存的 `regcache_sync_region`/`regcache_mark_dirty`；**第 121 轮**纠正 HP 音量反相常量（`0x00` 才是 0 dB，`0x33` 是 -48 dB），板级默认改 -12 dB |
-| `0005-rockchip-i2s-mclk-clock.patch` | I2S 侧预热 `sclk_i2s0` + 同一套 MCLK 倍数退档（16000 Hz 靠它收尾） |
-| `0006-hdmi-ms7210.patch` | 新增 `drivers/video/ms7210/`：MS7210 只做 I2C 配置（24bit RGB / HSVSDE / SDR / 按时序出 HDMI），DRM 侧走主线 VOP + `rockchip_rgb` + `panel-dpi`。寄存器序列来自 Andrey Mitrofanov 的 GPL 驱动，删掉 `drmP.h`/EDID/CEC。**故意不做 Kconfig**：补丁在 `olddefconfig` 之后才打，新符号赶不上那轮配置 |
+| `0001-board-platform.patch` | 板级平台使能，三块合一：① RTL8201F 的 RMII 主从 + rx 相位（DT 驱动，probe 写一次 / up 按需补写，**不做 BMCR 复位**）+ binding + `arc_emac` 断链日志修正；② rk8xx 注册真正的 `POWER_OFF`（`DEV_OFF`）+ 冷启动门禁（RK808 RTC 域 `0x13` 写标记）；③ dwc2 host 初始化按 DT 延时，规避 FE2.1 hub 上电抖动 |
+| `0002-audio-es8316-i2s.patch` | 音频，两块合一：① ES8316 板级支持（HPMIX DAC 开关、DT 默认音量、去陈旧采样率约束、MCLK 倍数退档、芯片掉电后按 regmap 缓存补回音量并「记住」amixer 设置，默认档 DAC 0 dB / Mixer 0 dB / HP -12 dB）；② rockchip I2S 预热 `sclk_i2s0` + 同一套 MCLK 倍数退档 |
+| `0003-hdmi-ms7210-optional.patch` | `drivers/video/ms7210/`：MS7210 只做 I2C 配置，DRM 侧走主线 VOP + `rockchip_rgb` + `panel-dpi`。**本机 U18 为空焊盘**，DTS `hdmi@2b` 保持 `disabled`；补焊芯片后改 `okay` 即可。故意不做 Kconfig：补丁在 `olddefconfig` 之后才打 |
 
 ---
 
@@ -67,13 +64,13 @@
 | eMMC 启动 / 串口 / 四核调频 | ✅ | DTS + defconfig |
 | 网口（RTL8201FN 百兆） | ✅ 实机验收 | DTS `realtek,rmii-*` + `0001` |
 | USB 5V 供电 | ✅ 实机验收 | DTS `usb_5v`（`gpio0-3`） |
-| 前 5 个 USB 口（FE2.1 七口 hub） | ✅ 实机验收（延时收到 4000，6.69s 认出 7 口） | DTS `snps,host-init-delay-ms` + `0003` |
+| 前 5 个 USB 口（FE2.1 七口 hub） | ✅ 实机验收（延时收到 4000，6.69s 认出 7 口） | DTS `snps,host-init-delay-ms` + `0001` |
 | 第 6 个 USB 口（OTG 直连） | ✅ | 原生 |
-| `poweroff` 写 `DEV_OFF` | ✅ 实机验收：真的保持断电，短按才回来 | `0002` 的 `SYS_OFF_MODE_POWER_OFF` |
+| `poweroff` 写 `DEV_OFF` | ✅ 实机验收：真的保持断电，短按才回来 | `0001` 的 `SYS_OFF_MODE_POWER_OFF` |
 | ↳ 但**能否真断电取决于板子** | ⚠ 见下方“硬件铁律” | 锁存电路 |
-| 电源键开机门禁（冷启动停住） | ✅ 第 107 轮实机验收三条全过 | `0002` + DTS `adesk,cold-boot-gate;`（RK808 `0x13=0x5a`） |
-| ES8316 音频 | ✅ 实机验收：8000/11025/16000/22050/32000/44100/48000 全通；第 116 轮把 DT 默认音量真正落到 probe（此前一直停在上电默认 -20 dB） | `0004`/`0005` 补丁；默认音量、HP 混音器开关都写在 DTS；rootfs 无音频脚本 |
-| MS7210 HDMI | ❌ **本机无硬件**：第 116 轮核实 HDMI 座子上方 QFN-64（U18）为空焊盘（3 块板全同），i2c-2 无任何 ACK；代码与 `vop0`/`panel` 保留，DTS 里 `hdmi@2b` 置 `disabled`，补焊芯片后改回 `okay` 即可 | 主线 `rk3188-vop`；`0006`（待硬件） |
+| 电源键开机门禁（冷启动停住） | ✅ 第 107 轮实机验收三条全过 | `0001` + DTS `adesk,cold-boot-gate;`（RK808 `0x13=0x5a`） |
+| ES8316 音频 | ✅ 实机验收：8000/11025/16000/22050/32000/44100/48000 全通；第 116 轮把 DT 默认音量真正落到 probe（此前一直停在上电默认 -20 dB） | `0002`/`0002` 补丁；默认音量、HP 混音器开关都写在 DTS；rootfs 无音频脚本 |
+| MS7210 HDMI | ❌ **本机无硬件**：第 116 轮核实 HDMI 座子上方 QFN-64（U18）为空焊盘（3 块板全同），i2c-2 无任何 ACK；代码与 `vop0`/`panel` 保留，DTS 里 `hdmi@2b` 置 `disabled`，补焊芯片后改回 `okay` 即可 | 主线 `rk3188-vop`；`0003`（待硬件） |
 
 ---
 
