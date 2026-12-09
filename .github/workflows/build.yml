@@ -574,27 +574,26 @@ jobs:
         # 补丁能 review、能回滚、能 git bisect，内核函数体一改也是"打不上"这种
         # 明确失败，而不是静默没注入。
         #
-        # 【第九十四轮：补丁按子系统合并成 3 个】
+        # 【第 122 轮：补丁收敛成 3 个】
         #
-        # 0001-net-rk3188-emac.patch
-        #   RTL8201F 的 RMII 主从 + rx 采样点（从 DT 读，probe 写一次、每次 up
-        #   读回不对再补写；全程不做 BMCR 复位）+ 两个属性的 binding 文档 +
-        #   arc_emac 断链时不再打 "speed 4294967295"。
-        # 0002-mfd-rk8xx-poweroff-and-powerkey-gate.patch
-        #   rk8xx 注册真正的 POWER_OFF 处理器（DEV_OFF，不是 DEV_OFF_RST），
-        #   外加 DT 驱动的开机门禁：rk8xx_probe() 里轮询面板电源键，超时写 DEV_OFF。
-        # 0003-usb-dwc2-host-init-delay.patch
-        #   dwc2 的 host 初始化按 DT 延时，规避 FE2.1 hub 上电抖动。
-        #
-        # 【第一百一十一轮：补丁按驱动合并成 5 个，音频用户态脚本清零】
-        #
-        # 0004-audio-es8316-board.patch
-        #   ES8316 板级支持：HPMIX DAC 开关默认接通、解除静音时把音量缓存刷回
-        #   芯片、默认音量读 DT 的 everest,dac-volume-reg、启动不再装陈旧采样率
-        #   约束、MCLK 被拒时按 1x/3x/2x/4x 退档。
-        # 0005-rockchip-i2s-mclk-clock.patch
-        #   I2S 侧：DAI probe 预热 sclk_i2s0，以及同一套 MCLK 倍数退档，使 codec
-        #   与 CPU dai 落在同一个时钟（16000 Hz 依赖这一条）。
+        # 0001-board-platform.patch
+        #   板级平台使能，三块合成一个：
+        #   - net: RTL8201F 的 RMII 主从 + rx 采样点（从 DT 读，probe 写一次、
+        #     每次 up 读回不对再补写；全程不做 BMCR 复位）+ binding 文档 +
+        #     arc_emac 断链时不再打 "speed 4294967295"；
+        #   - mfd: rk8xx 注册真正的 POWER_OFF 处理器（DEV_OFF）+ 电源键冷启动
+        #     门禁（rk8xx_probe() 轮询面板键，超时写 DEV_OFF）；
+        #   - usb: dwc2 host 初始化按 DT 延时（snps,host-init-delay-ms），
+        #     规避 FE2.1 七口 hub 上电枚举时前 5 口全灭。
+        # 0002-audio-es8316-i2s.patch
+        #   音频，两块合成一个（都是 sound/）：
+        #   - es8316: 板级支持（HPMIX DAC 通路、DT 默认音量、去掉陈旧采样率
+        #     约束、MCLK 倍数退档、芯片掉电复位后按 regmap 缓存补回音量且
+        #     "记住"用户在 amixer 上调过的值）；
+        #   - rockchip_i2s: DAI probe 预热 sclk_i2s0 + 同一套 MCLK 倍数退档。
+        # 0003-hdmi-ms7210-optional.patch
+        #   MS7210 HDMI 发送芯片驱动 + panel。本机三块板 U18 均为空焊盘，
+        #   DTS 里 hdmi@2b 保持 disabled；补焊芯片后把 status 改回 okay 即可。
         #
         # 补丁是对 ${KERNEL_VERSION} 生成的，内核大版本/小版本一换必须重新生成，
         # 所以先 --dry-run，打不上就报清楚，不让它静默跳过。
@@ -621,21 +620,21 @@ jobs:
         #     4) 耳机两级 0 dB 常量在
         # ============================================================
         grep -q "es8316_apply_gains(struct snd_soc_component \*component" sound/soc/codecs/es8316.c \
-          || { echo "❌ 0004 补丁没打上：增益恢复函数缺失"; exit 1; }
+          || { echo "❌ 0002 补丁没打上：增益恢复函数缺失"; exit 1; }
         for call in "probe\", true" "hw_params\", false" "unmute\", false"; do
           grep -q "es8316_apply_gains(component, \"$call)" sound/soc/codecs/es8316.c \
-            || { echo "❌ 0004 补丁缺 \"$call\" 这个调用点"; exit 1; }
+            || { echo "❌ 0002 补丁缺 \"$call\" 这个调用点"; exit 1; }
         done
         for c in ES8316_DAC_VOL_POR ES8316_HPMIX_VOL_POR ES8316_HP_VOL_POR \
                  ES8316_HPMIX_VOL_0DB ES8316_HP_VOL_0DB ES8316_HP_VOL_DEFAULT \
                  ES8316_HP_VOL_MASK; do
           grep -q "$c" sound/soc/codecs/es8316.c \
-            || { echo "❌ 0004 补丁缺常量 $c"; exit 1; }
+            || { echo "❌ 0002 补丁缺常量 $c"; exit 1; }
         done
         grep -q "gains @%s rc=%d tries=%d want dac=" sound/soc/codecs/es8316.c \
-          || { echo "❌ 0004 补丁缺增益恢复的落点打印"; exit 1; }
+          || { echo "❌ 0002 补丁缺增益恢复的落点打印"; exit 1; }
         grep -q "snd_soc_component_read(component, ES8316_DAC_VOLL)" sound/soc/codecs/es8316.c \
-          || { echo "❌ 0004 补丁缺\"从 regmap 缓存取用户设定\"的代码（用户调过的音量会记不住）"; exit 1; }
+          || { echo "❌ 0002 补丁缺\"从 regmap 缓存取用户设定\"的代码（用户调过的音量会记不住）"; exit 1; }
         python3 - <<'PY'
         import sys
         src = open('sound/soc/codecs/es8316.c').read()
@@ -765,14 +764,14 @@ jobs:
         fi
         echo "  ✅ 冷启动门禁：RTC 0x13 标记 + DEV_OFF，DTS 已启用，rootfs 无残留"
 
-        # ---- 第九十三轮：FE2.1 七口 hub 的枚举延时（0003）----
+        # ---- 第九十三轮：FE2.1 七口 hub 的枚举延时（现已并入 0001）----
         # 现象：前 5 个 USB-A 口全灭，dmesg 只有一句 "connect-debounce failed"，
         # 之后 HPRT0 恒为 0x21401（连着、有电、全速，但端口使能=0），
         # 寄存器写、unbind/rebind 都救不回来（后者还会 Oops）。
         # 根因是主机 probe 时给端口上电太快，撞上 FE2.1 上电自检时那次掉上拉。
         # 修法：DT 属性 + dwc2 里 host 初始化前 msleep。
         # 三处缺一不可：补丁段存在、msleep 真的在、DTS 属性真的挂上。
-        if ls "$GITHUB_WORKSPACE"/kernel/patches/0003-*.patch >/dev/null 2>&1; then
+        if ls "$GITHUB_WORKSPACE"/kernel/patches/0001-*.patch >/dev/null 2>&1; then
           grep -q "snps,host-init-delay-ms" drivers/usb/dwc2/platform.c \
             || { echo "❌ dwc2 补丁没读到 snps,host-init-delay-ms（延时不会生效）"; exit 1; }
           grep -q "msleep(host_init_delay_ms)" drivers/usb/dwc2/platform.c \
@@ -792,7 +791,7 @@ jobs:
           [ $? -eq 0 ] || exit 1
           echo "  ✅ dwc2 host 初始化延时补丁已生效（端口上电推迟到 hub 稳定之后）"
         else
-          echo "  ⚠️ kernel/patches/0003-*.patch 不存在：USB 前 5 口仍会全灭"
+          echo "  ⚠️ kernel/patches/0001-*.patch 不存在：USB 前 5 口仍会全灭"
         fi
 
         # ========================================================
