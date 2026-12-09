@@ -627,7 +627,8 @@ jobs:
             || { echo "❌ 0004 补丁缺 \"$call\" 这个调用点"; exit 1; }
         done
         for c in ES8316_DAC_VOL_POR ES8316_HPMIX_VOL_POR ES8316_HP_VOL_POR \
-                 ES8316_HPMIX_VOL_0DB ES8316_HP_VOL_0DB ES8316_HP_VOL_MASK; do
+                 ES8316_HPMIX_VOL_0DB ES8316_HP_VOL_0DB ES8316_HP_VOL_DEFAULT \
+                 ES8316_HP_VOL_MASK; do
           grep -q "$c" sound/soc/codecs/es8316.c \
             || { echo "❌ 0004 补丁缺常量 $c"; exit 1; }
         done
