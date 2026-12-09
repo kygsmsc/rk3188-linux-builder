@@ -611,21 +611,26 @@ jobs:
           echo "  ✅ $name"
         done
         # ============================================================
-        # 【第 117 轮】音频默认音量的两处硬校验
-        #   第 116 轮的包刷上去后读数仍是 amixer 152 / 0x33=0x28，说明那段
-        #   "写 DT 默认音量"的代码没有真正跑起来。这里在编译期就把两件事
-        #   钉死，补丁没打上/打歪了直接失败，不再静默出一个"看起来正常"的包：
-        #     1) 代码必须在 es8316_probe() 里（不能再回到 set_jack() 那条不走的分支）
-        #     2) 必须有"首次解除静音补写 + dev_info"的打印，dmesg 才拿得到证据
+        # 【第 117/118 轮】音频默认音量的硬校验
+        #   117 轮的包刷上去后，dmesg 里已经有"代码跑了"的打印，但芯片
+        #   0x33 仍读回 0x28。118 轮把写入收敛成一个 helper 函数
+        #   es8316_apply_dac_volume()，并在 probe / hw_params / 解除静音
+        #   三个时机各调一次、每次写完都绕过缓存读回真实值。这里在编译
+        #   期把"helper 在、三处都调、不在 set_jack 里"钉死，补丁打歪了
+        #   直接让流水线失败，不再静默出一个"看起来正常"的包。
         # ============================================================
-        grep -q "es8316: dt dac-volume=" sound/soc/codecs/es8316.c \
-          || { echo "❌ 0004 补丁没打上：DT 默认音量不会生效（芯片会停在上电默认 -20 dB）"; exit 1; }
-        grep -q "es8316: first unmute, dac-volume=" sound/soc/codecs/es8316.c \
-          || { echo "❌ 0004 补丁缺\"首次解除静音时补写音量\"这一段"; exit 1; }
+        grep -q "es8316: dac-volume=0x%02x @%s rc=%d tries=%d hw=0x%02x" sound/soc/codecs/es8316.c \
+          || { echo "❌ 0004 补丁没打上：默认音量 helper 缺失（芯片会停在上电默认 -20 dB）"; exit 1; }
+        for tag in probe hw_params unmute; do
+          grep -q "es8316_apply_dac_volume(component, \"$tag\")" sound/soc/codecs/es8316.c \
+            || { echo "❌ 0004 补丁缺 \"$tag\" 这个时机的音量写入"; exit 1; }
+        done
+        grep -q "regcache_cache_bypass" sound/soc/codecs/es8316.c \
+          || { echo "❌ 0004 补丁缺\"绕过缓存读回芯片真实音量\"的验证代码"; exit 1; }
         python3 - <<'PY'
         import sys
         src = open('sound/soc/codecs/es8316.c').read()
-        # 取 es8316_probe 函数体，确认音量块在里面（而不是在 set_jack 里）
+        # 取 es8316_probe 函数体，确认默认音量逻辑在里面（而不是在 set_jack 里）
         i = src.index('static int es8316_probe(')
         j = src.index('static void es8316_remove(')
         probe = src[i:j]
@@ -640,7 +645,7 @@ jobs:
             sys.exit(1)
         PY
         [ $? -eq 0 ] || exit 1
-        echo "  ✅ ES8316 默认音量：代码在 probe() 里，且带首次解除静音的补写与打印"
+        echo "  ✅ ES8316 默认音量：helper 在、probe/hw_params/unmute 三处都调用、带回读验证"
         grep -q "rtl8201f_rmii_config_init" drivers/net/phy/realtek.c \
           || { echo "❌ realtek.c 补丁未生效"; exit 1; }
         for hook in \
