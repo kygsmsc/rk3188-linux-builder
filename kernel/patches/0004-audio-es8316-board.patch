@@ -36,10 +36,17 @@ patch keeps board support a single diff against upstream:
 Verified on the board: 8000/11025/16000/22050/32000/44100/48000 all play,
 16000 logs "mclk 4096000 Hz refused, using 12288000 Hz (3 x)".
 
+6. （第 116 轮修正）第 3 条那段 "写 DT 默认音量" 的代码，之前被
+   patch 放进了 es8316_set_jack()，而 aDesk 的 machine driver 从来
+   不调用 set_jack（没有耳机插孔检测），因此 DT 写的 0x00 一次都没
+   落到芯片上，开机后 DAC 一直停在上电默认 0x28（-20 dB），用户听到
+   的"声音小"就是它。第 116 轮把该块移进 es8316_probe()，紧跟 codec
+   软复位之后，实机复测见交付说明。
+
 Signed-off-by: RK3188 box port <rk3188@localhost>
 ---
---- a/sound/soc/codecs/es8316.c
-+++ b/sound/soc/codecs/es8316.c
+--- a/sound/soc/codecs/es8316.c	2026-12-09 10:26:44.268590830 +0800
++++ b/sound/soc/codecs/es8316.c	2026-12-09 10:27:35.089521218 +0800
 @@ -14,6 +14,7 @@
  #include <linux/i2c.h>
  #include <linux/mod_devicetable.h>
@@ -189,34 +196,7 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  			    mute ? 0x20 : 0);
  	return 0;
  }
-@@ -750,6 +819,26 @@
- 	else
- 		es8316_disable_jack_detect(component);
- 
-+	/*
-+	 * 板级默认 DAC 音量取自 DTS：es8316 节点上的
-+	 *   everest,dac-volume-reg = <0x00>;
-+	 * 直接写 DAC_VOLL/VOLR 原始值。该寄存器是反相的：0x00 = 0 dB，
-+	 * 每 0x09 约 -1.5 dB，0xc0 = -20 dB 以下。DTS 没写时给 -9 dB
-+	 * （0x12），保证即便板级忘记配置也不会出现"有流没声"。
-+	 * 这里走 snd_soc_component_write，regmap 缓存与芯片同时更新，
-+	 * amixer 读到的值与芯片一致；播放时 0006 的逻辑再从缓存刷回芯片。
-+	 */
-+	{
-+		u32 vol = 0x12;
-+
-+		device_property_read_u32(component->dev,
-+					 "everest,dac-volume-reg", &vol);
-+		if (vol > 0xc0)
-+			vol = 0xc0;
-+		snd_soc_component_write(component, ES8316_DAC_VOLL, vol);
-+		snd_soc_component_write(component, ES8316_DAC_VOLR, vol);
-+	}
-+
- 	return 0;
- }
- 
-@@ -793,6 +882,19 @@
+@@ -793,6 +862,44 @@
  	 */
  	snd_soc_component_write(component, ES8316_CLKMGR_ADCOSR, 0x32);
  
@@ -232,6 +212,31 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
 +				      "everest,hp-mixer-dac-default-on"))
 +		snd_soc_component_update_bits(component, ES8316_HPMIX_SWITCH,
 +					      BIT(7) | BIT(3), BIT(7) | BIT(3));
++
++	/*
++	 * 板级默认 DAC 音量取自 DTS：es8316 节点上的
++	 *   everest,dac-volume-reg = <0x00>;
++	 * 直接写 DAC_VOLL/VOLR 原始值。该寄存器是反相的：0x00 = 0 dB，
++	 * 每 0x09 约 -1.5 dB，0xc0 = -20 dB 以下。DTS 没写时给 -9 dB
++	 * （0x12），保证即便板级忘记配置也不会出现"有流没声"。
++	 * 这里走 snd_soc_component_write，regmap 缓存与芯片同时更新，
++	 * amixer 读到的值与芯片一致；播放时 unmute 路径再从缓存刷回芯片。
++	 *
++	 * 第 116 轮修正：这段原先错插在 es8316_set_jack() 里，而板级
++	 * machine driver 从不调用 set_jack（板子没有耳机插孔检测），
++	 * 于是默认音量一次都没写进芯片，开机后一直停在上电默认 -20 dB。
++	 * 现在放回 probe，紧跟 codec 软复位之后。
++	 */
++	{
++		u32 vol = 0x12;
++
++		device_property_read_u32(component->dev,
++					 "everest,dac-volume-reg", &vol);
++		if (vol > 0xc0)
++			vol = 0xc0;
++		snd_soc_component_write(component, ES8316_DAC_VOLL, vol);
++		snd_soc_component_write(component, ES8316_DAC_VOLR, vol);
++	}
 +
  	return 0;
  }

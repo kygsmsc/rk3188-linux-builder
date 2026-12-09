@@ -54,7 +54,7 @@
 | `0001-net-rk3188-emac.patch` | RTL8201F 的 RMII 主从 + rx 相位（DT 驱动，probe 写一次 / up 按需补写，**不做 BMCR 复位**）+ binding + `arc_emac` 断链日志修正 |
 | `0002-mfd-rk8xx-poweroff-and-powerkey-gate.patch` | rk8xx 注册真正的 `POWER_OFF`（`DEV_OFF`）；冷启动门禁：RK808 RTC 域 `0x13` 写标记，插 DC 那次写标记后 `DEV_OFF` 停住，按键后读到标记直通 |
 | `0003-usb-dwc2-host-init-delay.patch` | dwc2 的 host 初始化按 DT 延时，规避 FE2.1 hub 上电抖动 |
-| `0004-audio-es8316-board.patch` | ES8316 板级五件事：HPMIX DAC 开关、解除静音刷音量缓存、DT 默认音量、去掉陈旧采样率约束、MCLK 倍数退档 |
+| `0004-audio-es8316-board.patch` | ES8316 板级五件事：HPMIX DAC 开关、解除静音刷音量缓存、DT 默认音量、去掉陈旧采样率约束、MCLK 倍数退档。**第 116 轮修正**：DT 默认音量那段原先被放进了 `set_jack()`（本板从不调用），等于从没生效，已移进 `probe()` |
 | `0005-rockchip-i2s-mclk-clock.patch` | I2S 侧预热 `sclk_i2s0` + 同一套 MCLK 倍数退档（16000 Hz 靠它收尾） |
 | `0006-hdmi-ms7210.patch` | 新增 `drivers/video/ms7210/`：MS7210 只做 I2C 配置（24bit RGB / HSVSDE / SDR / 按时序出 HDMI），DRM 侧走主线 VOP + `rockchip_rgb` + `panel-dpi`。寄存器序列来自 Andrey Mitrofanov 的 GPL 驱动，删掉 `drmP.h`/EDID/CEC。**故意不做 Kconfig**：补丁在 `olddefconfig` 之后才打，新符号赶不上那轮配置 |
 
@@ -72,8 +72,8 @@
 | `poweroff` 写 `DEV_OFF` | ✅ 实机验收：真的保持断电，短按才回来 | `0002` 的 `SYS_OFF_MODE_POWER_OFF` |
 | ↳ 但**能否真断电取决于板子** | ⚠ 见下方“硬件铁律” | 锁存电路 |
 | 电源键开机门禁（冷启动停住） | ✅ 第 107 轮实机验收三条全过 | `0002` + DTS `adesk,cold-boot-gate;`（RK808 `0x13=0x5a`） |
-| ES8316 音频 | ✅ 实机验收：8000/11025/16000/22050/32000/44100/48000 全通 | `0004`/`0005` 补丁；默认音量、HP 混音器开关都写在 DTS；rootfs 无音频脚本 |
-| MS7210 HDMI | ⏳ 第 113 轮代码就位、等实机验证（`vop0` + `panel-dpi` 720p60 + `0006` 驱动；判据 `timing_stable`） | 主线 `rk3188-vop`；`0006`；pin 复用暂靠 loader |
+| ES8316 音频 | ✅ 实机验收：8000/11025/16000/22050/32000/44100/48000 全通；第 116 轮把 DT 默认音量真正落到 probe（此前一直停在上电默认 -20 dB） | `0004`/`0005` 补丁；默认音量、HP 混音器开关都写在 DTS；rootfs 无音频脚本 |
+| MS7210 HDMI | ❌ **本机无硬件**：第 116 轮核实 HDMI 座子上方 QFN-64（U18）为空焊盘（3 块板全同），i2c-2 无任何 ACK；代码与 `vop0`/`panel` 保留，DTS 里 `hdmi@2b` 置 `disabled`，补焊芯片后改回 `okay` 即可 | 主线 `rk3188-vop`；`0006`（待硬件） |
 
 ---
 

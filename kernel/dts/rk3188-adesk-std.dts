@@ -582,11 +582,20 @@
 	/* ----------------------------------------------------------------
 	 * MS7210：HDMI 发送芯片（原厂日志 i2c-2、16 位寄存器、chip id a2/20/0a）
 	 * 它不吃 CPU 的像素数据，而是吃 VOP0 的 RGB 并口；这里只给它下配置。
+	 *
+	 * 第 116 轮硬件核实：这块板（WI3310A_V20，手上 3 块全同）的 HDMI 发送
+	 * 芯片位置 U18（HDMI 座子正上方那颗 QFN-64，9x9）是**空焊盘**，只看到
+	 * 四边焊盘与中间带 9 个过孔的散热焊盘，周围 0402 也基本没贴件；实测
+	 * 该处 RSTN(33)=0.26V、SA(32)=0.16V、DVDD(34)=1.84V、SDA/SCL(11/12)=3.15V，
+	 * i2c2 全总线无任何 ACK。结论：本机没有 HDMI 输出硬件，驱动 probe 必然
+	 * 失败，故把节点置为 disabled 以免开机刷 "i2c read failed: -6"。
+	 * 驱动（0006）与 panel/VOP0 全部保留：将来补焊芯片后，这里改回 "okay"
+	 * 并重新编译即可，不需要改任何其它东西。
 	 * ---------------------------------------------------------------- */
 	hdmi_tx: hdmi@2b {
 		compatible = "macrosilicon,ms7210";
 		reg = <0x2b>;
-		status = "okay";
+		status = "disabled";
 
 		/* 原厂默认档：1280x720@60，dclk 74.25MHz（vtotal 750 / htotal 1650） */
 		ms,pixel-clock = <74250000>;
@@ -630,6 +639,9 @@
 		status = "okay";
 		width-mm = <477>;
 		height-mm = <268>;
+		/* 第 116 轮：显式声明 RGB888，消掉 panel-simple 的
+		 * "Specify missing bus_format" / "Expected bpc in {6,8} but got: 0" */
+		data-mapping = "rgb24";
 
 		panel-timing {
 			clock-frequency = <74250000>;
