@@ -36,17 +36,23 @@ patch keeps board support a single diff against upstream:
 Verified on the board: 8000/11025/16000/22050/32000/44100/48000 all play,
 16000 logs "mclk 4096000 Hz refused, using 12288000 Hz (3 x)".
 
-6. （第 116 轮修正）第 3 条那段 "写 DT 默认音量" 的代码，之前被
-   patch 放进了 es8316_set_jack()，而 aDesk 的 machine driver 从来
-   不调用 set_jack（没有耳机插孔检测），因此 DT 写的 0x00 一次都没
-   落到芯片上，开机后 DAC 一直停在上电默认 0x28（-20 dB），用户听到
-   的"声音小"就是它。第 116 轮把该块移进 es8316_probe()，紧跟 codec
-   软复位之后，实机复测见交付说明。
+6. （第 116 轮）第 3 条那段"写 DT 默认音量"的代码，之前被 patch 放进了
+   es8316_set_jack()，而 aDesk 的 machine driver 从不调用 set_jack
+   （没有耳机插孔检测电路），所以 DT 写的 0x00 一次都没落到芯片上，
+   开机后 DAC 停在上电默认 0x28（-20 dB）。第 116 轮把该块移进
+   es8316_probe()，紧跟 codec 软复位之后。
+
+7. （第 117 轮）实机刷 116 包后读数仍是 amixer 152 / 0x33=0x28，说明
+   探测期的写入没生效（很可能写在了模拟域还没上电的时候）。因此在
+   第一次解除静音（DAPM 已把模拟链打开）时再补写一次 DT 默认值，
+   并打两条 dev_info：probe 一次、首次解除静音一次，用来在 dmesg 里
+   直接证明"这段代码真的跑了、值是多少"。build.yml 里也加了对应
+   grep 校验，补丁没打上会直接让流水线失败。
 
 Signed-off-by: RK3188 box port <rk3188@localhost>
 ---
---- a/sound/soc/codecs/es8316.c	2026-12-09 10:26:44.268590830 +0800
-+++ b/sound/soc/codecs/es8316.c	2026-12-09 10:27:35.089521218 +0800
+--- a/sound/soc/codecs/es8316.c	2026-12-09 11:04:57.590850000 +0800
++++ b/sound/soc/codecs/es8316.c	2026-12-09 11:05:39.930124000 +0800
 @@ -14,6 +14,7 @@
  #include <linux/i2c.h>
  #include <linux/mod_devicetable.h>
@@ -55,7 +61,17 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  #include <linux/regmap.h>
  #include <sound/pcm.h>
  #include <sound/pcm_params.h>
-@@ -366,7 +367,7 @@
+@@ -44,6 +45,9 @@
+ 	unsigned int allowed_rates[ARRAY_SIZE(supported_mclk_lrck_ratios) * 2];
+ 	struct snd_pcm_hw_constraint_list sysclk_constraints;
+ 	bool jd_inverted;
++	/* 第 117 轮：DT 默认 DAC 音量，以及"首次解除静音时补写一次"的标记 */
++	u32 dac_vol_default;
++	bool dac_vol_applied;
+ };
+ 
+ /*
+@@ -366,7 +370,7 @@
  {
  	struct snd_soc_component *component = codec_dai->component;
  	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
@@ -64,7 +80,7 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  	int count = 0;
  
  	es8316->sysclk = freq;
-@@ -376,9 +377,44 @@
+@@ -376,9 +380,44 @@
  	if (freq == 0)
  		return 0;
  
@@ -112,7 +128,7 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  
  	/* Limit supported sample rates to ones that can be autodetected
  	 * by the codec running in slave mode.
-@@ -386,14 +422,16 @@
+@@ -386,14 +425,16 @@
  	for (i = 0; i < ARRAY_SIZE(supported_mclk_lrck_ratios); i++) {
  		const unsigned int ratio = supported_mclk_lrck_ratios[i];
  
@@ -133,7 +149,7 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  	}
  
  	if (count) {
-@@ -456,14 +494,27 @@
+@@ -456,14 +497,27 @@
  static int es8316_pcm_startup(struct snd_pcm_substream *substream,
  			      struct snd_soc_dai *dai)
  {
@@ -169,7 +185,7 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  	return 0;
  }
  
-@@ -550,7 +601,25 @@
+@@ -550,7 +604,43 @@
  
  static int es8316_mute(struct snd_soc_dai *dai, int mute, int direction)
  {
@@ -178,6 +194,24 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
 +	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
 +
 +	if (!mute) {
++		/*
++		 * 第 117 轮：probe 里的写入有可能落在一个还没上电的
++		 * codec 上（DAC_VOLL/VOLR 在模拟域），这时读回仍是
++		 * 上电默认 0x28。第一次解除静音时再补写一次，此时
++		 * DAPM 已经把模拟链打开，写入必定生效。
++		 */
++		if (!es8316->dac_vol_applied &&
++		    es8316->dac_vol_default != 0xffffffff) {
++			snd_soc_component_write(component, ES8316_DAC_VOLL,
++							es8316->dac_vol_default);
++			snd_soc_component_write(component, ES8316_DAC_VOLR,
++							es8316->dac_vol_default);
++			es8316->dac_vol_applied = true;
++			dev_info(component->dev,
++				 "es8316: first unmute, dac-volume=0x%02x applied\n",
++				 es8316->dac_vol_default);
++		}
++
 +		/*
 +		 * On aDesk-STD-200H-s the codec loses its non-volatile
 +		 * registers while the stream is closed (DAC volume comes
@@ -196,7 +230,7 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
  			    mute ? 0x20 : 0);
  	return 0;
  }
-@@ -793,6 +862,44 @@
+@@ -793,6 +883,49 @@
  	 */
  	snd_soc_component_write(component, ES8316_CLKMGR_ADCOSR, 0x32);
  
@@ -228,14 +262,19 @@ Signed-off-by: RK3188 box port <rk3188@localhost>
 +	 * 现在放回 probe，紧跟 codec 软复位之后。
 +	 */
 +	{
-+		u32 vol = 0x12;
++		u32 vol = 0xffffffff;
++		int rc;
 +
-+		device_property_read_u32(component->dev,
-+					 "everest,dac-volume-reg", &vol);
-+		if (vol > 0xc0)
-+			vol = 0xc0;
++		rc = device_property_read_u32(component->dev,
++					      "everest,dac-volume-reg", &vol);
++		if (rc || vol > 0xc0)
++			vol = 0x12;
++		es8316->dac_vol_default = vol;
 +		snd_soc_component_write(component, ES8316_DAC_VOLL, vol);
 +		snd_soc_component_write(component, ES8316_DAC_VOLR, vol);
++		dev_info(component->dev,
++			 "es8316: dt dac-volume=0x%02x (prop rc=%d), applied in probe\n",
++			 vol, rc);
 +	}
 +
  	return 0;
