@@ -619,7 +619,13 @@
 	it66121: hdmi-tx@4c { compatible = "ite,it66121"; reg = <0x4c>; status = "disabled"; };
 };
 
-&i2c3 { status = "disabled"; };
+/* 第 126 轮：i2c-3（GPIO3_B6/B7，func2）临时打开，仅用于排查 MS7210 到底挂在哪条总线。
+ * 四条已开总线（0/1/2/4）全地址扫描都无 ACK，只剩这条没实例化过；
+ * 扫完确认后，要么把 hdmi@2b 挪到这边、要么把这里再关回去。 */
+&i2c3 {
+	status = "okay";
+	clock-frequency = <100000>;
+};
 
 /* VOP0（0x1010c000）就是原厂日志里的 lcdc0 = 主显示，MS7210 的数据源；
  * VOP1 本板未接，保持关闭。
@@ -642,9 +648,11 @@
 		status = "okay";
 		width-mm = <477>;
 		height-mm = <268>;
-		/* 第 116 轮：显式声明 RGB888，消掉 panel-simple 的
-		 * "Specify missing bus_format" / "Expected bpc in {6,8} but got: 0" */
-		data-mapping = "rgb24";
+		/* 第 127 轮：删掉 data-mapping="rgb24"。
+		 * 6.12 的 panel-dpi 走 panel_dpi_probe()，根本不解析 data-mapping，
+		 * 当初加它并没有消掉 "Specify missing bus_format" 那两条噪声（那是
+		 * panel_dpi_probe 自身不填 bus_format 导致的，无害）；而 "rgb24"
+		 * 也不是合法枚举值（合法为 rgb888），留着只会误导。 */
 
 		panel-timing {
 			/* 第 125 轮修正：第 123 轮的 1024x768/65MHz 是"本机无 HDMI"时的
@@ -761,5 +769,32 @@
 		gpios = <RK_PD2 GPIO_ACTIVE_HIGH>;
 		output-high;
 		line-name = "phy-pwr";
+	};
+};
+
+/* ============================================================
+ * MS7210 HDMI 发送器的"出复位"脚：GPIO1_A0（bank1 bit0）
+ * ------------------------------------------------------------
+ * 实机取证（第 127 轮）：
+ *   1) 冷启动后 i2cdetect -y -r 2 全空，内核 probe 报 "读 CHIPID 失败(-6)"；
+ *   2) 用 mmap 直接把 GPIO1_A0 的 DDR/DR 拉高（不碰其它任何寄存器），
+ *      同一条总线上 i2cdetect 立刻出现 0x2b，且连读三字节为
+ *          CHIPID0=0xa2 / CHIPID1=0x20 / CHIPID2=0x0a
+ *      与手册期望值、原厂 TTL 日志 chip reg0=0xa2 reg1=0x20 reg2=0xa 完全一致；
+ *   3) 把该脚恢复成输入后，芯片依然在线，直到下次冷启动才重新变哑。
+ * 结论：这颗芯片的 RSTN 由 GPIO1_A0 控制，且板上有自保持，只要上电阶段
+ *      给一次高电平，后续不驱它也能维持。所以这里用 gpio-hog 在 gpiochip
+ *      注册时就把脚定成输出高，早于 i2c2 上 hdmi@2b 的 probe。
+ *
+ * 为什么用 gpio-hog 而不是驱动里 devm_gpiod_get：
+ *   hog 由 gpiolib 在 gpiochip_add_data() 内应用，属于早期初始化，
+ *   保证 probe 时芯片已出复位，不依赖任何用户态脚本或驱动顺序。
+ * ============================================================ */
+&gpio1 {
+	hdmi_rstn: hdmi-rstn {
+		gpio-hog;
+		gpios = <RK_PA0 GPIO_ACTIVE_HIGH>;
+		output-high;                /* 物理高电平 = 释放 MS7210 复位 */
+		line-name = "hdmi-rstn";
 	};
 };
