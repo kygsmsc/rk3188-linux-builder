@@ -599,6 +599,13 @@
 		reg = <0x2b>;
 		status = "okay";
 
+		/* 第 128 轮：使能/复位释放脚 = GPIO3_B2（bank3 bit10 = gpio106）
+		 * 实机基础实验（/dev/mem 直写 DDR/DR）：拉高→立刻 ACK(a2 20 0a 27 a6)
+		 * 并稳定保持 60s；恢复输入→立刻 NAK；拉低→NAK。
+		 * 所以它是“高电平有效且需持续保持”，由驱动 request 并拉高，
+		 * 不用 gpio-hog（hog 依赖 probe 先后，gpiod 获取会自己 EPROBE_DEFER）。 */
+		enable-gpios = <&gpio3 RK_PB2 GPIO_ACTIVE_HIGH>;
+
 		/* 回到原厂默认档：1280x720@60，dclk 74.25MHz（vtotal 750 / htotal 1650），
 		 * 与下面 panel-timing 严格一致 */
 		ms,pixel-clock = <74250000>;
@@ -620,11 +627,10 @@
 };
 
 /* 第 126 轮：i2c-3（GPIO3_B6/B7，func2）临时打开，仅用于排查 MS7210 到底挂在哪条总线。
- * 四条已开总线（0/1/2/4）全地址扫描都无 ACK，只剩这条没实例化过；
- * 扫完确认后，要么把 hdmi@2b 挪到这边、要么把这里再关回去。 */
+ * 第 128 轮已定论：芯片就在 i2c-2（把 GPIO3_B2 拉高后 i2c-2@0x2b 立刻 ACK），
+ * 这里关闭，不再占着 GPIO3_B6/B7。 */
 &i2c3 {
-	status = "okay";
-	clock-frequency = <100000>;
+	status = "disabled";
 };
 
 /* VOP0（0x1010c000）就是原厂日志里的 lcdc0 = 主显示，MS7210 的数据源；
@@ -773,28 +779,20 @@
 };
 
 /* ============================================================
- * MS7210 HDMI 发送器的"出复位"脚：GPIO1_A0（bank1 bit0）
+ * 第 127 轮实验档案：GPIO1_A0（bank1 bit0 / gpio-32）已排除
  * ------------------------------------------------------------
- * 实机取证（第 127 轮）：
- *   1) 冷启动后 i2cdetect -y -r 2 全空，内核 probe 报 "读 CHIPID 失败(-6)"；
- *   2) 用 mmap 直接把 GPIO1_A0 的 DDR/DR 拉高（不碰其它任何寄存器），
- *      同一条总线上 i2cdetect 立刻出现 0x2b，且连读三字节为
- *          CHIPID0=0xa2 / CHIPID1=0x20 / CHIPID2=0x0a
- *      与手册期望值、原厂 TTL 日志 chip reg0=0xa2 reg1=0x20 reg2=0xa 完全一致；
- *   3) 把该脚恢复成输入后，芯片依然在线，直到下次冷启动才重新变哑。
- * 结论：这颗芯片的 RSTN 由 GPIO1_A0 控制，且板上有自保持，只要上电阶段
- *      给一次高电平，后续不驱它也能维持。所以这里用 gpio-hog 在 gpiochip
- *      注册时就把脚定成输出高，早于 i2c2 上 hdmi@2b 的 probe。
+ * 做过的事：用 gpio-hog 把 GPIO1_A0 拉高，实机验证结果如下——
+ *   /sys/firmware/devicetree/base/pinctrl/gpio@2003c000/ 下确实出现 hdmi-rstn
+ *   /sys/kernel/debug/gpio 显示  gpio-32 (|hdmi-rstn) out hi
+ *   同一次开机 i2cdetect -y -r 2 仍然全空，内核仍报 ms7210 读 CHIPID 失败(-6)
+ * 结论：这根脚与 MS7210 的 RSTN 无关，第 127 轮 g5.py 扫到 gpio32 就有 ACK
+ *       那次属于"芯片本来已经活着"的巧合（扫描前未做死状态基线）。
+ * 另外：加 hog 之后的头两次开机分别在 9.7s 卡死在 growfs 之后（无 Oops），
+ *       虽然不能确定因果，但这根脚来历不明，不宜长期驱动 → 本段已撤除，
+ *       GPIO1_A0 恢复为 DTB 默认状态（不驱动）。
+ * 后续若确认它是某路电源/模式脚，再单独评估，不要和 HDMI 混在一起。
  *
- * 为什么用 gpio-hog 而不是驱动里 devm_gpiod_get：
- *   hog 由 gpiolib 在 gpiochip_add_data() 内应用，属于早期初始化，
- *   保证 probe 时芯片已出复位，不依赖任何用户态脚本或驱动顺序。
+ * 第 128 轮定论：真正的使能/复位释放脚是 GPIO3_B2（gpio106），
+ *   拉高即刻 ACK 且可长期保持，已由 ms7210 驱动的 enable-gpios 持有。
+ *   本条档案保留，只为记录 gpio32 已被排除，勿再走回头路。
  * ============================================================ */
-&gpio1 {
-	hdmi_rstn: hdmi-rstn {
-		gpio-hog;
-		gpios = <RK_PA0 GPIO_ACTIVE_HIGH>;
-		output-high;                /* 物理高电平 = 释放 MS7210 复位 */
-		line-name = "hdmi-rstn";
-	};
-};

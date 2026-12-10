@@ -1,14 +1,17 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: RK3188 box port <rk3188@localhost>
-Date: Thu, 10 Dec 2026 09:40:00 +0800
+Date: Thu, 10 Dec 2026 17:06:00 +0800
 Subject: [PATCH] drm: add MS7210 HDMI transmitter (present on this board, bring-up pending)
 
 第 124 轮：用户标注照片确认 MS7210 已贴（RK3188 左侧 QFN-64，丝印 MS7210/
 N154RDN0U826），此前当成“空焊盘、无硬件”是看错了位置——HDMI 座上方那块空
 焊盘是可替代芯片 IT66121 的位号（原厂日志 `it66121 2-004c: probe error` 正对应）。
-驱动恢复为“必须真读到芯片”的语义：probe 连读 3 次（隔 50ms），失败时打印
+驱动恢复为“必须真读到芯片”的语义：probe 连读 5 次（隔 100ms；第 128 轮由 3 次/50ms 加长），失败时打印
 带排查顺序的错误（供电 / RSTN / SDA-SCL / vga_ctl / 换总线）。
 第 126 轮补第 5 条：i2c-2 全地址无 ACK 时，提示去扫 i2c-3。
+第 128 轮定位到使能脚：GPIO3_B2(bank3 bit10/gpio106) 高电平即唤醒，
+  实测拉高立刻 ACK(a2 20 0a 27 a6)、保持 60s 在线、恢复输入立刻 NAK，
+  故由驱动 devm_gpiod_get_optional(enable) 拉高并保持，读 ID 前等 120ms。
 读到就按 1280x720p60 配置，与 panel-timing 一致。
 Signed-off-by: RK3188 box port <rk3188@localhost>
 ---
@@ -35,9 +38,13 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
-+++ b/drivers/video/ms7210/ms7210.c	2026-12-10 09:40:00.000000000 +0800
-@@ -0,0 +1,1578 @@
++++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
+@@ -0,0 +1,1605 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -61,6 +68,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +#include <linux/kernel.h>
 +#include <linux/math64.h>
 +#include <linux/sysfs.h>
++#include <linux/gpio/consumer.h>
 +
 +#include "ms7210.h"
 +
@@ -1505,6 +1513,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +{
 +	struct device *dev = &i2c->dev;
 +	struct ms7210 *ms;
++	struct gpio_desc *en;
 +	unsigned int id0 = 0, id1 = 0, id2 = 0;
 +	int ret, tries;
 +
@@ -1524,28 +1533,53 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		return PTR_ERR(ms->regmap);
 +
 +	/*
-+	 * 第 124 轮：MS7210 是贴了的（RK3188 左侧那颗 QFN-64，丝印 MS7210）。
-+	 * 但本机 Linux 下 i2c-2@0x2b 一直无应答，而原厂 Android 读得到
-+	 * (chip id a2/20/0a) —— 差距只可能在“供电 / 复位 / 总线”三处之一。
-+	 * 这里做三件事：
-+	 *   1) 上电后连读 3 次（每次隔 50ms），排除“刚上电还没就绪”；
-+	 *   2) 读不到就打一条带排查顺序的错误，现场照着量三处电压；
-+	 *   3) 读到就照常配置（720p60 RGB → HDMI）。
++	 * 第 128 轮（决定性定位）：GPIO3_B2 = bank3 bit10 = gpio106 是这颗芯片的
++	 * 使能/复位释放脚，高电平有效且必须持续保持。
++	 * 实机证据（用 /dev/mem 直写 DDR/DR 做的基础实验）：
++	 *   拉高 gpio106 → 立刻 ACK，读回 a2 20 0a 27 a6，保持 60s 仍在线；
++	 *   恢复输入态   → 立刻 NAK（i2cdetect 全空）；
++	 *   拉低 gpio106 → 同样 NAK。
++	 * 也就是说：板上这根线平时是浮空/被拉低的，loader 没点亮它，
++	 * 所以每次开机芯片都躺在复位里 —— 这解释了“开机必 -6、偶尔自己活十几分钟
++	 * 又自己死掉”（浮空线上的电荷漂移）。
++	 *
++	 * 这里由驱动自己 request 并拉高：gpiod 获取会强制把该脚 mux 成 GPIO 功能，
++	 * 而且 gpiochip 没就绪时自动 -EPROBE_DEFER，比 hog 更稳（不依赖 probe 先后）。
 +	 */
-+	for (tries = 1; tries <= 3; tries++) {
++	en = devm_gpiod_get_optional(dev, "enable", GPIOD_OUT_HIGH);
++	if (IS_ERR(en)) {
++		ret = PTR_ERR(en);
++		dev_err(dev, "ms7210: 取 enable-gpios 失败(%d)\n", ret);
++		return ret;
++	}
++	if (en) {
++		gpiod_set_value_cansleep(en, 1);
++		/* MS7210 上电时序 T1<10ms / T2>10ms，给足 120ms 再读 ID */
++		msleep(120);
++		dev_info(dev, "ms7210: enable-gpios 已拉高，等 120ms 后读 ID\n");
++	} else {
++		dev_warn(dev, "ms7210: dts 未给 enable-gpios，芯片可能仍在复位\n");
++	}
++
++	/*
++	 * 第 124 轮：MS7210 是贴了的（RK3188 左侧那颗 QFN-64，丝印 MS7210）。
++	 * 本机 Linux 下 i2c-2@0x2b 曾一直无应答，原厂 Android 读得到
++	 * (chip id a2/20/0a) —— 差距在“供电 / 复位 / 总线”三处之一。
++	 * 现在复位已由 enable-gpios 解决，这里仍保留重试：连读 5 次（每次隔 100ms），
++	 * 排除“刚上电还没就绪”。
++	 */
++	for (tries = 1; tries <= 5; tries++) {
 +		ret = ms7210_read(ms, MS7210_CHIPID0_REG, &id0);
 +		if (!ret)
 +			break;
-+		msleep(50);
++		msleep(100);
 +	}
 +	if (ret) {
 +		dev_err(dev, "ms7210: 读 CHIPID 失败(%d)，i2c-2@0x%02x 连续 %d 次无应答。按顺序查：\n"
-+			"  (1) 芯片供电：MS7210 旁去耦电容两端应有 3.3V(DVDD) 与 1.2V(DVDD12)\n"
-+			"  (2) 复位脚 RSTN 应为高电平，若被拉低芯片不响应 I2C\n"
++			"  (1) enable-gpios(GPIO3_B2) 是否拉高：cat /sys/kernel/debug/gpio | grep gpio-106\n"
++			"  (2) 芯片供电：MS7210 旁去耦电容两端应有 3.3V(DVDD) 与 1.2V(DVDD12)\n"
 +			"  (3) SDA/SCL 空闲应为 3.3V 上拉，若是 0V 说明总线没通/上拉没供电\n"
-+			"  (4) 原厂还控制一根 vga_ctl（VGA/HDMI 切换），本内核未驱动，可能同时管供电\n"
-+			"  (5) 若 i2c-2 全部地址都没有 ACK，说明芯片可能根本不在这条总线：\n"
-+			"      本版已把 i2c-3（GPIO3_B6/B7）打开，用 i2cdetect -y -r 3 再扫一遍\n"
++			"  (4) 若 i2c-2 全部地址都没有 ACK，说明芯片可能根本不在这条总线\n"
 +			, ret, i2c->addr, tries - 1);
 +		return ret;
 +	}
@@ -1618,7 +1652,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +MODULE_LICENSE("GPL");
 diff -ruN a/drivers/video/ms7210/ms7210.h b/drivers/video/ms7210/ms7210.h
 --- a/drivers/video/ms7210/ms7210.h	1970-01-01 07:30:00.000000000 +0730
-+++ b/drivers/video/ms7210/ms7210.h	2026-12-10 09:40:00.000000000 +0800
++++ b/drivers/video/ms7210/ms7210.h	2026-12-10 17:06:00.000000000 +0800
 @@ -0,0 +1,263 @@
 +/*
 + * MacroSilicon MS7210 HDMI transmitter driver
