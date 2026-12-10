@@ -1100,7 +1100,60 @@ jobs:
                 pass
         if not vals or vals[0] != 10:
             raise SystemExit("FAIL: enable-gpios 不是 GPIO3_B2(bit10)，实际 cell=%s" % (toks[1:],))
-        print("  OK: hdmi@2b=okay + 720p60（74.25MHz）时序 + enable-gpios(GPIO3_B2/bit10)")
+
+        # 第 131 轮：显示通路挂在 VOP1（LCDC1），引脚必须是上游 dtsi 的 lcdc1 分组、func 1
+        #   背景：129 轮"func 2 = LCDC0"是 GRF 整字写入无效导致的误判（130 轮证伪）；
+        #   厂商 rockchip-rk3188.h 里根本没有任何 LCDC0 引脚宏，GPIO2 那组 RGB 并口
+        #   在上游/厂商两边都归属 LCDC1（func 1）。这里按"分组存在 + 每根都 func1 +
+        #   vop1 引用 + vop0 不再挂 pinctrl"四条判据守卫。
+        def group_pins(name):
+            gb = node_named(src, name)
+            if gb is None:
+                raise SystemExit("FAIL: DTB 里找不到引脚组 %s（引脚没复用，VOP 发不出像素）" % name)
+            try:
+                vals = []
+                for c in re.findall(r'<([^>]*)>', gb):
+                    vals += [int(x, 0) for x in c.split()]
+            except ValueError:
+                raise SystemExit("FAIL: %s 里有非数值 cell（反编译格式异常）" % name)
+            if len(vals) % 4:
+                raise SystemExit("FAIL: %s 的 cell 数 %d 不是 4 的整数倍（bank/pin/func/phandle）"
+                                 % (name, len(vals)))
+            return [(vals[i], vals[i + 1], vals[i + 2]) for i in range(0, len(vals), 4)]
+
+        data = group_pins('lcdc1-rgb24')                    # GPIO2 A0..C7 → D0..D23
+        if len(data) != 24 or [p for (b, p, f) in data] != list(range(24)):
+            raise SystemExit("FAIL: lcdc1-rgb24 应覆盖 GPIO2 的 0..23 共 24 根，实际 %s"
+                             % ([p for (b, p, f) in data],))
+        sync = {}
+        for nm, pin in (('lcdc1-dclk', 24), ('lcdc1-den', 25),
+                        ('lcdc1-hsync', 26), ('lcdc1-vsync', 27)):
+            s = group_pins(nm)
+            if len(s) != 1 or s[0][1] != pin:
+                raise SystemExit("FAIL: %s 应恰好是 GPIO2 pin%d，实际 %s" % (nm, pin, s))
+            sync[nm] = s[0]
+        all_pins = data + list(sync.values())
+        if any(f != 1 for (b, p, f) in all_pins):
+            raise SystemExit("FAIL: lcdc1 组里出现非 func1 的脚：%s"
+                             % ([(p, f) for (b, p, f) in all_pins if f != 1],))
+        if sorted([p for (b, p, f) in all_pins]) != list(range(28)):
+            raise SystemExit("FAIL: lcdc1 五组拼起来应正好是 GPIO2 的 0..27 共 28 根")
+
+        v1 = node_named(src, 'vop@1010e000')
+        if v1 is None:
+            raise SystemExit("FAIL: DTB 里没有 vop@1010e000（LCDC1 没启用，RGB 并口无人驱动）")
+        if 'pinctrl-0' not in v1:
+            raise SystemExit("FAIL: vop@1010e000 缺 pinctrl-0（引脚组没挂上，引脚仍是 GPIO）")
+        if 'status = "okay"' not in v1:
+            raise SystemExit("FAIL: vop@1010e000 不是 okay")
+        ph = re.search(r'pinctrl-0\s*=\s*<([^>]*)>', v1)
+        if not ph or len(ph.group(1).split()) != 5:
+            raise SystemExit("FAIL: vop@1010e000 的 pinctrl-0 应引用 5 个组（rgb24+dclk+den+hsync+vsync）")
+        v0 = node_named(src, 'vop@1010c000')
+        if v0 is not None and 'pinctrl-0' in v0:
+            raise SystemExit("FAIL: vop@1010c000 不该再挂 pinctrl-0（129 轮的 func2 已作废）")
+        print("  OK: hdmi@2b=okay + 720p60（74.25MHz）时序 + enable-gpios(GPIO3_B2/bit10)"
+              " + 显示挂 vop1(LCDC1)、GPIO2 的 0..27 共 28 根 func1")
         PYEOF
 
         # 【第十轮·守卫】本机没有 SD/TF 卡槽：dts 里 &mmc0 必须是 disabled，
