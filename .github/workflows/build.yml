@@ -852,6 +852,23 @@ jobs:
         echo "  ✅ rootfs 不含 mdio-scan / phy_tune，链路与 IP 由 emac-netd.sh 负责"
 
         # ========================================================
+        # 【第 132 轮：journald 必须只写内存，否则启动会"静默卡死"】
+        # 现象：硬断电/panic 之后下一次启动停在 "Starting Grow File System on /"
+        #   之后完全静默，无任何内核报错（ttl-88 / b126 实测）。
+        # 根因：rootfs 里同时写了 10-volatile.conf(Storage=volatile) 和
+        #   99-size.conf(Storage=persistent)，systemd 按文件名字典序读 drop-in，
+        #   99- 在后把 volatile 覆盖掉了 → 日志落盘 → 断电留坏 journal →
+        #   下次启动 journald 收拾坏 journal。
+        # 守卫：任何 drop-in 里出现 Storage=persistent 即构建失败。
+        # ========================================================
+        if grep -rqsE "^Storage=persistent" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh"; then
+          echo "❌ journald 被设成 Storage=persistent（断电后会留坏 journal，下次启动静默卡死）"; exit 1
+        fi
+        grep -q "^Storage=volatile" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ rootfs 里没有 Storage=volatile（journald 会往 /var/log/journal 落盘）"; exit 1; }
+        echo "  ✅ journald 只写内存（Storage=volatile），断电不留坏 journal"
+
+        # ========================================================
         # 【第二十轮 RNG：给内核一份可信启动熵，修纯净启动静默卡死】
         #
         # 现象：纯 parameter.txt 启动（内核直接跑 /sbin/init）时，串口停在
