@@ -633,20 +633,51 @@
 	status = "disabled";
 };
 
-/* VOP0（0x1010c000）就是原厂日志里的 lcdc0 = 主显示，MS7210 的数据源；
- * VOP1 本板未接，保持关闭。
- * 注意：引脚复用不在这里写 —— lcdc0 的 24bit RGB 引脚由 loader 已在开机时
- * 复用到 LCDC 功能，内核不去抢；若日志里 timing_stable 一直 0，再补 pin 组。 */
-&vop0 { status = "okay"; };
-&vop1 { status = "disabled"; };
+/* ============================================================
+ * 第 131 轮：显示通路从 VOP0 改挂 VOP1（LCDC1）
+ * ============================================================
+ * 129/130 轮把 GPIO2 的 28 根脚整体切 func 1/2/3 去试 LCDC0，全部失败；
+ * 130 轮还发现"整字写 GRF 根本不生效"（GRF 是写掩码寄存器，高 16 位是掩码），
+ * 于是 129 轮"func 2 = LCDC0"的结论被推翻。
+ *
+ * 131 轮实机证据链：
+ *   1) clk_summary：dclk_lcdc0 = 74250000 且 enable_cnt=2；
+ *      /proc/interrupts 里 1010c000.vop 2 秒涨 21 次（≈60Hz）→ VOP0 确实在出帧；
+ *   2) 在这期间把 28 根脚分别切 func 1/2/3，MS7210 的 CTS_STABLE(0x051D) bit4
+ *      恒为 0、LR_FREQ_DET(0x0521)=0 → 芯片一个时钟沿都没收到；
+ *   3) 查厂商 3.10 rockchip-rk3188.h：**没有任何 LCDC0 的引脚宏**，只有 LCDC1_*；
+ *      且厂商 lcdc 驱动里 lcdc1 会自己 pinctrl_select_state(default)，
+ *      lcdc0 完全不做引脚复用（只写 GRF_IO_CON4 选 IO 电压域）。
+ *   ⇒ 这颗 SoC 上、GPIO2 那组 RGB 并口归属 **LCDC1**，LCDC0 在这组脚上没有复用功能。
+ *
+ * 上游 rk3188.dtsi 的分组正好给出官方映射（全部 func 1）：
+ *   lcdc1_rgb24 → GPIO2 A0..C7（D0..D23）
+ *   lcdc1_dclk  → GPIO2 D0 （pin24）
+ *   lcdc1_den   → GPIO2 D1 （pin25）
+ *   lcdc1_hsync → GPIO2 D2 （pin26）
+ *   lcdc1_vsync → GPIO2 D3 （pin27）
+ * 所以这里直接复用上游分组，不再自己造组；rockchip_drm_vop 本身不调 pinctrl，
+ * 引脚靠驱动核心 probe 前应用 "default" 态（和上一版同理）。
+ *
+ * VOP0 保留 okay 但不再挂 pinctrl（无 connector，不产生输出），
+ * 便于对比两条 dclk：dclk_lcdc1 应该出现 74.25MHz。 */
+&vop0 {
+	status = "okay";
+};
 
-&vop0_out {
+&vop1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&lcdc1_rgb24 &lcdc1_dclk &lcdc1_den &lcdc1_hsync &lcdc1_vsync>;
+	status = "okay";
+};
+
+&vop1_out {
 	hdmi_rgb_out: endpoint {
 		remote-endpoint = <&hdmi_panel_in>;
 	};
 };
 
-/* VOP0 的 RGB 并口没有"真实显示器"，用一个 panel-dpi 节点把固定时序告诉 KMS；
+/* VOP1 的 RGB 并口没有"真实显示器"，用一个 panel-dpi 节点把固定时序告诉 KMS；
  * 真正把 RGB 变成 HDMI 的是 MS7210（本机已贴）。原厂就是 720p60，照抄。 */
 / {
 	hdmi_panel: panel {
@@ -729,6 +760,14 @@
 	pmic { pmic_int: pmic-int { rockchip,pins = <0 RK_PB3 RK_FUNC_GPIO &pcfg_pull_up>; }; };
 	hym8563 { rtc_int: rtc-int { rockchip,pins = <0 RK_PB5 RK_FUNC_GPIO &pcfg_pull_up>; }; };
 	ir-receiver { ir_recv_pin: ir-recv-pin { rockchip,pins = <0 RK_PB2 RK_FUNC_GPIO &pcfg_pull_none>; }; };
+
+	/* 第 131 轮：这里原有的 lcdc0（func 2、28 根脚）分组已删除。
+	 * 原因：129 轮"func 2 = LCDC0"是 GRF 整字写入无效造成的误判（130 轮证伪），
+	 * 而 131 轮确认 GPIO2 的 RGB 并口在上游 dtsi 里归属 lcdc1（func 1），
+	 * 直接复用上游的 lcdc1_rgb24 / lcdc1_dclk / lcdc1_den / lcdc1_hsync /
+	 * lcdc1_vsync 五个分组即可，不再自己造组。
+	 * 恢复 GPIO 的方法（排查用）：把 &vop1 的 pinctrl-0 去掉，或在现场
+	 *   python3 mx2.py z   把 28 根脚回读并置 func 0。 */
 };
 
 /* ============================================================
