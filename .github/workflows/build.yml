@@ -1019,13 +1019,17 @@ jobs:
         # ========================================================
         # 【第 124 轮】HDMI 守卫：芯片就在板上，显示按原厂 720p60
         #   1) DTS：hdmi@2b 必须 okay，ms,pixel-clock 与 panel clock 都是 74.25MHz
-        #   2) 驱动：probe 必须是"连读 3 次 + 失败打印排查提示"，不许静默吞掉
+        #   2) 驱动：probe 必须是"连读 5 次 + 失败打印排查提示"，不许静默吞掉
+        # 【第 128 轮】新增：使能脚 GPIO3_B2 必须真的被驱动接管
+        #   DTS 要有 enable-gpios = <&gpio3 RK_PB2 ...>；驱动要有 gpiod 获取+拉高
         # ========================================================
         grep -q '读 CHIPID 失败' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 0003 补丁没打上：ms7210 probe 的排查提示缺失"; exit 1; }
-        grep -q 'vga_ctl' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 0003 补丁没打上：排查提示里应提到 vga_ctl"; exit 1; }
-        echo "  ✅ ms7210 驱动：probe 重试 3 次 + 带排查提示"
+        grep -q 'enable-gpios' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 0003 补丁没打上：驱动里没有 enable-gpios 处理"; exit 1; }
+        grep -q 'gpiod_set_value_cansleep' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 0003 补丁没打上：驱动没有真正拉高使能脚"; exit 1; }
+        echo "  ✅ ms7210 驱动：enable-gpios 拉高 + probe 重试 5 次 + 带排查提示"
         python3 - /tmp/chk-dtb.dts << 'PYEOF'
         import re, sys
         src = open(sys.argv[1], encoding='utf-8').read()
@@ -1081,7 +1085,12 @@ jobs:
             raise SystemExit("FAIL: panel-timing clock-frequency=%s，应为 74250000（720p60）" % cell(pt, 'clock-frequency'))
         if cell(pt, 'hactive') != 1280 or cell(pt, 'vactive') != 720:
             raise SystemExit("FAIL: panel-timing 分辨率 %sx%s，应为 1280x720" % (cell(pt, 'hactive'), cell(pt, 'vactive')))
-        print("  OK: hdmi@2b=okay + 720p60（74.25MHz）时序")
+        # 第 128 轮：使能脚必须在 DTS 里（GPIO3_B2 = bank3 bit10）
+        if 'enable-gpios' not in body:
+            raise SystemExit("FAIL: hdmi@2b 缺 enable-gpios（GPIO3_B2 不拉高，芯片一直在复位）")
+        if 'RK_PB2' not in body:
+            raise SystemExit("FAIL: enable-gpios 不是 RK_PB2（应为 GPIO3_B2 / gpio106）")
+        print("  OK: hdmi@2b=okay + 720p60（74.25MHz）时序 + enable-gpios(GPIO3_B2)")
         PYEOF
 
         # 【第十轮·守卫】本机没有 SD/TF 卡槽：dts 里 &mmc0 必须是 disabled，
