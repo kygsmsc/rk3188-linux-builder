@@ -251,13 +251,24 @@ chmod 1777 /tmp
 mkdir -p /etc/systemd/journald.conf.d /etc/tmpfiles.d
 cat > /etc/systemd/journald.conf.d/99-size.conf << 'JCONF'
 [Journal]
-Storage=persistent
+# 第 132 轮修正：这里原本写的是 Storage=persistent，会把上面
+# 10-volatile.conf 的 Storage=volatile 覆盖掉（systemd 按文件名字典序读
+# drop-in，99- 在 10- 之后）。后果是"日志只放内存"从第 99 轮起实际没生效，
+# journald 一直往 /var/log/journal 落盘；硬断电/panic 一次就留一份坏 journal，
+# 下次启动就要花时间收拾，表现成"卡在 Grow File System 之后完全静默"。
+# ttl-88（b126）里 journald 自己打的
+#   File /var/log/journal/.../system.journal corrupted or uncleanly shut down
+# 就是证据。下面的大小上限保留，Storage 统一改成 volatile。
+Storage=volatile
 # 第七十五轮：32M -> 16M。eMMC 只有 3.6G，日志没必要留 32M；
 # 排查网口那类问题 16M（约十几万行）足够，也少占 page cache。
 SystemMaxUse=16M
 SystemMaxFileSize=4M
 RuntimeMaxUse=8M
 JCONF
+# 第 132 轮：镜像里不要留 /var/log/journal。Storage=volatile 之后 journald
+# 根本不会读它，但留着只会白占 eMMC，还会误导下次排查（以为日志是持久的）。
+rm -rf /var/log/journal
 # /tmp 现在落在 eMMC 上（不再挂 tmpfs），加个温和回收：3 天没动过的清掉，
 # 避免装软件的残留越积越多（ttl-73 的 CWNAS 安装就撞过空间）。
 cat > /etc/tmpfiles.d/tmp-clean.conf << 'TCONF'
