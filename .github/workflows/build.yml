@@ -1110,12 +1110,18 @@ jobs:
             gb = node_named(src, name)
             if gb is None:
                 raise SystemExit("FAIL: DTB 里找不到引脚组 %s（引脚没复用，VOP 发不出像素）" % name)
+            # 只取 rockchip,pins 这一条属性：dtc 反编译会给被引用的节点补一行
+            # `phandle = <0x..>;`，若在整段 body 里收 <...> 会多算 1 个 cell
+            # （131 轮首版守卫就因为 24*4+1=97 误报失败）。
+            m = re.search(r'rockchip,pins\s*=\s*((?:<[^>]*>\s*,?\s*)+)', gb)
+            if not m:
+                raise SystemExit("FAIL: %s 里没有 rockchip,pins 属性" % name)
             try:
-                vals = []
-                for c in re.findall(r'<([^>]*)>', gb):
-                    vals += [int(x, 0) for x in c.split()]
+                vals = [int(x, 0)
+                        for c in re.findall(r'<([^>]*)>', m.group(1))
+                        for x in c.split()]
             except ValueError:
-                raise SystemExit("FAIL: %s 里有非数值 cell（反编译格式异常）" % name)
+                raise SystemExit("FAIL: %s 的 rockchip,pins 里有非数值 cell" % name)
             if len(vals) % 4:
                 raise SystemExit("FAIL: %s 的 cell 数 %d 不是 4 的整数倍（bank/pin/func/phandle）"
                                  % (name, len(vals)))
