@@ -700,15 +700,31 @@
  * 所以本轮把 GPIO2 的 func1 挂载去掉（留着没意义，还让 28 根脚一直悬空），
  * vop0 恢复成"没有 pinctrl"的干净形态，问题集中到：
  * LCDC0 到底有没有在扫帧（139 轮驱动侧用 /proc/interrupts 计数来判）。 */
+/* ============================================================
+ * 第 140 轮：反证 LCDC0 —— 139 轮实测 LCDC0 内部在出帧 63Hz、DMA 已武装，
+ * 芯片却连 PCLK 都没有。既然 LCDC0 专用焊盘这条路走到头了（PCLK 出不去），
+ * 那就把面板改挂 **LCDC1**，让 28 根 GPIO2 脚（func1=lcdc1）真正跑起来，
+ * 并且**先证明 LCDC1 在扫帧、脚上有翻转**，再去看芯片收没收到。
+ *
+ * 判据（140 轮驱动自动跑，30s 后）：
+ *   1) /proc/interrupts 里 1010e000.vop 的 1s 增量 —— 60 就说明 LCDC1 在扫帧；
+ *   2) GPIO2 EXT_PORT 连续采 2000 次，逐根统计翻转 —— 有翻转说明信号真到了脚；
+ *   3) 芯片 CTS/LR/HVDET/RD —— 有 PCLK 则 LR_FREQ_DET 不再为 0。
+ *   ⇒ 三项全绿就是"MS7210 在 GPIO2 上、由 LCDC1 喂"，屏幕会亮；
+ *     前两项绿而芯片全 0 ⇒ 28 根脚没通到芯片，只能上硬件测点。
+ *
+ * vop0 本轮 disabled（它那条路已经证明出不去），vop1 接管 console/fbcon。 */
 &vop0 {
-	status = "okay";
-};
-
-&vop1 {
 	status = "disabled";
 };
 
-&vop0_out {
+&vop1 {
+	status = "okay";
+	pinctrl-names = "default";
+	pinctrl-0 = <&lcdc1_rgb24 &lcdc1_dclk &lcdc1_den &lcdc1_hsync &lcdc1_vsync>;
+};
+
+&vop1_out {
 	hdmi_rgb_out: endpoint {
 		remote-endpoint = <&hdmi_panel_in>;
 	};
