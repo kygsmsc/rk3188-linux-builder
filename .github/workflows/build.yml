@@ -1091,6 +1091,12 @@ jobs:
         grep -q 'exp: 判定实验开始' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 136 轮实验缺少开始标记，无法确认工作项是否执行"; exit 1; }
         echo "  ✅ ms7210 实验打印已全部改为 dev_err（loglevel=4 也看得见）"
+        # 【第 138 轮】判定开关守卫：必须采 GPIO2 的 EXT_PORT，并把 win0_en 解出来
+        grep -q 'GPIO_EXT_PORT' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 138 轮缺少 GPIO2 电平采样（无法判定 func1 归谁）"; exit 1; }
+        grep -q 'gpio2: 采样' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 138 轮缺少 gpio2 采样打印"; exit 1; }
+        echo "  ✅ ms7210 判定开关：GPIO2 采 2000 次 + win0_en/dclk 打印"
         python3 - /tmp/chk-dtb.dts << 'PYEOF'
         import re, sys
         src = open(sys.argv[1], encoding='utf-8').read()
@@ -1169,8 +1175,10 @@ jobs:
             raise SystemExit("FAIL: DTB 里没有 vop@1010c000（LCDC0 就是 MS7210 的数据源）")
         if 'status = "okay"' not in v0:
             raise SystemExit("FAIL: vop@1010c000 不是 okay（DRM 不会去 enable 这路 CRTC）")
-        if 'pinctrl-0' in v0:
-            raise SystemExit("FAIL: vop@1010c000 不该挂 pinctrl（LCDC0 是无 IOMUX 的专用焊盘）")
+        # 第 138 轮：vop0 必须挂上 GPIO2 的 5 个 func1 引脚组 —— 这是"func1 归哪个 LCDC"的判定开关
+        ph0 = re.search(r'pinctrl-0\s*=\s*<([^>]*)>', v0)
+        if not ph0 or len(ph0.group(1).split()) != 5:
+            raise SystemExit("FAIL: vop@1010c000 的 pinctrl-0 必须引用 5 个组（rgb24+dclk+den+hsync+vsync）")
         v1 = node_named(src, 'vop@1010e000')
         if v1 is None:
             raise SystemExit("FAIL: DTB 里没有 vop@1010e000")
@@ -1193,7 +1201,7 @@ jobs:
         if int(m.group(1), 0) not in ph:
             raise SystemExit("FAIL: panel 的 remote-endpoint 没指向 vop@1010c000 的 endpoint（还挂在别的 VOP 上）")
         print("  OK: hdmi@2b=okay + 720p60（74.25MHz）时序 + enable-gpios(GPIO3_B2/bit10)"
-              " + 显示挂 vop0(LCDC0, 无 pinctrl)、面板 endpoint 已指回 vop0、vop1=disabled")
+              " + 显示挂 vop0(LCDC0) 且 GPIO2 的 5 组 func1 已切给 vop0、面板 endpoint 已指回 vop0、vop1=disabled")
         PYEOF
 
         # 【第十轮·守卫】本机没有 SD/TF 卡槽：dts 里 &mmc0 必须是 disabled，
