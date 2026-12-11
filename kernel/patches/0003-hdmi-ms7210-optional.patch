@@ -46,9 +46,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,1816 @@
+@@ -0,0 +1,1852 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -1578,6 +1579,9 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +#define VOP_VTOTAL_VS_END	0x74
 +#define VOP_VACT_ST_END		0x78
 +#define VOP_CFG_DONE		0x90
++#define RK3188_GPIO2_BASE	0x2003e000
++#define GPIO_EXT_PORT		0x50
++#define PIN_SAMPLES		2000
 +
 +static void ms7210_vop0_work(struct work_struct *work)
 +{
@@ -1623,8 +1627,9 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		unsigned int dsp0 = readl(vop + VOP_DSP_CTRL0);
 +		unsigned int dsp1 = readl(vop + VOP_DSP_CTRL1);
 +
-+		dev_err(dev, "vop0: SYS=0x%08x（standby=%d auto_gating=%d lut_en=%d）\n",
-+			sys, !!(sys & BIT(30)), !!(sys & BIT(31)), !!(sys & BIT(28)));
++		dev_err(dev, "vop0: SYS=0x%08x（standby=%d auto_gating=%d win0_en=%d win1_en=%d）dclk=%lu Hz\n",
++			sys, !!(sys & BIT(30)), !!(sys & BIT(31)), !!(sys & 1), !!(sys & 2),
++			clk_get_rate(dclk));
 +		dev_err(dev, "vop0: DSP0=0x%08x（out_mode=%u pin_pol=0x%x） DSP1=0x%08x（dsp_blank=%d data_blank=%d）\n",
 +			dsp0, dsp0 & 0xf, (dsp0 >> 4) & 0xf,
 +			dsp1, !!(dsp1 & BIT(24)), !!(dsp1 & BIT(25)));
@@ -1638,6 +1643,38 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		i2 = readl(vop + VOP_INT_STATUS);
 +		dev_err(dev, "vop0: INT_STATUS 0x%08x → 0x%08x（100ms）→ %s\n",
 +			i1, i2, (i1 != i2) ? "LCDC0 正在扫帧" : "LCDC0 没动");
++
++		/* 第 138 轮：把 GPIO2 那 28 根脚的实时电平采 2000 次，统计每根翻转了多少次。
++		 * func1 归 LCDC0 ⇒ 这里有同步/数据翻转；归 LCDC1（已 disabled）⇒ 一片死寂。 */
++		{
++			void __iomem *gpio = ioremap(RK3188_GPIO2_BASE, 0x100);
++			unsigned int flips[32], bit, n;
++			unsigned int last = 0, ext = 0, data_act = 0;
++
++			if (!gpio) {
++				dev_err(dev, "gpio2: ioremap 失败\n");
++			} else {
++				for (bit = 0; bit < 32; bit++)
++					flips[bit] = 0;
++				for (n = 0; n < PIN_SAMPLES; n++) {
++					unsigned int d;
++					ext = readl(gpio + GPIO_EXT_PORT);
++					if (n) {
++						d = ext ^ last;
++						for (bit = 0; bit < 32; bit++)
++							if (d & BIT(bit))
++								flips[bit]++;
++					}
++					last = ext;
++				}
++				for (bit = 0; bit < 24; bit++)
++					if (flips[bit])
++						data_act++;
++				dev_err(dev, "gpio2: 采样 %u 次 EXT 终值=0x%08x；翻转 pin24=%u pin25=%u pin26=%u pin27=%u；数据线 0..23 有翻转的根数=%u\n",
++					PIN_SAMPLES, ext, flips[24], flips[25], flips[26], flips[27], data_act);
++				iounmap(gpio);
++			}
++		}
 +
 +		/* 旁证：如果 DRM 都没清掉 dsp_blank，试一次强清 + cfg_done，看这个位到底可不可写 */
 +		if (dsp1 & BIT(24)) {
