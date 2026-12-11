@@ -1083,7 +1083,7 @@ jobs:
           || { echo "❌ 135 轮判定实验没打上（VOP0 基址缺失）"; exit 1; }
         grep -q 'schedule_delayed_work(&ms->vop0_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 135 轮判定实验没被调度（schedule vop0_work 缺失）"; exit 1; }
-        echo "  ✅ ms7210 判定实验：6s 后 pin24 焊盘回读 + 手动拉起 LCDC0 只出背景层"
+        echo "  ✅ ms7210 判定实验：9s 后读 DRM 配好的 VOP0 寄存器 + 芯片回读（pin24 焊盘已验证正常）"
         # 【第 136 轮】修 135 轮暴露的两个坑：① 时钟必须按 vop 节点索引取（全局名取不到，-ENOENT）；
         # ② 实验打印必须用 KERN_ERR（systemd 接手控制台后 loglevel=4，INFO 全被丢）。
         grep -q 'of_clk_get(np, 1)' drivers/video/ms7210/ms7210.c \
@@ -1162,65 +1162,38 @@ jobs:
         if not vals or vals[0] != 10:
             raise SystemExit("FAIL: enable-gpios 不是 GPIO3_B2(bit10)，实际 cell=%s" % (toks[1:],))
 
-        # 第 131 轮：显示通路挂在 VOP1（LCDC1），引脚必须是上游 dtsi 的 lcdc1 分组、func 1
-        #   背景：129 轮"func 2 = LCDC0"是 GRF 整字写入无效导致的误判（130 轮证伪）；
-        #   厂商 rockchip-rk3188.h 里根本没有任何 LCDC0 引脚宏，GPIO2 那组 RGB 并口
-        #   在上游/厂商两边都归属 LCDC1（func 1）。这里按"分组存在 + 每根都 func1 +
-        #   vop1 引用 + vop0 不再挂 pinctrl"四条判据守卫。
-        def group_pins(name):
-            gb = node_named(src, name)
-            if gb is None:
-                raise SystemExit("FAIL: DTB 里找不到引脚组 %s（引脚没复用，VOP 发不出像素）" % name)
-            # 只取 rockchip,pins 这一条属性：dtc 反编译会给被引用的节点补一行
-            # `phandle = <0x..>;`，若在整段 body 里收 <...> 会多算 1 个 cell
-            # （131 轮首版守卫就因为 24*4+1=97 误报失败）。
-            m = re.search(r'rockchip,pins\s*=\s*((?:<[^>]*>\s*,?\s*)+)', gb)
-            if not m:
-                raise SystemExit("FAIL: %s 里没有 rockchip,pins 属性" % name)
-            try:
-                vals = [int(x, 0)
-                        for c in re.findall(r'<([^>]*)>', m.group(1))
-                        for x in c.split()]
-            except ValueError:
-                raise SystemExit("FAIL: %s 的 rockchip,pins 里有非数值 cell" % name)
-            if len(vals) % 4:
-                raise SystemExit("FAIL: %s 的 cell 数 %d 不是 4 的整数倍（bank/pin/func/phandle）"
-                                 % (name, len(vals)))
-            return [(vals[i], vals[i + 1], vals[i + 2]) for i in range(0, len(vals), 4)]
-
-        data = group_pins('lcdc1-rgb24')                    # GPIO2 A0..C7 → D0..D23
-        if len(data) != 24 or [p for (b, p, f) in data] != list(range(24)):
-            raise SystemExit("FAIL: lcdc1-rgb24 应覆盖 GPIO2 的 0..23 共 24 根，实际 %s"
-                             % ([p for (b, p, f) in data],))
-        sync = {}
-        for nm, pin in (('lcdc1-dclk', 24), ('lcdc1-den', 25),
-                        ('lcdc1-hsync', 26), ('lcdc1-vsync', 27)):
-            s = group_pins(nm)
-            if len(s) != 1 or s[0][1] != pin:
-                raise SystemExit("FAIL: %s 应恰好是 GPIO2 pin%d，实际 %s" % (nm, pin, s))
-            sync[nm] = s[0]
-        all_pins = data + list(sync.values())
-        if any(f != 1 for (b, p, f) in all_pins):
-            raise SystemExit("FAIL: lcdc1 组里出现非 func1 的脚：%s"
-                             % ([(p, f) for (b, p, f) in all_pins if f != 1],))
-        if sorted([p for (b, p, f) in all_pins]) != list(range(28)):
-            raise SystemExit("FAIL: lcdc1 五组拼起来应正好是 GPIO2 的 0..27 共 28 根")
-
+        # 第 137 轮：显示通路回到 VOP0（LCDC0）。LCDC0 的 IO 是专用焊盘、没有 IOMUX，
+        # 所以 vop0 不该有任何 pinctrl；面板端点必须挂在 vop0 上，vop1 必须关闭。
+        v0 = node_named(src, 'vop@1010c000')
+        if v0 is None:
+            raise SystemExit("FAIL: DTB 里没有 vop@1010c000（LCDC0 就是 MS7210 的数据源）")
+        if 'status = "okay"' not in v0:
+            raise SystemExit("FAIL: vop@1010c000 不是 okay（DRM 不会去 enable 这路 CRTC）")
+        if 'pinctrl-0' in v0:
+            raise SystemExit("FAIL: vop@1010c000 不该挂 pinctrl（LCDC0 是无 IOMUX 的专用焊盘）")
         v1 = node_named(src, 'vop@1010e000')
         if v1 is None:
-            raise SystemExit("FAIL: DTB 里没有 vop@1010e000（LCDC1 没启用，RGB 并口无人驱动）")
-        if 'pinctrl-0' not in v1:
-            raise SystemExit("FAIL: vop@1010e000 缺 pinctrl-0（引脚组没挂上，引脚仍是 GPIO）")
-        if 'status = "okay"' not in v1:
-            raise SystemExit("FAIL: vop@1010e000 不是 okay")
-        ph = re.search(r'pinctrl-0\s*=\s*<([^>]*)>', v1)
-        if not ph or len(ph.group(1).split()) != 5:
-            raise SystemExit("FAIL: vop@1010e000 的 pinctrl-0 应引用 5 个组（rgb24+dclk+den+hsync+vsync）")
-        v0 = node_named(src, 'vop@1010c000')
-        if v0 is not None and 'pinctrl-0' in v0:
-            raise SystemExit("FAIL: vop@1010c000 不该再挂 pinctrl-0（129 轮的 func2 已作废）")
+            raise SystemExit("FAIL: DTB 里没有 vop@1010e000")
+        if 'status = "disabled"' not in v1:
+            raise SystemExit("FAIL: vop@1010e000 应为 disabled（LCDC1/GPIO2 那条路本轮放弃）")
+        if 'pinctrl-0' in v1:
+            raise SystemExit("FAIL: vop@1010e000 不该再挂 lcdc1 的 pinctrl（已放弃 GPIO2 并口）")
+
+        # 连线：panel 的 endpoint 必须指回 vop@1010c000 里的 endpoint（否则 KMS 两头连不上，
+        # 面板拿不到 CRTC，fbcon 根本不会上屏）
+        ph = set(int(x, 0) for x in re.findall(r'phandle\s*=\s*<([0-9a-fA-Fx]+)>', v0))
+        if not ph:
+            raise SystemExit("FAIL: vop@1010c000 里没有 phandle（说明没有任何 endpoint 引用它）")
+        pan = node_named(src, 'panel')
+        if pan is None:
+            raise SystemExit("FAIL: DTB 里没有 panel 节点")
+        m = re.search(r'remote-endpoint\s*=\s*<([0-9a-fA-Fx]+)>', pan)
+        if not m:
+            raise SystemExit("FAIL: panel 缺 remote-endpoint（面板没接到 VOP 上）")
+        if int(m.group(1), 0) not in ph:
+            raise SystemExit("FAIL: panel 的 remote-endpoint 没指向 vop@1010c000 的 endpoint（还挂在别的 VOP 上）")
         print("  OK: hdmi@2b=okay + 720p60（74.25MHz）时序 + enable-gpios(GPIO3_B2/bit10)"
-              " + 显示挂 vop1(LCDC1)、GPIO2 的 0..27 共 28 根 func1")
+              " + 显示挂 vop0(LCDC0, 无 pinctrl)、面板 endpoint 已指回 vop0、vop1=disabled")
         PYEOF
 
         # 【第十轮·守卫】本机没有 SD/TF 卡槽：dts 里 &mmc0 必须是 disabled，
