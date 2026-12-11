@@ -1083,7 +1083,7 @@ jobs:
           || { echo "❌ 判定实验没打上（VOP1 基址缺失）"; exit 1; }
         grep -q 'schedule_delayed_work(&ms->vop1_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 判定实验没被调度（schedule vop1_work 缺失）"; exit 1; }
-        echo "  ✅ ms7210 判定实验：30s 后数 LCDC0 中断 + 让芯片自报输入时序/输入时钟（驱动里带开始标记）"
+        echo "  ✅ ms7210 判定实验：30s 后哨兵测"时序寄存器真伪" + 让芯片读显示器 EDID + dump TX 状态"
         # 【第 136 轮】修 135 轮暴露的两个坑：① 时钟必须按 vop 节点索引取（全局名取不到，-ENOENT）；
         # ② 实验打印必须用 KERN_ERR（systemd 接手控制台后 loglevel=4，INFO 全被丢）。
         grep -q 'of_clk_get(np, 1)' drivers/video/ms7210/ms7210.c \
@@ -1097,12 +1097,14 @@ jobs:
           || { echo "❌ 142 轮缺少中断计数函数"; exit 1; }
         grep -q '1010c000.vop' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 142 轮没读 LCDC0 的中断计数"; exit 1; }
-        grep -q 'chip: 输入时序 HT=' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 142 轮没有让芯片汇报输入时序（HT/VT）"; exit 1; }
-        grep -q 'chip: 输入时钟 FREQ' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 142 轮没有读芯片的频率计（输入时钟）"; exit 1; }
-        grep -q 'exp: 142 判定开始' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 142 轮缺少开始标记（exp: 142 判定开始）"; exit 1; }
+        grep -q 'seq: ⇒' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 143 轮没有做「时序寄存器是配置还是实测」的哨兵测试"; exit 1; }
+        grep -q 'ddc: 读 0x50' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 143 轮没有让芯片去读显示器 EDID"; exit 1; }
+        grep -q 'SHELL: STATUS=' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 143 轮没有 dump TX 侧状态"; exit 1; }
+        grep -q 'exp: 143 判定开始' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 143 轮缺少开始标记（exp: 143 判定开始）"; exit 1; }
         grep -q 'msecs_to_jiffies(30000)' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 142 轮实验没延到 30s"; exit 1; }
         echo "  ✅ ms7210 输入端判定：LCDC0 中断计数 + 芯片自报 HT/VT/HVDET/FREQ"
