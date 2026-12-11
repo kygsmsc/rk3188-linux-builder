@@ -661,17 +661,37 @@
  *
  * VOP0 保留 okay 但不再挂 pinctrl（无 connector，不产生输出），
  * 便于对比两条 dclk：dclk_lcdc1 应该出现 74.25MHz。 */
+/* ============================================================
+ * 第 137 轮：显示通路回到 VOP0（LCDC0），交给 DRM 正常上屏
+ * ============================================================
+ * 135/136 轮内核侧实验的硬结论：
+ *   1) pin24(GPIO2_D0/DCLK) 焊盘完全正常：写 0 回读 0/20、写 1 回读 20/20、
+ *      翻转 400 次回读跟随 400 次 ⇒ 之前"DCLK 恒高"不是焊盘驱动能力问题；
+ *   2) GRF 写掩码通路有效（IOMUX2D 从 0x55 → 0x54 → 0x55，回读一致）；
+ *   3) LCDC0 的时钟按节点索引能取到（aclk=132M/hclk=148.5M，dclk 设到 74.25M 成功），
+ *      四个时序寄存器写进去回读完全一致；
+ *   4) 但手写的 DSP_CTRL1 写 0 后回读仍是 0x01000000（dsp_blank_en=1，TRM 22.4.2
+ *      bit24 明确是 RW、复位值 1），INT_STATUS 两次采样都是 0 ⇒ LCDC0 的 DSP 没跑起来。
+ *      手写这条路缺了复位、cfg_done、standby 顺序等一整套，不再手工拼。
+ *
+ * 所以本轮把面板端点挂回 **&vop0_out**，让 rockchip_drm_vop 自己走
+ * vop_bind → vop_enable（ahb/dclk 复位、gate、dsp_blank=0、cfg_done）→
+ * vop_crtc_atomic_enable（写时序、standby=0）的完整流程 —— 这才是"用 dtb + 驱动"。
+ *
+ * LCDC0 的 IO 是专用焊盘（TRM 22.5.1：IO_LCDC0_DCLK/DEN/HSYNC/VSYNC/DATA，
+ * 球位 D2/D3/... ），**没有 IOMUX**，所以 vop0 不需要任何 pinctrl。
+ * GPIO2 那 28 根（LCDC1）本轮整体放弃：它上面测出的时序再漂亮，屏幕上也没有反应，
+ * 大概率通到 VGA 侧（原厂 vga_ctl 那条路）。
+ * ============================================================ */
 &vop0 {
 	status = "okay";
 };
 
 &vop1 {
-	pinctrl-names = "default";
-	pinctrl-0 = <&lcdc1_rgb24 &lcdc1_dclk &lcdc1_den &lcdc1_hsync &lcdc1_vsync>;
-	status = "okay";
+	status = "disabled";
 };
 
-&vop1_out {
+&vop0_out {
 	hdmi_rgb_out: endpoint {
 		remote-endpoint = <&hdmi_panel_in>;
 	};
