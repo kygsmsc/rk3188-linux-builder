@@ -47,9 +47,11 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,1852 @@
+@@ -0,0 +1,1899 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -77,6 +79,8 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +#include <linux/io.h>	/* 第 133 轮临时诊断：ioremap/readl 读 GRF 引脚复用，用完即删 */
 +#include <linux/clk.h>	/* 第 136 轮临时实验：按 vop 节点索引取 aclk/dclk/hclk */
 +#include <linux/of.h>		/* 第 136 轮：of_find_node_by_path / of_clk_get */
++#include <linux/fs.h>		/* 第 139 轮：filp_open/kernel_read 读 /proc/interrupts */
++#include <linux/string.h>
 +
 +#include "ms7210.h"
 +
@@ -289,7 +293,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +
 +	struct delayed_work bringup_work;
 +	struct delayed_work diag_work;	/* 第 133 轮：开机自检打印，用完即删 */
-+	struct delayed_work vop0_work;	/* 第 137 轮：读 DRM 配好的 VOP0 状态并让芯片回读，用完即删 */
++	struct delayed_work vop0_work;	/* 第 139 轮：30s 后用中断计数判扫帧 + kick，用完即删 */
 +};
 +
 +static const struct regmap_config ms7210_regmap_config = {
@@ -1550,38 +1554,95 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +}
 +
 +/* ============================================================
-+ * 第 137 轮：不再手写 VOP0，改成"读 DRM 配好之后的 VOP0 状态 + 芯片回读"
++ * 第 139 轮：判定"LCDC0 到底有没有在扫帧"
 + * ------------------------------------------------------------
-+ * 136 轮硬结论：
-+ *   - pin24 焊盘正常（写0→0/20，写1→20/20，翻转 400 次回读变化 400 次）
-+ *     ⇒ "DCLK 恒高"不是 pad 驱动能力问题，前期推断作废；
-+ *   - of_clk_get 按 vop 节点索引能取到 aclk/dclk/hclk，dclk 设 74250000 成功；
-+ *   - 四个时序寄存器写进去回读完全一致（总线通、写入落地）；
-+ *   - 但手写 DSP_CTRL1=0 后回读仍是 0x01000000（dsp_blank_en=1），
-+ *     INT_STATUS 两次都是 0 ⇒ 手工拼的这条 LCDC0 路径缺了复位/cfg_done/standby 顺序，
-+ *     不再手工拼，改由 DRM 走正规流程（DTS 把面板端点挂回 &vop0_out）。
++ * 138 轮实机（ttl-93）+ 用户现场读数（/proc/interrupts、clk_summary）：
++ *   - GPIO2 28 根脚全切到 func1，但一根都不翻转 ⇒ func1 归 LCDC1（disabled），
++ *     MS7210 的 28 根 RGB 不在 GPIO2 上；LCDC0 走自己的专用焊盘（TRM 无 IOMUX）；
++ *   - VOP0 寄存器全对：win0_en=1、dsp_blank=0、standby=0、720p60 时序、dclk 74.25MHz；
++ *   - clk_summary：aclk/hclk/dclk_lcdc0 全 enable_cnt>0、rate 132M/148.5M/74.25M；
++ *   - 但 1010c000.vop 的中断计数冻在 553 不动（≈6.8s 建面到 16.0s 之间的帧数）。
++ *   ⇒ 时钟开着、寄存器对，"帧"却不再产生；芯片收不到 PCLK 只是这件事的后果。
 + *
-+ * 本轮这段工作只做三件事（全部 dev_err，loglevel=4 也看得见）：
-+ *   ① 读 VOP0 的 SYS/DSP0/DSP1/CFG_DONE/四个时序寄存器，把 standby、dsp_blank、
-+ *      out_mode 逐位解出来 → 判断 DRM 到底有没有把这路 CRTC 打开；
-+ *   ② INT_STATUS 前后两次采样 → 有没有真的在扫帧；
-+ *   ③ 让芯片重新判一次（CTS/LR/HVDET_RD）→ 芯片到底收没收到。
-+ * 顺带保留一次"若 dsp_blank 仍为 1 就试强清 + cfg_done"的旁证。
-+ * 跑完即删。
++ * 本轮只回答一个问题：LCDC0 是从来没扫过，还是扫了一段之后停了？
++ *   ① 30s 读一次 vop 中断计数，1s 后再读，差值 = 每秒帧数（60 ⇒ 在扫帧）；
++ *   ② 差值为 0 时手工 kick 一次：
++ *        standby=1 → cfg_done → 50ms → standby=0 → cfg_done → 300ms
++ *      再读差值；kick 之后开始涨 ⇒ 缺的就是"重新起转"，那就把它固化下来；
++ *   ③ 最后让芯片判一次（CTS / LR / HVDET_RD）。
++ * 全部 dev_err（systemd 接手控制台后 loglevel=4，KERN_INFO 会被丢）。跑完即删。
 + * ============================================================ */
 +#define RK3188_VOP0_BASE	0x1010c000
 +#define VOP_SYS_CTRL		0x00
 +#define VOP_DSP_CTRL0		0x04
 +#define VOP_DSP_CTRL1		0x08
 +#define VOP_INT_STATUS		0x10
++#define VOP_WIN0_YRGB_MST0	0x20
++#define VOP_WIN_VIR		0x30
++#define VOP_WIN0_ACT_INFO	0x34
++#define VOP_WIN0_DSP_INFO	0x38
 +#define VOP_HTOTAL_HS_END	0x6c
 +#define VOP_HACT_ST_END		0x70
 +#define VOP_VTOTAL_VS_END	0x74
 +#define VOP_VACT_ST_END		0x78
 +#define VOP_CFG_DONE		0x90
-+#define RK3188_GPIO2_BASE	0x2003e000
-+#define GPIO_EXT_PORT		0x50
-+#define PIN_SAMPLES		2000
++
++/* 从 /proc/interrupts 里把含 "1010c000.vop" 那一行各 CPU 的计数加起来。
++ * 只用 file I/O，不碰硬件；返回 >=0 是计数，<0 是读不到。 */
++static long ms7210_vop_irq_count(void)
++{
++	struct file *f;
++	loff_t pos = 0;
++	char *buf, *p;
++	long sum = 0;
++	ssize_t n;
++
++	buf = kmalloc(8192, GFP_KERNEL);
++	if (!buf)
++		return -1;
++
++	f = filp_open("/proc/interrupts", O_RDONLY, 0);
++	if (IS_ERR(f)) {
++		kfree(buf);
++		return -2;
++	}
++	n = kernel_read(f, buf, 8191, &pos);
++	filp_close(f, NULL);
++	if (n <= 0) {
++		kfree(buf);
++		return -3;
++	}
++	buf[n] = '\0';
++
++	p = strstr(buf, "1010c000.vop");
++	if (!p) {
++		kfree(buf);
++		return -4;
++	}
++	while (p > buf && p[-1] != '\n')	/* 回到行首 */
++		p--;
++	p = strchr(p, ':');
++	if (!p) {
++		kfree(buf);
++		return -5;
++	}
++	p++;
++	while (*p && *p != '\n') {
++		if (*p >= '0' && *p <= '9') {
++			long v = 0;
++
++			while (*p >= '0' && *p <= '9')
++				v = v * 10 + (*p++ - '0');
++			sum += v;
++		} else if (*p == ' ' || *p == '\t') {
++			p++;
++		} else {
++			break;	/* 到 IRQ 类型列（GIC-0）就停 */
++		}
++	}
++	kfree(buf);
++	return sum;
++}
 +
 +static void ms7210_vop0_work(struct work_struct *work)
 +{
@@ -1591,9 +1652,11 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	struct device_node *np;
 +	struct clk *aclk, *dclk, *hclk;
 +	void __iomem *vop;
-+	unsigned int i1, i2, cts = 0, lr = 0, hvdet = 0, rd0 = 0, rd1 = 0, rd2 = 0;
++	unsigned int sys, dsp0, dsp1, ist, ist2;
++	unsigned int cts = 0, lr = 0, hvdet = 0, rd0 = 0, rd1 = 0, rd2 = 0;
++	long c0, c1, c2, c3;
 +
-+	dev_err(dev, "exp: 判定实验开始（看到这行说明工作项真的跑了）\n");
++	dev_err(dev, "exp: 扫帧判定开始（30s，systemd 已起完）\n");
 +
 +	np = of_find_node_by_path("/vop@1010c000");
 +	if (!np) {
@@ -1622,72 +1685,57 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		goto out_put;
 +	}
 +
-+	{
-+		unsigned int sys = readl(vop + VOP_SYS_CTRL);
-+		unsigned int dsp0 = readl(vop + VOP_DSP_CTRL0);
-+		unsigned int dsp1 = readl(vop + VOP_DSP_CTRL1);
++	sys = readl(vop + VOP_SYS_CTRL);
++	dsp0 = readl(vop + VOP_DSP_CTRL0);
++	dsp1 = readl(vop + VOP_DSP_CTRL1);
 +
-+		dev_err(dev, "vop0: SYS=0x%08x（standby=%d auto_gating=%d win0_en=%d win1_en=%d）dclk=%lu Hz\n",
-+			sys, !!(sys & BIT(30)), !!(sys & BIT(31)), !!(sys & 1), !!(sys & 2),
-+			clk_get_rate(dclk));
-+		dev_err(dev, "vop0: DSP0=0x%08x（out_mode=%u pin_pol=0x%x） DSP1=0x%08x（dsp_blank=%d data_blank=%d）\n",
-+			dsp0, dsp0 & 0xf, (dsp0 >> 4) & 0xf,
-+			dsp1, !!(dsp1 & BIT(24)), !!(dsp1 & BIT(25)));
-+		dev_err(dev, "vop0: 时序 HT=0x%08x HA=0x%08x VT=0x%08x VA=0x%08x CFG_DONE=0x%08x\n",
-+			readl(vop + VOP_HTOTAL_HS_END), readl(vop + VOP_HACT_ST_END),
-+			readl(vop + VOP_VTOTAL_VS_END), readl(vop + VOP_VACT_ST_END),
-+			readl(vop + VOP_CFG_DONE));
++	dev_err(dev, "vop0: SYS=0x%08x（standby=%d win0_en=%d win1_en=%d）dclk=%lu Hz\n",
++		sys, !!(sys & BIT(30)), !!(sys & 1), !!(sys & 2),
++		clk_get_rate(dclk));
++	dev_err(dev, "vop0: DSP0=0x%08x（out_mode=%u pin_pol=0x%x） DSP1=0x%08x（dsp_blank=%d data_blank=%d）\n",
++		dsp0, dsp0 & 0xf, (dsp0 >> 4) & 0xf,
++		dsp1, !!(dsp1 & BIT(24)), !!(dsp1 & BIT(25)));
++	dev_err(dev, "vop0: 时序 HT=0x%08x HA=0x%08x VT=0x%08x VA=0x%08x\n",
++		readl(vop + VOP_HTOTAL_HS_END), readl(vop + VOP_HACT_ST_END),
++		readl(vop + VOP_VTOTAL_VS_END), readl(vop + VOP_VACT_ST_END));
++	dev_err(dev, "vop0: win0 取数地址=0x%08x 行宽=0x%08x ACT信息=0x%08x DSP信息=0x%08x\n",
++		readl(vop + VOP_WIN0_YRGB_MST0), readl(vop + VOP_WIN_VIR),
++		readl(vop + VOP_WIN0_ACT_INFO), readl(vop + VOP_WIN0_DSP_INFO));
 +
-+		i1 = readl(vop + VOP_INT_STATUS);
-+		msleep(100);
-+		i2 = readl(vop + VOP_INT_STATUS);
-+		dev_err(dev, "vop0: INT_STATUS 0x%08x → 0x%08x（100ms）→ %s\n",
-+			i1, i2, (i1 != i2) ? "LCDC0 正在扫帧" : "LCDC0 没动");
++	ist = readl(vop + VOP_INT_STATUS);
++	dev_err(dev, "vop0: INT_STATUS=0x%08x（status=0x%x fs_en=%d lineflag_en=%d line_flag_num=0x%x）\n",
++		ist, ist & 0xf, !!(ist & BIT(5)), !!(ist & BIT(6)), (ist >> 12) & 0xfff);
 +
-+		/* 第 138 轮：把 GPIO2 那 28 根脚的实时电平采 2000 次，统计每根翻转了多少次。
-+		 * func1 归 LCDC0 ⇒ 这里有同步/数据翻转；归 LCDC1（已 disabled）⇒ 一片死寂。 */
-+		{
-+			void __iomem *gpio = ioremap(RK3188_GPIO2_BASE, 0x100);
-+			unsigned int flips[32], bit, n;
-+			unsigned int last = 0, ext = 0, data_act = 0;
++	/* ① 1 秒内的中断增量 = 帧率 */
++	c0 = ms7210_vop_irq_count();
++	msleep(1000);
++	c1 = ms7210_vop_irq_count();
++	dev_err(dev, "vop0: vop 中断计数 %ld → %ld（1s 增量 %ld）→ %s\n",
++		c0, c1, (c0 >= 0 && c1 >= 0) ? c1 - c0 : -1L,
++		(c0 >= 0 && c1 > c0) ? "LCDC0 在扫帧" : "LCDC0 没在扫帧");
 +
-+			if (!gpio) {
-+				dev_err(dev, "gpio2: ioremap 失败\n");
-+			} else {
-+				for (bit = 0; bit < 32; bit++)
-+					flips[bit] = 0;
-+				for (n = 0; n < PIN_SAMPLES; n++) {
-+					unsigned int d;
-+					ext = readl(gpio + GPIO_EXT_PORT);
-+					if (n) {
-+						d = ext ^ last;
-+						for (bit = 0; bit < 32; bit++)
-+							if (d & BIT(bit))
-+								flips[bit]++;
-+					}
-+					last = ext;
-+				}
-+				for (bit = 0; bit < 24; bit++)
-+					if (flips[bit])
-+						data_act++;
-+				dev_err(dev, "gpio2: 采样 %u 次 EXT 终值=0x%08x；翻转 pin24=%u pin25=%u pin26=%u pin27=%u；数据线 0..23 有翻转的根数=%u\n",
-+					PIN_SAMPLES, ext, flips[24], flips[25], flips[26], flips[27], data_act);
-+				iounmap(gpio);
-+			}
-+		}
++	/* ② 没在扫帧就手工 kick 一次 */
++	if (c0 >= 0 && c1 <= c0) {
++		writel(sys | BIT(30), vop + VOP_SYS_CTRL);	/* 进 standby */
++		writel(1, vop + VOP_CFG_DONE);
++		msleep(50);
++		writel(sys & ~BIT(30), vop + VOP_SYS_CTRL);	/* 出 standby */
++		writel(1, vop + VOP_CFG_DONE);
++		msleep(300);
 +
-+		/* 旁证：如果 DRM 都没清掉 dsp_blank，试一次强清 + cfg_done，看这个位到底可不可写 */
-+		if (dsp1 & BIT(24)) {
-+			writel(dsp1 & ~BIT(24), vop + VOP_DSP_CTRL1);
-+			writel(1, vop + VOP_CFG_DONE);
-+			dev_err(dev, "vop0: 试强清 dsp_blank 后回读 DSP1=0x%08x\n",
-+				readl(vop + VOP_DSP_CTRL1));
-+		}
++		ist2 = readl(vop + VOP_INT_STATUS);
++		c2 = ms7210_vop_irq_count();
++		msleep(1000);
++		c3 = ms7210_vop_irq_count();
++		dev_err(dev, "vop0: kick 后 SYS=0x%08x INT_STATUS=0x%08x；计数 %ld → %ld（1s 增量 %ld）→ %s\n",
++			readl(vop + VOP_SYS_CTRL), ist2, c2, c3,
++			(c2 >= 0 && c3 >= 0) ? c3 - c2 : -1L,
++			(c2 >= 0 && c3 > c2) ? "kick 有效：LCDC0 重新起转" : "kick 无效：LCDC0 仍然不动");
 +	}
 +
 +	iounmap(vop);
 +
-+	/* ---------- 让芯片判一次：它到底收到没有 ---------- */
++	/* ---------- ③ 让芯片判一次：它到底收到没有 ---------- */
 +	ms7210_program(ms);
 +	msleep(300);
 +
@@ -1853,10 +1901,11 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	INIT_DELAYED_WORK(&ms->diag_work, ms7210_diag_work);
 +	schedule_delayed_work(&ms->diag_work, msecs_to_jiffies(1200));
 +
-+	/* 第 137 轮临时判定实验：9 秒后（fbcon 已在 6.8s 完成 modeset）
-+	 * 读 DRM 配好的 VOP0 状态 + 芯片回读，判断 LCDC0 是否真在出帧。用完即删。 */
++	/* 第 139 轮临时判定实验：30 秒后（开机那阵抖动全部过去，systemd 已起完）
++	 * 用 /proc/interrupts 的 vop 计数增量判断 LCDC0 有没有在扫帧，必要时 kick 一次。
++	 * 用完即删。 */
 +	INIT_DELAYED_WORK(&ms->vop0_work, ms7210_vop0_work);
-+	schedule_delayed_work(&ms->vop0_work, msecs_to_jiffies(9000));
++	schedule_delayed_work(&ms->vop0_work, msecs_to_jiffies(30000));
 +
 +	dev_info(dev, "MS7210 configured (24bit RGB / HSVSDE / SDR)\n");
 +	return 0;

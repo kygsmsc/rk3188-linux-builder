@@ -683,25 +683,24 @@
  * GPIO2 那 28 根（LCDC1）本轮整体放弃：它上面测出的时序再漂亮，屏幕上也没有反应，
  * 大概率通到 VGA 侧（原厂 vga_ctl 那条路）。
  * ============================================================ */
-/* 第 138 轮：给 vop0 也挂上 GPIO2 那 28 根脚的 func1
+/* 第 139 轮：vop0 不挂任何 pinctrl（138 轮的判定开关已经给出答案）
  * -----------------------------------------------------------
- * 目的只有一个：判定 func1 到底归哪个 LCDC。
- *   137 轮实机已确认 VOP0 真的在跑（SYS=0x1 → win0_en=1、standby=0，
- *   DSP1 的 dsp_blank=0、四个时序寄存器与 720p60 完全一致、fb0 已建立、
- *   控制台已切到 160x45），但 MS7210 仍然 HVDET/RD=0、LR_FREQ_DET=0。
- *   ⇒ LCDC0 的"专用焊盘"这条路上没有信号到芯片。
- *   而 134 轮量到 GPIO2 上有漂亮的 720p60 同步（HS/VS/DE 在翻），只有 DCLK
- *   读数是常数——那其实是 74.25MHz 被 GPIO 采样混叠的结果（136 轮换一次开机
- *   就变成 0，说明它在动）。
- * 所以本轮把 GPIO2 的 28 根脚切回 func1，但让 **VOP0** 来驱动：
- *   - 若 func1 归 LCDC0，屏幕应当亮起来，且 GPIO2 上会重新出现同步翻转；
- *   - 若 func1 归 LCDC1（已 disabled），这 28 根脚会变成"没人驱动"，
- *     GPIO2 上测不到任何翻转 —— 那就说明 LCDC0 走的是另一组专用脚，
- *     芯片没接在那组脚上，问题回到硬件接线。
- * 这一个开关能把两种可能一次性分开，不用再猜。 */
+ * 138 轮实机（ttl-93）：
+ *   1) DTS 生效了 —— 自检打印的 GPIO2 mux 从 137 轮的 00000000 变成 00005555
+ *      5555 5555 0055，28 根脚确实切到了 func1；
+ *   2) 但 GPIO2 一根都不翻转（EXT 终值 0x7c000000，pin24..27 翻转 0 次，
+ *      数据线 0..23 有翻转的根数 0）⇒ func1 这一档在 LCDC1 上，而 LCDC1 是
+ *      disabled，所以这 28 根脚等于悬空；
+ *   3) 旁证：厂商 pinctrl 表里 GPIO2_A0..C7 / D0..D3 的 func1 名字就是
+ *      lcdc1_data0..23 / lcdc1_dclk / lcdc1_den / lcdc1_hsync / lcdc1_vsync；
+ *      TRM 引脚表里 LCDC0 是**专用焊盘**（LCDC0_DCLK 球位 D2、DEN D3、
+ *      HSYNC A1、VSYNC B1、DATA D1/E1..），IOMUX 一栏写 N/A。
+ *   ⇒ func1 ≠ LCDC0 这条已经排除；MS7210 的 28 根 RGB 只能来自 LCDC0 的专用焊盘。
+ *
+ * 所以本轮把 GPIO2 的 func1 挂载去掉（留着没意义，还让 28 根脚一直悬空），
+ * vop0 恢复成"没有 pinctrl"的干净形态，问题集中到：
+ * LCDC0 到底有没有在扫帧（139 轮驱动侧用 /proc/interrupts 计数来判）。 */
 &vop0 {
-	pinctrl-names = "default";
-	pinctrl-0 = <&lcdc1_rgb24 &lcdc1_dclk &lcdc1_den &lcdc1_hsync &lcdc1_vsync>;
 	status = "okay";
 };
 
