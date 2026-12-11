@@ -221,16 +221,26 @@ ln -sf "/usr/share/zoneinfo/$TIMEZONE" /etc/localtime
 echo "$TIMEZONE" > /etc/timezone
 dpkg-reconfigure -f noninteractive tzdata >/dev/null 2>&1 || true
 
-# ---- 修改点 C：刷机后自动把根文件系统扩满 eMMC（第二十一轮）----
+# ---- 修改点 C：刷机后扩满 eMMC（第 133 轮改成"手动"）----
 # 现象：rootfs.img 是按 rootfs_size=1G 造的，刷进去后 df -h 只有 974M，
 #   eMMC 剩下的 2.5G 用不上——因为分区是 blkdevparts 的 "-@24M(rootfs)"
 #   （一直延伸到盘尾），但文件系统只有 1G。
-# 原值（保留备查）：
-# LABEL=rootfs     /              ext4       defaults,noatime,errors=remount-ro 0     1
-# 改动：给根分区加 x-systemd.growfs，systemd 挂载时会自动把 ext4 扩到分区大小
-#   （systemd-growfs 用 EXT4_IOC_RESIZE_FS 在线扩，不需要 resize2fs 二进制）。
+#
+# 第 21~132 轮的做法是给根分区加 x-systemd.growfs，让 systemd 在挂载点扩。
+# 第 133 轮把它从启动关键路径上摘掉，原因是实机出现的硬冻结：
+#   开机 9.5s 起 systemd 同时启动
+#     systemd-growfs@-.service（在线 EXT4_IOC_RESIZE_FS 大写入 eMMC）
+#     systemd-journal-flush.service（把运行日志刷到盘）
+#     systemd-sysusers.service（扫 /usr/lib/sysusers.d 建用户）
+#   三者抢同一块 eMMC，然后整机在 9.8s 完全静默，ping 不通，
+#   等满 5 分钟连 hung-task（120s）和 softlockup（22s）探针都打不出任何栈
+#   —— 这不是"任务堵在 I/O 上"（那会打 D 状态栈），而是更底层的冻结。
+# 隔离实验：先把这次大写入挪出启动路径，看能否正常进系统。
+#   · 能进 login  → 卡死就出在"扩盘 + 并发写 eMMC"这一步，之后改用延后执行；
+#   · 照样卡死    → 与扩盘无关，另行定位（内核已加了开机显示自检打印）。
+# 空间不会丢：进系统后手动跑一次 /usr/local/sbin/grow-rootfs.sh 即可扩满。
 cat > /etc/fstab << 'FSTAB'
-LABEL=rootfs     /              ext4       defaults,noatime,errors=remount-ro,x-systemd.growfs 0     1
+LABEL=rootfs     /              ext4       defaults,noatime,errors=remount-ro 0     1
 proc             /proc          proc       defaults                          0     0
 sysfs            /sys           sysfs      defaults                          0     0
 devtmpfs         /dev           devtmpfs   mode=0755,nosuid                  0     0
@@ -240,9 +250,34 @@ devtmpfs         /dev           devtmpfs   mode=0755,nosuid                  0  
 tmpfs            /dev/shm       tmpfs      defaults,size=64M,nosuid,nodev    0     0
 # /tmp 曾经挂 size=64M 的 tmpfs（最早为了构建期省内存），结果装机后任何安装器都会撞
 # "No space left on device"：curl|bash 类脚本把安装包和解压内容全放 /tmp，64M 秒满。
-# 1GB 内存的机器上 tmpfs 还会吃 RAM，所以干脆不挂，让 /tmp 落在 rootfs（eMMC，约 3.1GiB 可用）。
+# 1GB 内存的机器上 tmpfs 还会吃 RAM，所以干脆不挂，让 /tmp 落在 rootfs（eMMC）。
 # 若以后确实想要内存盘，改成 size=256M 这样的小值，别用默认的 50% RAM。
 FSTAB
+
+# 手动扩盘脚本：进系统后执行一次 grow-rootfs 即可把根 fs 扩到分区大小。
+# 用 systemd 自带的 systemd-growfs（走 EXT4_IOC_RESIZE_FS ioctl，在线扩，
+# 不需要 resize2fs 二进制）；万一没有这个 helper 就退回 resize2fs。
+cat > /usr/local/sbin/grow-rootfs.sh << 'GROW'
+#!/bin/sh
+# 把根文件系统扩到分区末尾。只跑一次，跑完 df -h / 应从 974M 变成约 3.5G。
+set -e
+df -h / | tail -1
+grow() {
+        if [ -x /usr/lib/systemd/systemd-growfs ]; then
+                /usr/lib/systemd/systemd-growfs /
+        elif command -v resize2fs >/dev/null 2>&1; then
+                dev=$(findmnt -no SOURCE /)
+                resize2fs "$dev"
+        else
+                echo "两个工具都没有：systemd-growfs / resize2fs" >&2
+                return 1
+        fi
+}
+grow
+echo "--- 扩完 ---"
+df -h / | tail -1
+GROW
+chmod +x /usr/local/sbin/grow-rootfs.sh
 mkdir -p /tmp
 chmod 1777 /tmp
 
@@ -336,26 +371,32 @@ WantedBy=multi-user.target
 ZRAMUNIT
 systemctl enable zram-swap.service 2>/dev/null || true
 
-# ---- 修改点 D：兜底一次性扩容服务（防止 x-systemd.growfs 在该 systemd 版本上没触发）----
-R2F="$(command -v resize2fs 2>/dev/null || true)"
-[ -n "$R2F" ] || R2F=/sbin/resize2fs
-cat > /etc/systemd/system/rootfs-grow.service << UNIT
-[Unit]
-Description=First boot: grow root ext4 filesystem to fill the whole eMMC partition
-Documentation=man:resize2fs(8)
-ConditionPathExists=!/var/lib/.rootfs-grown
-After=local-fs.target
-
-[Service]
-Type=oneshot
-RemainAfterExit=yes
-ExecStart=${R2F} /dev/mmcblk1p1
-ExecStartPost=/bin/sh -c 'mkdir -p /var/lib && touch /var/lib/.rootfs-grown'
-
-[Install]
-WantedBy=multi-user.target
-UNIT
-systemctl enable rootfs-grow.service 2>/dev/null || true
+# ---- 修改点 D：兜底一次性扩容服务（第 133 轮停用，与 fstab 的 growfs 重复）----
+# 历史：第 21 轮加 x-systemd.growfs，后来担心某些 systemd 版本不触发，又加了
+#   这个 rootfs-grow.service（ExecStart=resize2fs /dev/mmcblk1p1，
+#   WantedBy=multi-user.target）。两条路径做的是同一件事：给根分区做
+#   EXT4_IOC_RESIZE_FS 在线扩容。
+# 第 133 轮把两条都从启动路径摘掉，只留手动脚本 grow-rootfs.sh：
+#   - 若 boot 仍冻结 → 说明与扩盘无关（单变量隔离才有效，留着这条就分不清）；
+#   - 若 boot 正常   → 确认罪魁是"扩盘 + 并发写 eMMC"，再改成延后执行。
+# 原代码（保留备查）：
+# R2F="$(command -v resize2fs 2>/dev/null || true)"
+# [ -n "$R2F" ] || R2F=/sbin/resize2fs
+# cat > /etc/systemd/system/rootfs-grow.service << UNIT
+# [Unit]
+# Description=First boot: grow root ext4 filesystem to fill the whole eMMC partition
+# ConditionPathExists=!/var/lib/.rootfs-grown
+# After=local-fs.target
+# [Service]
+# Type=oneshot
+# RemainAfterExit=yes
+# ExecStart=${R2F} /dev/mmcblk1p1
+# ExecStartPost=/bin/sh -c 'mkdir -p /var/lib && touch /var/lib/.rootfs-grown'
+# [Install]
+# WantedBy=multi-user.target
+# UNIT
+# systemctl enable rootfs-grow.service 2>/dev/null || true
+rm -f /etc/systemd/system/rootfs-grow.service
 
 echo "root:$ROOT_PASSWORD" | chpasswd
 sed -i 's/^#*PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config 2>/dev/null || true

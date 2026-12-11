@@ -42,9 +42,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,1605 @@
+@@ -0,0 +1,1682 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -69,6 +70,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +#include <linux/math64.h>
 +#include <linux/sysfs.h>
 +#include <linux/gpio/consumer.h>
++#include <linux/io.h>	/* 第 133 轮临时诊断：ioremap/readl 读 GRF 引脚复用，用完即删 */
 +
 +#include "ms7210.h"
 +
@@ -280,6 +282,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	unsigned int vic;
 +
 +	struct delayed_work bringup_work;
++	struct delayed_work diag_work;	/* 第 133 轮：开机自检打印，用完即删 */
 +};
 +
 +static const struct regmap_config ms7210_regmap_config = {
@@ -1470,6 +1473,75 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	}
 +}
 +
++/*
++ * 第 133 轮：开机自检——把"显示通路"的四层状态一次性打进串口。
++ * 目的：实机在 9.8s 会硬冻结（连 hung-task / softlockup 都打不出来），
++ * 一冻结就进不了系统、跑不了用户态脚本。这段在 7.6s 左右执行，
++ * 冻结之前必然已经打印完，于是 HDMI 那半边的证据不再依赖登录。
++ *
++ * 全程只读：不写 GRF、不写芯片寄存器。
++ * GRF 基址 0x20008000、引脚复用偏移 0x80/0x84/0x88/0x8c、
++ * IO_CON4=0x104（bit14=lcdc0 电压域、bit15=lcdc1 电压域）。
++ * 排查结束后（确认引脚归属）应整段删除。
++ */
++#define RK3188_GRF_BASE		0x20008000
++#define RK3188_GRF_IO_CON4	0x0104
++
++static void ms7210_diag_work(struct work_struct *work)
++{
++	struct ms7210 *ms = container_of(to_delayed_work(work),
++					 struct ms7210, diag_work);
++	struct device *dev = &ms->i2c->dev;
++	void __iomem *grf;
++	unsigned int r[4], io4, v, i;
++	unsigned int src_sel, swap, mode, hvdet, rd0, rd1, rd2;
++	unsigned int cts, lrf, shel;
++
++	grf = ioremap(RK3188_GRF_BASE, 0x120);
++	if (grf) {
++		r[0] = readl(grf + 0x80);	/* GPIO2A */
++		r[1] = readl(grf + 0x84);	/* GPIO2B */
++		r[2] = readl(grf + 0x88);	/* GPIO2C */
++		r[3] = readl(grf + 0x8c);	/* GPIO2D */
++		io4 = readl(grf + RK3188_GRF_IO_CON4);
++		iounmap(grf);
++
++		dev_info(dev, "diag: GPIO2 mux = %08x %08x %08x %08x (每 2bit 一根，1=func1/LCDC1)\n",
++			 r[0], r[1], r[2], r[3]);
++		dev_info(dev, "diag: 逐脚 mux =");
++		for (i = 0; i < 28; i++) {
++			v = r[i / 8] >> ((i % 8) * 2);
++			pr_cont(" %u:%u", i, v & 3);
++		}
++		pr_cont("\n");
++		dev_info(dev, "diag: IO_CON4=0x%08x → lcdc1 电压域=%s\n", io4,
++			 (io4 & (1 << 15)) ? "1.8V" : "3.3V");
++	} else {
++		dev_err(dev, "diag: ioremap GRF 失败\n");
++	}
++
++	if (ms7210_read(ms, MS7210_DVIN_SRC_SEL_REG, &src_sel) ||
++	    ms7210_read(ms, MS7210_DVIN_SWAP_REG, &swap) ||
++	    ms7210_read(ms, MS7210_DVIN_MODE_REG, &mode) ||
++	    ms7210_read(ms, MS7210_DVIN_HVDET_REG, &hvdet) ||
++	    ms7210_read(ms, MS7210_DVIN_HVDET_RD0_REG, &rd0) ||
++	    ms7210_read(ms, MS7210_DVIN_HVDET_RD1_REG, &rd1) ||
++	    ms7210_read(ms, MS7210_DVIN_HVDET_RD2_REG, &rd2) ||
++	    ms7210_read(ms, MS7210_HDMI_TX_SHELL_CTS_STABLE_REG, &cts) ||
++	    ms7210_read(ms, MS7210_HDMI_TX_SHELL_LR_FREQ_DET_REG, &lrf) ||
++	    ms7210_read(ms, MS7210_HDMI_TX_SHELL_STATUS_REG, &shel)) {
++		dev_err(dev, "diag: 读 DVIN/SHELL 寄存器失败（i2c 不通）\n");
++		return;
++	}
++
++	dev_info(dev, "diag: DVIN src_sel=0x%02x swap=0x%02x mode=0x%02x hvdet=0x%02x\n",
++		 src_sel, swap, mode, hvdet);
++	dev_info(dev, "diag: HVDET_RD0/1/2 = 0x%02x 0x%02x 0x%02x（芯片实测到的输入时序，全 0=没收到信号）\n",
++		 rd0, rd1, rd2);
++	dev_info(dev, "diag: CTS_STABLE=0x%02x(bit4=%d) LR_FREQ_DET=0x%02x SHELL_STATUS=0x%02x\n",
++		 cts, !!(cts & 0x10), lrf, shel);
++}
++
 +/* /sys/bus/i2c/devices/2-002b/reprogram ：写任意内容即重配一次 */
 +static ssize_t reprogram_store(struct device *dev,
 +			       struct device_attribute *attr,
@@ -1608,6 +1680,11 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	INIT_DELAYED_WORK(&ms->bringup_work, ms7210_bringup_work);
 +	schedule_delayed_work(&ms->bringup_work, msecs_to_jiffies(5000));
 +
++	/* 第 133 轮临时诊断：1.2 秒后（约开机 7.6s，VOP 已经开始扫帧）
++	 * 打一份显示通路快照，赶在实机 9.8s 硬冻结之前落地。 */
++	INIT_DELAYED_WORK(&ms->diag_work, ms7210_diag_work);
++	schedule_delayed_work(&ms->diag_work, msecs_to_jiffies(1200));
++
 +	dev_info(dev, "MS7210 configured (24bit RGB / HSVSDE / SDR)\n");
 +	return 0;
 +}
@@ -1617,6 +1694,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	struct ms7210 *ms = i2c_get_clientdata(i2c);
 +
 +	cancel_delayed_work_sync(&ms->bringup_work);
++	cancel_delayed_work_sync(&ms->diag_work);
 +	device_remove_file(&i2c->dev, &dev_attr_status);
 +	device_remove_file(&i2c->dev, &dev_attr_reprogram);
 +	ms7210_power_off(ms, true);
