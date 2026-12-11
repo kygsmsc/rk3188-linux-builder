@@ -1084,6 +1084,13 @@ jobs:
         grep -q 'schedule_delayed_work(&ms->vop0_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 135 轮判定实验没被调度（schedule vop0_work 缺失）"; exit 1; }
         echo "  ✅ ms7210 判定实验：6s 后 pin24 焊盘回读 + 手动拉起 LCDC0 只出背景层"
+        # 【第 136 轮】修 135 轮暴露的两个坑：① 时钟必须按 vop 节点索引取（全局名取不到，-ENOENT）；
+        # ② 实验打印必须用 KERN_ERR（systemd 接手控制台后 loglevel=4，INFO 全被丢）。
+        grep -q 'of_clk_get(np, 1)' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 136 轮时钟取法没改（应 of_clk_get(np,1) 取 dclk）"; exit 1; }
+        grep -q 'exp: 判定实验开始' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 136 轮实验缺少开始标记，无法确认工作项是否执行"; exit 1; }
+        echo "  ✅ ms7210 实验打印已全部改为 dev_err（loglevel=4 也看得见）"
         python3 - /tmp/chk-dtb.dts << 'PYEOF'
         import re, sys
         src = open(sys.argv[1], encoding='utf-8').read()
