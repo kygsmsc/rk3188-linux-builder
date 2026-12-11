@@ -713,15 +713,19 @@
  *   ⇒ 三项全绿就是"MS7210 在 GPIO2 上、由 LCDC1 喂"，屏幕会亮；
  *     前两项绿而芯片全 0 ⇒ 28 根脚没通到芯片，只能上硬件测点。
  *
- * vop0 本轮 disabled（它那条路已经证明出不去），vop1 接管 console/fbcon。 */
+ * vop0 本轮 disabled（它那条路已经证明出不去），vop1 接管 console/fbcon。
+ *
+ * 第 141 轮：vop1 保留 okay（要它真扫帧才能量中断），但把 pinctrl 摘掉，
+ * 让 GPIO2 那 28 根脚回到 GPIO 功能，留给驱动做"注信号问芯片"的实验。 */
 &vop0 {
 	status = "disabled";
 };
 
 &vop1 {
+	/* 第 141 轮：这里故意不再挂 lcdc1 的 pinctrl —— 28 根 GPIO2 脚要留成 GPIO，
+	 * 由驱动在第 141 轮实验里手工注入信号（dclk/den/hsync/vsync），
+	 * 用芯片自己的 LR/HVDET 来判断 MS7210 到底在哪组脚上。 */
 	status = "okay";
-	pinctrl-names = "default";
-	pinctrl-0 = <&lcdc1_rgb24 &lcdc1_dclk &lcdc1_den &lcdc1_hsync &lcdc1_vsync>;
 };
 
 &vop1_out {
