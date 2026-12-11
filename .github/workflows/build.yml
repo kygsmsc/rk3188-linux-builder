@@ -869,6 +869,25 @@ jobs:
         echo "  ✅ journald 只写内存（Storage=volatile），断电不留坏 journal"
 
         # ========================================================
+        # 【第 133 轮：扩盘必须离开启动关键路径（隔离 9.8s 硬冻结）】
+        # 两条扩容路径都要停，只停一条实验无效：
+        #   · fstab 的 x-systemd.growfs（挂载 / 时就扩）
+        #   · rootfs-grow.service（multi-user 时 resize2fs /dev/mmcblk1p1）
+        # 两者都走 EXT4_IOC_RESIZE_FS 在线大写入 eMMC，而同一时刻
+        # systemd-journal-flush 与 systemd-sysusers 也在写这块盘。
+        # 手动扩盘改为 /usr/local/sbin/grow-rootfs.sh，进系统后自己跑。
+        # ========================================================
+        if grep -qE "^LABEL=rootfs.*x-systemd\.growfs" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh"; then
+          echo "❌ fstab 里又出现了 x-systemd.growfs（扩盘被塞回启动路径，会导致 9.8s 硬冻结）"; exit 1
+        fi
+        if grep -qE "^cat > /etc/systemd/system/rootfs-grow.service" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh"; then
+          echo "❌ 又生成了 rootfs-grow.service（resize2fs 首启自动扩盘，与 fstab 那条重复且同在启动路径）"; exit 1
+        fi
+        grep -q "grow-rootfs.sh" "$GITHUB_WORKSPACE/rootfs/rootfs_inner.sh" \
+          || { echo "❌ 没有生成手动扩盘脚本 grow-rootfs.sh"; exit 1; }
+        echo "  ✅ 扩盘已离开启动路径：无 x-systemd.growfs、无 rootfs-grow.service，改手动 grow-rootfs.sh"
+
+        # ========================================================
         # 【第二十轮 RNG：给内核一份可信启动熵，修纯净启动静默卡死】
         #
         # 现象：纯 parameter.txt 启动（内核直接跑 /sbin/init）时，串口停在
@@ -1047,6 +1066,15 @@ jobs:
         grep -q 'gpiod_set_value_cansleep' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 0003 补丁没打上：驱动没有真正拉高使能脚"; exit 1; }
         echo "  ✅ ms7210 驱动：enable-gpios 拉高 + probe 重试 5 次 + 带排查提示"
+        # 【第 133 轮】临时自检打印守卫：确认"开机 7.6s 打显示通路快照"这段真的进了内核。
+        # 因为实机一冻结就登不了系统，这份打印是唯一不依赖登录的 HDMI 证据。
+        grep -q 'ms7210_diag_work' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 133 轮开机自检打印没打上（diag_work 缺失）"; exit 1; }
+        grep -q 'HVDET_RD0/1/2' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 133 轮开机自检打印没打上（HVDET 那行缺失）"; exit 1; }
+        grep -q 'schedule_delayed_work(&ms->diag_work' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 133 轮开机自检没被调度（schedule diag_work 缺失）"; exit 1; }
+        echo "  ✅ ms7210 开机自检：1.2s 后打印 GRF 引脚复用 + DVIN/HVDET/CTS 快照"
         python3 - /tmp/chk-dtb.dts << 'PYEOF'
         import re, sys
         src = open(sys.argv[1], encoding='utf-8').read()
