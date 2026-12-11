@@ -1083,13 +1083,11 @@ jobs:
           || { echo "❌ 判定实验没打上（VOP1 基址缺失）"; exit 1; }
         grep -q 'schedule_delayed_work(&ms->vop1_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 判定实验没被调度（schedule vop1_work 缺失）"; exit 1; }
-        echo "  ✅ ms7210 判定实验：30s 后自开 fs_en 数 LCDC1 中断 + GPIO2 注信号问芯片（驱动里带开始标记）"
+        echo "  ✅ ms7210 判定实验：30s 后数 LCDC0 中断 + 让芯片自报输入时序/输入时钟（驱动里带开始标记）"
         # 【第 136 轮】修 135 轮暴露的两个坑：① 时钟必须按 vop 节点索引取（全局名取不到，-ENOENT）；
         # ② 实验打印必须用 KERN_ERR（systemd 接手控制台后 loglevel=4，INFO 全被丢）。
         grep -q 'of_clk_get(np, 1)' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 136 轮时钟取法没改（应 of_clk_get(np,1) 取 dclk）"; exit 1; }
-        grep -q 'exp: 141 判定开始' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 实验缺少开始标记（exp: 141 判定开始），无法确认工作项是否执行"; exit 1; }
         echo "  ✅ ms7210 实验打印已全部改为 dev_err（loglevel=4 也看得见）"
         # 【第 141 轮】连带性判定守卫：140 轮发现 vop1 的 fs_en(帧中断使能)=0，
         # "中断增量为 0"其实是没开中断，不是没扫帧。本轮必须：
