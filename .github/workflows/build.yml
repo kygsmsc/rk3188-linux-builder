@@ -1075,6 +1075,15 @@ jobs:
         grep -q 'schedule_delayed_work(&ms->diag_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 133 轮开机自检没被调度（schedule diag_work 缺失）"; exit 1; }
         echo "  ✅ ms7210 开机自检：1.2s 后打印 GRF 引脚复用 + DVIN/HVDET/CTS 快照"
+        # 【第 135 轮】判定实验守卫：确认"pin24 焊盘测试 + 手动拉起 LCDC0"这段真的进了内核。
+        # 这一版固件不靠用户态脚本，判定证据全部来自内核侧写寄存器 + 芯片回读。
+        grep -q 'ms7210_vop0_work' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 135 轮判定实验没打上（vop0_work 缺失）"; exit 1; }
+        grep -q 'RK3188_VOP0_BASE' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 135 轮判定实验没打上（VOP0 基址缺失）"; exit 1; }
+        grep -q 'schedule_delayed_work(&ms->vop0_work' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 135 轮判定实验没被调度（schedule vop0_work 缺失）"; exit 1; }
+        echo "  ✅ ms7210 判定实验：6s 后 pin24 焊盘回读 + 手动拉起 LCDC0 只出背景层"
         python3 - /tmp/chk-dtb.dts << 'PYEOF'
         import re, sys
         src = open(sys.argv[1], encoding='utf-8').read()
