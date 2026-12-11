@@ -51,9 +51,12 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,1960 @@
+@@ -0,0 +1,1957 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -1573,7 +1576,26 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 + *      有没有任何变化。有 ⇒ MS7210 就挂在这组脚上；没有 ⇒ 它挂在 LCDC0 专用脚上。
 + * 这一步不碰芯片配置（用厂商原样配置），只读芯片状态。跑完即删。
 + * ============================================================ */
++/* ============================================================
++ * 第 142 轮：不再折腾引脚，直接问芯片"你测到了什么"
++ * ------------------------------------------------------------
++ * 141 轮实机（ttl-96）：
++ *   - 写 INT_STATUS 的 fs_en=1 后回读仍是 fs_en=0 ⇒ 那条"扫帧判据"本身不可靠，放弃；
++ *   - 往 GPIO2 注入的假时钟只有 ~80kHz，而 MS7210 手册要求输入 PCLK 25–300MHz，
++ *     这么慢的时钟芯片本来就不会认 ⇒ "芯片对 GPIO2 毫无反应"不能当证据（141 轮判错）；
++ *   - 关键一页：厂商 ms7210_hdmi_tx_clk_sel(ms,1) 注释明确写 "clk form dvin"（用输入侧时钟做参考），
++ *     也就是这颗芯片的 HDMI TX PLL 用**输入侧的像素时钟**做参考。没有 PCLK，
++ *     TX 就不出 TMDS ⇒ 显示器必然"无信号"，CTS_STABLE 的 bit4 永远是 0（实测正是 0）。
++ *     ⇒ 芯片自己就是一台"输入时钟探测器"，不用再靠 GPIO 猜。
++ *
++ * 本轮做法（面板挂回 LCDC0 专用焊盘，原厂 set default hdmi lcdc:0 那条路）：
++ *   ① 数 1010c000.vop 的中断 1s 增量 —— 证明 LCDC0 真的在扫帧；
++ *   ② 读芯片的 DVIN 测量寄存器：HT/VT/HSW/VSW/HDE/VDE（收到 720p60 应约 1650/750/40/5）；
++ *   ③ 读芯片的频率计 FREQ_OUT + CTS_CLK + HVDET/RD —— 有没有像素时钟；
++ *   ④ 按结果直接打"输入端通/不通"的判定。
++ * ============================================================ */
 +#define RK3188_VOP1_BASE	0x1010e000
++#define RK3188_VOP0_BASE	0x1010c000
 +#define VOP_SYS_CTRL		0x00
 +#define VOP_DSP_CTRL0		0x04
 +#define VOP_DSP_CTRL1		0x08
@@ -1658,26 +1680,30 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	struct device *dev = &ms->i2c->dev;
 +	struct device_node *np;
 +	struct clk *aclk, *dclk, *hclk;
-+	void __iomem *vop, *gpio2, *grf;
-+	unsigned int sys, dsp0, dsp1, ist, ib;
-+	unsigned int mux_b, mux_a, ddr0, n, i, v;
-+	unsigned int cts0 = 0, lr0 = 0, sh0 = 0, inf0 = 0, hv0 = 0;
-+	unsigned int cts1 = 0, lr1 = 0, sh1 = 0, inf1 = 0, hv1 = 0;
-+	unsigned int rd0 = 0, rd1 = 0, rd2 = 0;
++	void __iomem *vop;
++	unsigned int sys, dsp0, dsp1;
++	unsigned int ht = 0, ha = 0, vt = 0, va = 0;
++	unsigned int dht = 0, dvt = 0, dhsw = 0, dvsw = 0;
++	unsigned int dhes = 0, dhes2 = 0, dves = 0, dves2 = 0;
++	unsigned int hv = 0, rd0 = 0, rd1 = 0, rd2 = 0, tmp = 0;
++	unsigned int cts = 0, sh = 0, inf = 0, cclk = 0;
++	unsigned int src = 0, dmode = 0, dvin_en = 0, dvin_rst = 0;
++	unsigned int io3 = 0, digclk = 0, fctl = 0, fout = 0;
 +	long c0, c1;
++	int scan;
 +
-+	dev_err(dev, "exp: 141 判定开始（30s）：先证 LCDC1 扫帧，再往 GPIO2 注信号问芯片\n");
++	dev_err(dev, "exp: 142 判定开始（30s，面板回 LCDC0 专用焊盘；这次问芯片自己测到了什么）\n");
 +
-+	np = of_find_node_by_path("/vop@1010e000");
++	np = of_find_node_by_path("/vop@1010c000");
 +	if (!np) {
-+		dev_err(dev, "vop1: 找不到 /vop@1010e000 节点\n");
++		dev_err(dev, "vop0: 找不到 /vop@1010c000 节点\n");
 +		return;
 +	}
 +	aclk = of_clk_get(np, 0);
 +	dclk = of_clk_get(np, 1);
 +	hclk = of_clk_get(np, 2);
 +	if (IS_ERR(aclk) || IS_ERR(dclk) || IS_ERR(hclk)) {
-+		dev_err(dev, "vop1: 时钟取不到 aclk=%ld dclk=%ld hclk=%ld\n",
++		dev_err(dev, "vop0: 时钟取不到 aclk=%ld dclk=%ld hclk=%ld\n",
 +			IS_ERR(aclk) ? PTR_ERR(aclk) : 0L,
 +			IS_ERR(dclk) ? PTR_ERR(dclk) : 0L,
 +			IS_ERR(hclk) ? PTR_ERR(hclk) : 0L);
@@ -1688,131 +1714,105 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	clk_prepare_enable(hclk);
 +	clk_prepare_enable(dclk);
 +
-+	vop = ioremap(RK3188_VOP1_BASE, 0x100);
-+	gpio2 = ioremap(RK3188_GPIO2_BASE, 0x100);
-+	grf = ioremap(RK3188_GRF_BASE, 0x120);
-+	if (!vop || !gpio2 || !grf) {
-+		dev_err(dev, "vop1: ioremap 失败 vop=%d gpio2=%d grf=%d\n",
-+			!!vop, !!gpio2, !!grf);
-+		if (vop)
-+			iounmap(vop);
-+		if (gpio2)
-+			iounmap(gpio2);
-+		if (grf)
-+			iounmap(grf);
++	vop = ioremap(RK3188_VOP0_BASE, 0x100);
++	if (!vop) {
++		dev_err(dev, "vop0: ioremap 失败\n");
 +		goto out_put;
 +	}
 +
 +	sys = readl(vop + VOP_SYS_CTRL);
 +	dsp0 = readl(vop + VOP_DSP_CTRL0);
 +	dsp1 = readl(vop + VOP_DSP_CTRL1);
-+	ist = readl(vop + VOP_INT_STATUS);
++	ht = readl(vop + VOP_HTOTAL_HS_END);
++	ha = readl(vop + VOP_HACT_ST_END);
++	vt = readl(vop + VOP_VTOTAL_VS_END);
++	va = readl(vop + VOP_VACT_ST_END);
 +
-+	dev_err(dev, "vop1: SYS=0x%08x（standby=%d win0_en=%d）dclk=%lu Hz\n",
++	dev_err(dev, "vop0: SYS=0x%08x（standby=%d win0_en=%d）dclk=%lu Hz\n",
 +		sys, !!(sys & BIT(30)), !!(sys & 1), clk_get_rate(dclk));
-+	dev_err(dev, "vop1: DSP0=0x%08x（out_mode=%u） DSP1=0x%08x（dsp_blank=%d）\n",
++	dev_err(dev, "vop0: DSP0=0x%08x（out_mode=%u） DSP1=0x%08x（dsp_blank=%d）\n",
 +		dsp0, dsp0 & 0xf, dsp1, !!(dsp1 & BIT(24)));
-+	dev_err(dev, "vop1: 时序 HT=0x%08x HA=0x%08x VT=0x%08x VA=0x%08x\n",
-+		readl(vop + VOP_HTOTAL_HS_END), readl(vop + VOP_HACT_ST_END),
-+		readl(vop + VOP_VTOTAL_VS_END), readl(vop + VOP_VACT_ST_END));
-+	dev_err(dev, "vop1: win0 取数地址=0x%08x 行宽=0x%08x ACT=0x%08x DSP=0x%08x\n",
-+		readl(vop + VOP_WIN0_YRGB_MST0), readl(vop + VOP_WIN_VIR),
-+		readl(vop + VOP_WIN0_ACT_INFO), readl(vop + VOP_WIN0_DSP_INFO));
-+	dev_err(dev, "vop1: INT_STATUS=0x%08x（status=0x%x fs_en=%d hs_en=%d lineflag_en=%d）\n",
-+		ist, ist & 0xf, !!(ist & BIT(5)), !!(ist & BIT(4)),
-+		!!(ist & BIT(6)));
++	dev_err(dev, "vop0: 时序 HT=0x%08x HA=0x%08x VT=0x%08x VA=0x%08x\n",
++		ht, ha, vt, va);
 +
-+	/* 140 轮发现 vop1 的 fs_en（帧中断使能）是 0 —— 中断没开的话，
-+	 * 数出来的增量永远是 0，不能当作"没扫帧"的证据。这里自己把它打开。 */
-+	writel(BIT(5) | BIT(9), vop + VOP_INT_STATUS);	/* fs_en=1, fs_clr=1 */
-+	msleep(50);
-+	ib = readl(vop + VOP_INT_STATUS);
-+	dev_err(dev, "vop1: 自开帧中断后 INT_STATUS=0x%08x（fs_en=%d）\n",
-+		ib, !!(ib & BIT(5)));
-+
-+	c0 = ms7210_irq_count("1010e000.vop");
++	c0 = ms7210_irq_count("1010c000.vop");
 +	msleep(1000);
-+	c1 = ms7210_irq_count("1010e000.vop");
-+	dev_err(dev, "vop1: vop 中断计数 %ld → %ld（1s 增量 %ld）→ %s\n",
++	c1 = ms7210_irq_count("1010c000.vop");
++	scan = (c0 >= 0 && c1 > c0);
++	dev_err(dev, "vop0: vop 中断计数 %ld → %ld（1s 增量 %ld）→ %s\n",
 +		c0, c1, (c0 >= 0 && c1 >= 0) ? c1 - c0 : -1L,
-+		(c0 >= 0 && c1 > c0) ? "LCDC1 在扫帧" : "LCDC1 没在扫帧");
++		scan ? "LCDC0 在扫帧" : "LCDC0 没在扫帧");
 +
-+	/* ---------- 往 GPIO2_D0..D3 注入信号，问芯片认不认这组脚 ---------- */
-+	if (ms7210_read(ms, MS7210_HDMI_TX_SHELL_LR_FREQ_DET_REG, &lr0) ||
-+	    ms7210_read(ms, MS7210_DVIN_HVDET_REG, &hv0) ||
-+	    ms7210_read(ms, MS7210_HDMI_TX_SHELL_CTS_STABLE_REG, &cts0) ||
-+	    ms7210_read(ms, MS7210_HDMI_TX_SHELL_STATUS_REG, &sh0) ||
-+	    ms7210_read(ms, MS7210_HDMI_TX_SHELL_INFO_STATUS_REG, &inf0))
-+		dev_err(dev, "inj: 注入前读芯片失败\n");
++	/* 先把 DVIN 的时钟/复位放干净，读到的数才是真数（否则全 0 可能只是被复位压着） */
++	ms7210_update_bits(ms, MS7210_MISC_DVIN_ENABLE_REG, 0x04, 0x04);
++	ms7210_update_bits(ms, MS7210_MISC_DVIN_RESET_REG, 0x01, 0x01);
++	mdelay(20);
++	ms7210_write(ms, MS7210_MISC_FREQ_CTRL_REG, 0x07);	/* 频率计打开（量 PCLK） */
++	mdelay(20);
++
++	/* -------- 让芯片自己汇报：它的输入端测到了什么 -------- */
++	ms7210_read(ms, MS7210_DVIN_SRC_SEL_REG, &src);
++	ms7210_read(ms, MS7210_DVIN_MODE_REG, &dmode);
++	ms7210_read(ms, MS7210_MISC_DVIN_ENABLE_REG, &dvin_en);
++	ms7210_read(ms, MS7210_MISC_DVIN_RESET_REG, &dvin_rst);
++	ms7210_read(ms, MS7210_IO_CTRL3_REG, &io3);
++	ms7210_read(ms, MS7210_MISC_DIG_CLK_SEL_REG, &digclk);
++	dev_err(dev, "chip: DVIN 配置 SRC_SEL=0x%02x MODE=0x%02x EN=0x%02x RST=0x%02x IO_CTRL3=0x%02x DIGCLK=0x%02x\n",
++		src, dmode, dvin_en, dvin_rst, io3, digclk);
++
++	ms7210_read(ms, MS7210_DVIN_HT_L_REG, &dht);
++	ms7210_read(ms, MS7210_DVIN_HT_H_REG, &tmp);
++	dht |= (tmp & 0xff) << 8;
++	ms7210_read(ms, MS7210_DVIN_VT_L_REG, &dvt);
++	ms7210_read(ms, MS7210_DVIN_VT_H_REG, &tmp);
++	dvt |= (tmp & 0xff) << 8;
++	ms7210_read(ms, MS7210_DVIN_HSW_L_REG, &dhsw);
++	ms7210_read(ms, MS7210_DVIN_VSW_L_REG, &dvsw);
++	ms7210_read(ms, MS7210_DVIN_HDE_ST_L_REG, &dhes);
++	ms7210_read(ms, MS7210_DVIN_HDE_SP_L_REG, &dhes2);
++	ms7210_read(ms, MS7210_DVIN_VDE_OST_L_REG, &dves);
++	ms7210_read(ms, MS7210_DVIN_VDE_ESP_L_REG, &dves2);
++	dev_err(dev, "chip: 输入时序 HT=%u VT=%u HSW=%u VSW=%u HDE_ST/SP=%u/%u VDE_OST/ESP=%u/%u\n",
++		dht, dvt, dhsw, dvsw, dhes, dhes2, dves, dves2);
++
++	ms7210_read(ms, MS7210_MISC_FREQ_CTRL_REG, &fctl);
++	ms7210_read(ms, MS7210_MISC_FREQ_OUT_L_REG, &fout);
++	ms7210_read(ms, MS7210_HDMI_TX_MISC_HDMI_CTS_CLK_REG, &cclk);
++	ms7210_read(ms, MS7210_DVIN_HVDET_REG, &hv);
++	ms7210_read(ms, MS7210_DVIN_HVDET_RD0_REG, &rd0);
++	ms7210_read(ms, MS7210_DVIN_HVDET_RD1_REG, &rd1);
++	ms7210_read(ms, MS7210_DVIN_HVDET_RD2_REG, &rd2);
++	dev_err(dev, "chip: 输入时钟 FREQ_CTRL=0x%02x FREQ_OUT=0x%02x CTS_CLK=0x%02x HVDET=0x%02x RD=%02x %02x %02x\n",
++		fctl, fout, cclk, hv, rd0, rd1, rd2);
++
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_CTS_STABLE_REG, &cts);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_STATUS_REG, &sh);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_INFO_STATUS_REG, &inf);
++	dev_err(dev, "chip: TX 侧 CTS=0x%02x(bit4=%d 时钟锁定) SHELL=0x%02x INFO=0x%02x\n",
++		cts, !!(cts & 0x10), sh, inf);
++
++	/* -------- 结论 -------- */
++	if (scan && (dht || dvt))
++		dev_err(dev, "判定: LCDC0 在扫帧，芯片也测到输入时序（HT=%u VT=%u）→ 输入端通了，问题在 TX 侧\n",
++			dht, dvt);
++	else if (scan)
++		dev_err(dev, "判定: LCDC0 在扫帧（%ld 次/秒），但芯片输入端 HT=0 VT=0、时钟计数=0 → LCDC0 焊盘到 MS7210 之间没通（供电/走线，物理层）\n",
++			(c1 - c0));
++	else if (dht || dvt)
++		dev_err(dev, "判定: 芯片测到输入（HT=%u VT=%u），但 LCDC0 没扫帧 → 喂它的不是 LCDC0\n",
++			dht, dvt);
 +	else
-+		dev_err(dev, "inj: 注入前 LR=0x%02x HVDET=0x%02x CTS=0x%02x SHELL=0x%02x INFO=0x%02x\n",
-+			lr0, hv0, cts0, sh0, inf0);
++		dev_err(dev, "判定: LCDC0 没扫帧，芯片也没输入 → 先查 LCDC0 为什么没跑起来\n");
 +
-+	/* pins 24..27 → func0(GPIO) */
-+	mux_b = readl(grf + 0x8c);
-+	writel((0x000000ff << 16) | 0x00000000, grf + 0x8c);
-+	udelay(5);
-+	mux_a = readl(grf + 0x8c);
-+	dev_err(dev, "inj: GRF GPIO2D mux 0x%08x → 0x%08x（24..27 应为 0）\n",
-+		mux_b, mux_a);
-+
-+	ddr0 = readl(gpio2 + GPIO_DDR);
-+	writel(ddr0 | (0xf << 24), gpio2 + GPIO_DDR);
-+	writel(0, gpio2 + GPIO_DR);
-+
-+	/* 约 60000 行 × 24µs ≈ 1.4s：DEN 高 6µs + 60 次 DCLK 翻转 + HSYNC 低 6µs */
-+	for (n = 0; n < 60000; n++) {
-+		writel(BIT(26), gpio2 + GPIO_DR);	/* hsync=1 den=0 dclk=0 */
-+		udelay(6);
-+		v = BIT(26) | BIT(25);
-+		writel(v, gpio2 + GPIO_DR);
-+		for (i = 0; i < 60; i++) {
-+			writel(v | BIT(24), gpio2 + GPIO_DR);
-+			writel(v, gpio2 + GPIO_DR);
-+		}
-+		writel(BIT(26), gpio2 + GPIO_DR);
-+		udelay(6);
-+	}
-+	writel(0, gpio2 + GPIO_DR);
-+	writel(readl(gpio2 + GPIO_DDR) & ~(0xf << 24), gpio2 + GPIO_DDR);
-+
-+	if (ms7210_read(ms, MS7210_HDMI_TX_SHELL_LR_FREQ_DET_REG, &lr1) ||
-+	    ms7210_read(ms, MS7210_DVIN_HVDET_REG, &hv1) ||
-+	    ms7210_read(ms, MS7210_DVIN_HVDET_RD0_REG, &rd0) ||
-+	    ms7210_read(ms, MS7210_DVIN_HVDET_RD1_REG, &rd1) ||
-+	    ms7210_read(ms, MS7210_DVIN_HVDET_RD2_REG, &rd2) ||
-+	    ms7210_read(ms, MS7210_HDMI_TX_SHELL_CTS_STABLE_REG, &cts1) ||
-+	    ms7210_read(ms, MS7210_HDMI_TX_SHELL_STATUS_REG, &sh1) ||
-+	    ms7210_read(ms, MS7210_HDMI_TX_SHELL_INFO_STATUS_REG, &inf1)) {
-+		dev_err(dev, "inj: 注入后读芯片失败\n");
-+	} else {
-+		dev_err(dev, "inj: 注入后 LR=0x%02x HVDET=0x%02x RD=%02x %02x %02x CTS=0x%02x SHELL=0x%02x INFO=0x%02x\n",
-+			lr1, hv1, rd0, rd1, rd2, cts1, sh1, inf1);
-+		dev_err(dev, "inj: 变化 LR %u→%u HVDET %u→%u CTS %u→%u SHELL %u→%u INFO %u→%u → %s\n",
-+			lr0, lr1, hv0, hv1, cts0, cts1, sh0, sh1, inf0, inf1,
-+			(lr1 != lr0 || hv1 != hv0 || rd0 || rd1 || rd2 ||
-+			 cts1 != cts0 || sh1 != sh0 || inf1 != inf0) ?
-+			"芯片对这组脚有反应：MS7210 就在 GPIO2 上" :
-+			"芯片毫无反应：MS7210 不在 GPIO2 上");
-+	}
-+
-+	/* 还原：mux 回 func1(LCDC1)，脚回输入 */
-+	writel((0x000000ff << 16) | 0x00000055, grf + 0x8c);
-+
-+	iounmap(grf);
-+	iounmap(gpio2);
 +	iounmap(vop);
 +
-+	/* 再让芯片按正常时序判一次（LCDC1 若在扫帧，这里才有意义） */
++	/* 正常时序再走一遍，看 CTS 会不会锁（有输入才有戏） */
 +	ms7210_program(ms);
 +	msleep(300);
-+	if (ms7210_read(ms, MS7210_HDMI_TX_SHELL_CTS_STABLE_REG, &cts1) ||
-+	    ms7210_read(ms, MS7210_HDMI_TX_SHELL_LR_FREQ_DET_REG, &lr1) ||
-+	    ms7210_read(ms, MS7210_DVIN_HVDET_REG, &hv1))
-+		dev_err(dev, "vop1: 读芯片状态失败（i2c 不通）\n");
-+	else
-+		dev_err(dev, "vop1: 芯片侧 CTS=0x%02x(bit4=%d) LR=0x%02x HVDET=0x%02x\n",
-+			cts1, !!(cts1 & 0x10), lr1, hv1);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_CTS_STABLE_REG, &cts);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_STATUS_REG, &sh);
++	dev_err(dev, "vop0: 重配芯片后 CTS=0x%02x(bit4=%d) SHELL=0x%02x\n",
++		cts, !!(cts & 0x10), sh);
 +
 +out_put:
 +	of_node_put(np);

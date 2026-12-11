@@ -717,18 +717,21 @@
  *
  * 第 141 轮：vop1 保留 okay（要它真扫帧才能量中断），但把 pinctrl 摘掉，
  * 让 GPIO2 那 28 根脚回到 GPIO 功能，留给驱动做"注信号问芯片"的实验。 */
+/* 第 142 轮：面板挂回 **LCDC0 专用焊盘**（原厂日志 [hdmi_register] set default hdmi lcdc:0
+ * + rk3188_load_screen for lcdc0 ok 就是这条），vop1 关掉。
+ * 本轮不再做"注信号"，而是让芯片自己汇报它测到的输入时序/输入时钟：
+ *   DVIN_HT/VT/HSW/VSW + FREQ_OUT + HVDET —— 芯片若真收到 LCDC0 的 720p60，
+ *   HT 应≈1650、VT 应≈750；全 0 就是输入端根本没信号。
+ * LCDC0 是专用焊盘（TRM IOMUX=N/A），所以 vop0 不需要任何 pinctrl。 */
 &vop0 {
-	status = "disabled";
-};
-
-&vop1 {
-	/* 第 141 轮：这里故意不再挂 lcdc1 的 pinctrl —— 28 根 GPIO2 脚要留成 GPIO，
-	 * 由驱动在第 141 轮实验里手工注入信号（dclk/den/hsync/vsync），
-	 * 用芯片自己的 LR/HVDET 来判断 MS7210 到底在哪组脚上。 */
 	status = "okay";
 };
 
-&vop1_out {
+&vop1 {
+	status = "disabled";
+};
+
+&vop0_out {
 	hdmi_rgb_out: endpoint {
 		remote-endpoint = <&hdmi_panel_in>;
 	};
