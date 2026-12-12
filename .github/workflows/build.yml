@@ -1223,6 +1223,21 @@ jobs:
         grep -qF 'writel(0x00030003, grf + RK3188_GRF_IO_CON4);' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 153 轮没有把 LCDC0 驱动拉到 12mA"; exit 1; }
         echo "  ✅ ms7210 153：line_flag 双采样 + 复位写回性 + PLL 内部/dvin 参考对切 + LCDC0 12mA"
+        # 【第 154 轮】153 实测 line_flag 100ms 一动不动 ⇒ 必须把「VOP 到底有没有在扫」问清楚。
+        # 读 CRU 里 LCDC0 五道门 + 分频 + 实际 rate；手工全开；VOP 停 20ms 放开写 cfg_done 后复测。
+        grep -qF '154 cru: CLKSEL27=%08x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 154 轮没有 CRU 时钟快照"; exit 1; }
+        grep -qF '154 rate: dclk=%lu aclk=%lu hclk=%lu' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 154 轮没有打印真实时钟 rate"; exit 1; }
+        grep -qF 'writel(0x00030000, cru + RK3188_CRU_CLKGATE3);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 154 轮没有手工打开 dclk_lcdc0 门"; exit 1; }
+        grep -qF '154 开门后: CLKGATE3=%08x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 154 轮没有开门后回读"; exit 1; }
+        grep -qF '154 line_flag 复测: %u → %u' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 154 轮没有 VOP 停/放后复测扫行"; exit 1; }
+        grep -qF 'writel(0x90, vop + VOP_CFG_DONE);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 154 轮没有写 cfg_done"; exit 1; }
+        echo "  ✅ ms7210 154：CRU 五道门快照 + 手工全开 + VOP 停放复测"
         python3 - /tmp/chk-dtb.dts << 'PYEOF'
         import re, sys
         src = open(sys.argv[1], encoding='utf-8').read()
