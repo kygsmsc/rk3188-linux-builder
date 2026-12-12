@@ -1181,25 +1181,48 @@ jobs:
         grep -qF 'ms7210_dvin_detect_probe(ms);' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 150 轮 DVIN 实测扫描没有被调用"; exit 1; }
         echo "  ✅ ms7210 150：DVIN 实测触发（0x1207=0x10 + 0x1237=0x01）+ 4 组控制位扫描"
-        # 【第 151 轮】150 四组 0x1207 全试完，RD0..2 仍是 0，且回读值等于写入值
-        #   ⇒ 「检测没使能」这条排除。反汇编也确认 DVIN 配置序列与原厂逐条一致。
-        # 本轮两件事：① 照原厂顺序「先读 EDID 再 config_video」（我们一直是先 config）；
-        #   ② 用 LCDC0「停—开」做差分，判决芯片到底有没有对这条输入起反应。
+        # 【第 151/152 轮】150 四组 0x1207 全试完 RD0..2 仍全 0，且回读等于写入 ⇒「检测没使能」排除；
+        # 反汇编也确认 DVIN 配置序列与原厂逐条一致。151 实机发现两件事：
+        #   ① EDID 预读 ret=-1 —— 原因是我们把 0x0012 写成 0x0f，实测只有 0x0e 才能读到 0x50；
+        #   ② 0x0910(PLL_TRIG) 停在 0x01 没被硬件清 ⇒ PLL 没锁。
+        # 152 就修这两处，并把「LCDC0 停 2s 前后全快照差分」作为输入存在性的判决。
         grep -qF 'static int ms7210_edid_read(struct ms7210 *ms, u8 *buf);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 151 轮 EDID 预读缺少前置声明"; exit 1; }
-        grep -qF '151 EDID 预读: ret=%d' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 151 轮 program() 没有先读 EDID"; exit 1; }
-        grep -qF '151 差分: 输出开 STATUS=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 151 轮没有 LCDC0 停/开差分判决"; exit 1; }
+          || { echo "❌ 152 轮 EDID 预读缺少前置声明"; exit 1; }
+        grep -qF 'MS7210_HDMI_TX_MISC_DDC_ENABLE_REG, 0x0e' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 152 轮 EDID 预读没把 0x0012 改成 0x0e"; exit 1; }
+        grep -qF '152 EDID 预读: ret=%d' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 152 轮 program() 没有先读 EDID"; exit 1; }
+        grep -qF '152 PLL: 0910(TRIG)=%02x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 152 轮没有 PLL 再触发与锁状态回读"; exit 1; }
+        grep -qF '152 差分A: 输出开 STATUS=%02x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 152 轮没有 LCDC0 停/开差分"; exit 1; }
         grep -qF 'writel(sys_keep | BIT(30), vop + VOP_SYS_CTRL);' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 151 轮没有真把 LCDC0 置 standby"; exit 1; }
+          || { echo "❌ 152 轮没有真把 LCDC0 置 standby"; exit 1; }
+        grep -qF 'ms7210_snap_diff(ms, "输出停2s", a, a2);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 152 轮停 2s 前后没有做全快照差分"; exit 1; }
         grep -qF 'vop0: DSP0=0x%08x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 151 轮没有打印 VOP0 DSP_CTRL0"; exit 1; }
+          || { echo "❌ 152 轮没有打印 VOP0 DSP_CTRL0"; exit 1; }
         grep -qF '151 复配后: STATUS=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 151 轮没有 EDID 之后的重配置"; exit 1; }
+          || { echo "❌ 152 轮没有 EDID 之后的重配置"; exit 1; }
         grep -qF '0x000b, 0x00c1,' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 151 轮 0x000b/0x00c1 没进快照表"; exit 1; }
-        echo "  ✅ ms7210 151：EDID 预读 + LCDC0 停/开差分 + 0x000b/0x00c1 快照 + EDID 后复配"
+          || { echo "❌ 152 轮 0x000b/0x00c1 没进快照表"; exit 1; }
+        echo "  ✅ ms7210 151/152：EDID 预读(0x0012=0x0e) + PLL 再触发 + LCDC0 停2s全快照差分 + EDID 后复配"
+        # 【第 153 轮】再判两件事：① SoC 内部 dclk 是否真在跑（VOP line_flag 100ms 双采样）；
+        #   ② TX 侧缺的是时钟还是配置（0x000b 复位写回性 + PLL 参考时钟内部/dvin 对切对照）。
+        # 顺带把 LCDC0 焊盘驱动从 8mA 拉到 12mA（唯一的硬件侧「万一」尝试）。
+        grep -qF '153 dclk: line_flag %u → %u' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 153 轮没有 VOP line_flag 双采样"; exit 1; }
+        grep -qF '153 复位: 000b 读=%02x 写 00 后回读=%02x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 153 轮没有 0x000b 复位写回性测试"; exit 1; }
+        grep -qF '153 内部参考: cnt16ms %06x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 153 轮没有内部参考时钟对照"; exit 1; }
+        grep -qF '153 dvin参考: cnt16ms %06x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 153 轮没有 dvin 参考时钟对照"; exit 1; }
+        grep -qF 'ms7210_diag153(ms);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 153 轮 diag153 没有被调用"; exit 1; }
+        grep -qF 'writel(0x00030003, grf + RK3188_GRF_IO_CON4);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 153 轮没有把 LCDC0 驱动拉到 12mA"; exit 1; }
+        echo "  ✅ ms7210 153：line_flag 双采样 + 复位写回性 + PLL 内部/dvin 参考对切 + LCDC0 12mA"
         python3 - /tmp/chk-dtb.dts << 'PYEOF'
         import re, sys
         src = open(sys.argv[1], encoding='utf-8').read()
