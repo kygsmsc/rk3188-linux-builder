@@ -60,9 +60,14 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,2149 @@
+@@ -0,0 +1,2327 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -1437,6 +1442,84 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +}
 +
 +/* 把芯片配成：24bit RGB 输入 / SDR / H+V+DE 分离同步，输出对应时序的 HDMI */
++/* 第 147 轮：原厂 Android 的 custom_boot.sh 里有一句
++ *     ms7210_hdmi_set_swing, enable = 1!!!
++ * 说明这块板子的 TMDS 输出必须用「强档」才够幅度。厂商 phy_init 只在
++ * pixclk > 100MHz 时才自动用这组值，720p(74.25MHz) 走的是弱档
++ * （MAIN_PO=0x11/POST_PO=0x11、PLL_CTRL6 bit2=0、PHY_POWER bit6=0）。
++ * 这里把高频档那组幅度/预加重/带宽位无条件写进去，等价于 Android 的 set_swing(1)。 */
++static void ms7210_hdmi_tx_set_swing(struct ms7210 *ms)
++{
++	/* 预加重：post pre 三位全开，main pre 4/4 */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_POST_PRE_REG, 0x07, 0x07);
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_MAIN_PRE0_1_REG, 0x77, 0x44);
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_MAIN_PREC_2_REG, 0x77, 0x44);
++	/* 主级/后级 PO（驱动幅度）——厂商高频档就是这四组值 */
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++			     MS7210_HDMI_TX_PHY_MAIN_PO0_1_REG, 0xdd);
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++			     MS7210_HDMI_TX_PHY_MAIN_POC_2_REG, 0x0d);
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++			     MS7210_HDMI_TX_PHY_POST_PO0_1_REG, 0x88);
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++			     MS7210_HDMI_TX_PHY_POST_PO2_REG, 0x08);
++}
++
++/*
++ * 第 149 轮：反汇编原厂 3-boot.img 里的内核（Image 基址 0xc0408000）挖出来的
++ * 「Android SDK 做了、厂商 Linux 驱动一条都没有」的写入。逐条对应指令地址：
++ *   0xc09f2c4c  写 0x0003 = 0x5a   → 0xc09f2c5c 读回（原厂 max7210_hdmi_probe）
++ *   0xc09f2c74  写 0x1000 = 0x5a   → 0xc09f2c84 读回（0x1000 原本是 0x27）
++ *   0xc06c05bc  ms7210_dvin_phase_adjust(a,b) = update_bits(0x1281, 0x07, (a<<2)|(b&3))
++ *               全镜像里 0x1281 只有这一个写入点；原厂唯一实参 (1,1) ⇒ bit[2:0]=0b101
++ *               调用现场 0xc09f2c9c / 0xc09f2cd8：先关 DVIN、写相位、再开 DVIN
++ *   0xc09f2ce0  0x0934 = 0x29
++ *   0xc09f2cf0  0x0913 = 0x03
++ *   0xc09f2d4c  0x0930 = 0x23
++ *   0xc09f2d5c  0x0932 = 0x11
++ * 这四组写完全部照抄原厂顺序，只在 program() 最前面执行一次，不额外增加刷机次数。
++ */
++static void ms7210_android_extra_init(struct ms7210 *ms)
++{
++	struct device *dev = &ms->i2c->dev;
++	unsigned int a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0;
++
++	ms7210_read(ms, 0x0003, &a);
++	ms7210_read(ms, 0x1000, &b);
++	ms7210_read(ms, 0x1281, &c);
++	dev_err(dev, "149 写前: 0003=%02x 1000=%02x 1281=%02x（原厂 1000 本来是 27）\n",
++		a, b, c);
++
++	ms7210_write(ms, 0x0003, 0x5a);
++	ms7210_write(ms, 0x1000, 0x5a);
++	ms7210_read(ms, 0x0003, &a);
++	ms7210_read(ms, 0x1000, &b);
++	dev_err(dev, "149 写后: 0003=%02x 1000=%02x（两处都该等于 5a）\n",
++		a, b);
++
++	/* 相位必须在 DVIN 关闭窗口里改，改完立刻打开（照原厂 0xc09f2c9c/cd8 的顺序） */
++	ms7210_dvin_clk_reset_release(ms, false);
++	ms7210_update_bits(ms, 0x1281, 0x07, 0x05);
++	ms7210_read(ms, 0x1281, &c);
++	ms7210_dvin_clk_reset_release(ms, true);
++	dev_err(dev, "149 相位: 1281 bit[2:0]=%02x（原厂 dvin_phase_adjust(1,1) = 0b101）\n",
++		c & 0x07);
++
++	ms7210_write(ms, 0x0934, 0x29);
++	ms7210_write(ms, 0x0930, 0x23);
++	ms7210_write(ms, 0x0932, 0x11);
++	ms7210_write(ms, 0x0913, 0x03);
++	ms7210_read(ms, 0x0934, &d);
++	ms7210_read(ms, 0x0930, &e);
++	ms7210_read(ms, 0x0932, &f);
++	ms7210_read(ms, 0x0913, &g);
++	dev_err(dev, "149 PHY 补写: 0934=%02x 0930=%02x 0932=%02x 0913=%02x（期望 29/23/11/03）\n",
++		d, e, f, g);
++}
++
 +static int ms7210_program(struct ms7210 *ms)
 +{
 +	struct dvin_config dc = {
@@ -1466,11 +1549,14 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		.audio_speaker_locations = 0,
 +	};
 +
++	ms7210_android_extra_init(ms);
++
 +	ms7210_colorimetry(ms, &hc);
 +
 +	ms7210_timing_config(ms, &dc, &ms->vt, &hc);
 +	ms7210_dvin_video_config(ms, true);
 +	ms7210_hdmi_tx_output_config(ms, &hc);
++	ms7210_hdmi_tx_set_swing(ms);
 +
 +	return 0;
 +}
@@ -1880,6 +1966,51 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	}
 +}
 +
++/*
++ * 第 149 轮：相位扫描。原厂固定写 0x1281=0b101，但板上 PCB 走线延迟各家不同，
++ * 所以一条固件里把 0~7 全扫一遍，按 CTS_STABLE(0x051d) bit4 = timing_stable 选值：
++ * 只要某个值能把 bit4 打起来，就说明「输入采样相位」确实是我们丢图的那一环，
++ * 而且当次开机就直接停在那个可用值上，不用再刷一次。
++ */
++static void ms7210_phase_scan(struct ms7210 *ms)
++{
++	struct device *dev = &ms->i2c->dev;
++	unsigned int cts = 0, st = 0, best = 0xff, p;
++
++	ms7210_read(ms, 0x051d, &cts);
++	ms7210_read(ms, 0x0502, &st);
++	dev_err(dev, "149 现状: CTS_STABLE(051d)=%02x timing_stable=%d STATUS(0502)=%02x\n",
++		cts, !!(cts & 0x10), st);
++
++	if (cts & 0x10) {
++		dev_err(dev, "149: 相位 0b101 已 timing_stable，跳过 0~7 扫描\n");
++		return;
++	}
++
++	for (p = 0; p < 8; p++) {
++		ms7210_dvin_clk_reset_release(ms, false);
++		ms7210_update_bits(ms, 0x1281, 0x07, p);
++		ms7210_dvin_clk_reset_release(ms, true);
++		mdelay(40);
++		cts = 0;
++		ms7210_read(ms, 0x051d, &cts);
++		dev_err(dev, "149 扫描: 1281=%u → CTS=%02x timing_stable=%d\n",
++			p, cts, !!(cts & 0x10));
++		if ((cts & 0x10) && best == 0xff)
++			best = p;
++	}
++
++	if (best == 0xff)
++		best = 5;
++
++	/* 不管扫没扫到，都要把选中的值写回（不然会停在循环最后那个 7） */
++	ms7210_dvin_clk_reset_release(ms, false);
++	ms7210_update_bits(ms, 0x1281, 0x07, best);
++	ms7210_read(ms, 0x1281, &cts);
++	ms7210_dvin_clk_reset_release(ms, true);
++	dev_err(dev, "149 扫描结束: 停在 1281=%u（回读 %02x）\n", best, cts & 0x07);
++}
++
 +static void ms7210_vop1_work(struct work_struct *work)
 +{
 +	struct ms7210 *ms = container_of(to_delayed_work(work),
@@ -1892,9 +2023,14 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	unsigned int a[MS7210_SNAP_N];
 +	unsigned int v6 = 0, v8 = 0, va = 0, cts = 0;
 +	unsigned int sw[8], i;
++	unsigned int cnt_a = 0, cnt_b = 0, cnt_c = 0;
++	unsigned int lr = 0, lrb = 0, tbus = 0, dout = 0, lf[4];
 +	long c0, c1;
 +
-+	dev_err(dev, "exp: 146 判定开始（30s）：① 两路 TX 都开时钟，看通道 1 到底活不活；② 通道 0 / 通道 1 各整体配一遍（谁配谁该出图）；③ 回读 swing/pre 与 PLL 分频比；④ 读 EDID 扩展块\n");
++	dev_err(dev, "exp: 148 判定开始（30s）：① 数 TX 时钟域的 16ms 计数器（芯片到底有没有收到 PCLK）；② 读 lane rate 检测；③ 纯红常量 RGB 测试（TMDS 通不通）\n");
++
++	/* 第 149 轮：先判相位（原厂唯一多出来的输入侧动作），再往下跑 148 的老判据 */
++	ms7210_phase_scan(ms);
 +
 +	/* LCD0/LCDC1 的 IO 电压域钉在 3.3V（bit13/14 写 0，HIWORD 掩码） */
 +	grf = ioremap(RK3188_GRF_BASE, 0x200);
@@ -1960,62 +2096,109 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	ms7210_read(ms, 0x0500, &intr);
 +	dev_err(dev, "shell: 清后 INTR=%02x\n", intr);
 +
-+	/* ④ A：LCDC0 在扫帧时拍一次快照（对照用） */
++	/* ④ 拍一次快照（55 个寄存器） */
 +	ms7210_snap_read(ms, a);
 +	ms7210_snap_dump(ms, "A", a);
 +
-+	/* ⑤ 两个 TX 通道都开「视频/音频时钟」。厂商只给当前通道开，通道 1 一直是黑的；
-+	   如果这块板其实接的是 TX1，它的寄存器会因为没时钟而整片读 0 */
-+	ms7210_read(ms, 0x0006, &v6);
-+	ms7210_update_bits(ms, 0x0006, 0x33, 0x33);
-+	ms7210_read(ms, 0x0006, &v8);
-+	dev_err(dev, "clk: 0x0006 原=%02x → 现=%02x（0x11<<0 与 0x22<<1 都置位才是 0x33）\n",
-+		v6, v8);
-+
-+	ms7210_tx_chan_read(ms, 1, 0x0502, &st);
-+	ms7210_tx_chan_read(ms, 1, 0x051d, &cts);
-+	ms7210_tx_chan_read(ms, 1, 0x091f, &v8);
-+	ms7210_tx_chan_read(ms, 1, 0x0920, &va);
-+	dev_err(dev, "ch1: 开钟后 STATUS=%02x CTS=%02x DATA_DRV=%02x PHY_PWR=%02x（全 0 ⇒ 通道 1 无时钟或硬件不存在）\n",
-+		st, cts, v8, va);
-+
-+	/* ⑥ 通道 0：输入正在跑的时候整体重配一次（PLL 重新自校准） */
-+	ms7210_program(ms);
-+	msleep(200);
-+	ms7210_read(ms, 0x0502, &st);
-+	ms7210_read(ms, 0x051d, &cts);
-+	ms7210_read(ms, 0x090f, &v6);
-+	ms7210_read(ms, 0x091f, &v8);
-+	ms7210_read(ms, 0x0920, &va);
-+	dev_err(dev, "ch0: STATUS=%02x CTS=%02x(bit4=%d) PLL_CFG_SEL=%02x DATA_DRV=%02x PHY_PWR=%02x\n",
-+		st, cts, !!(cts & 0x10), v6, v8, va);
-+
-+	/* 幅度/预加重/分频比：厂商 phy_init 写死这几项，我们从来没回读过 */
++	/* ⑤ 确认 swing 强档真的落到芯片里 */
 +	for (i = 0; i < 8; i++) {
 +		if (ms7210_tx_chan_read(ms, 0, 0x0923 + i, &sw[i]))
 +			sw[i] = 0xee;
 +	}
-+	dev_err(dev, "ch0 驱动档: 0923=%02x 0924=%02x 0925=%02x 0926=%02x 0927=%02x 0928=%02x 0929=%02x 092a=%02x（前七是 swing/pre，092a 是 PLL 分频比）\n",
++	dev_err(dev, "swing: 0923=%02x 0924=%02x 0925=%02x 0926=%02x 0927=%02x 0928=%02x 0929=%02x 092a=%02x\n",
 +		sw[0], sw[1], sw[2], sw[3], sw[4], sw[5], sw[6], sw[7]);
 +
-+	/* ⑦ 通道 1 也整体配一遍：板子若接的就是 TX1，这一步应该直接把画面打出来 */
-+	ms->hdmi_tx_chan = 1;
-+	ms7210_program(ms);
-+	msleep(300);
-+	ms7210_tx_chan_read(ms, 1, 0x0502, &st);
-+	ms7210_tx_chan_read(ms, 1, 0x051d, &cts);
-+	ms7210_tx_chan_read(ms, 1, 0x091f, &v8);
-+	ms7210_tx_chan_read(ms, 1, 0x0920, &va);
-+	ms7210_tx_chan_read(ms, 1, 0x0926, &sw[0]);
-+	dev_err(dev, "ch1 配后: STATUS=%02x CTS=%02x(bit4=%d) DATA_DRV=%02x PHY_PWR=%02x MAIN_PO=%02x\n",
-+		st, cts, !!(cts & 0x10), v8, va, sw[0]);
++	/* ⑥ 照原厂 Android SDK 的 probe 自检：它读 chip reg3 = 0x5a，并把 0x5a 写进 0x0003、
++	 * 再读 0x1000 拿到 0x5a 做校验。注意 0x0003 在厂商 Linux 驱动里根本没定义、也从来没写过，
++	 * 而偏移 0x0004 才是 CLK_CTRL1 ⇒ 0x0003 紧挨着时钟控制，很可能是"新 SDK 才有的时钟/TX 使能"。
++	 * 本轮把它当第一嫌疑：先读、再写、看 TX 时钟计数器有没有因此开始跳。 */
++	ms7210_read(ms, 0x0003, &v6);
++	ms7210_read(ms, 0x0004, &v8);
++	ms7210_read(ms, 0x0005, &va);
++	dev_err(dev, "misc: 0003=%02x 0004(CLK_CTRL1)=%02x 0005=%02x\n", v6, v8, va);
++	ms7210_read(ms, 0x1000, &v6);
++	ms7210_read(ms, 0x1001, &v8);
++	dev_err(dev, "chip: 1000=%02x 1001=%02x（原厂 probe 打印过 0x27/0xa6，若一致说明这是版本号寄存器）\n", v6, v8);
 +
-+	/* ⑧ 切回通道 0 再配一次，两路都保持在工作状态 */
-+	ms->hdmi_tx_chan = 0;
-+	ms7210_program(ms);
-+	msleep(200);
-+	dev_err(dev, "判定: ch1 的 STATUS/CTS 非 0 ⇒ 通道 1 是活的，屏幕这时候应亮（下一轮就把通道钉成 1）；ch0 的 0923..0929 与厂商值一致 ⇒ swing/pre 没问题\n");
-+	iounmap(vop);
++	/* ⑦ 判据一基线：SHELL（TX）时钟域的 16ms 计数器在"不写 0x0003"时动不动 */
++	ms7210_read(ms, 0x051e, &v6);
++	ms7210_read(ms, 0x051f, &v8);
++	ms7210_read(ms, 0x0520, &va);
++	cnt_a = (va << 16) | (v8 << 8) | v6;
++	msleep(1000);
++	ms7210_read(ms, 0x051e, &v6);
++	ms7210_read(ms, 0x051f, &v8);
++	ms7210_read(ms, 0x0520, &va);
++	cnt_b = (va << 16) | (v8 << 8) | v6;
++	dev_err(dev, "cnt16ms 基线: t0=%06x t1=%06x 1s 差值=%u\n", cnt_a, cnt_b, cnt_b - cnt_a);
++
++	/* ⑧ 照 Android 写 0x0003 = 0x5a，再看同一个计数器 */
++	ms7210_write(ms, 0x0003, 0x5a);
++	msleep(20);
++	ms7210_read(ms, 0x0003, &v6);
++	ms7210_read(ms, 0x1000, &v8);
++	dev_err(dev, "写 0x0003=0x5a 后: 0003=%02x 1000=%02x（原厂写 0x5a 后 1000 读到 0x5a）\n", v6, v8);
++	ms7210_read(ms, 0x051e, &v6);
++	ms7210_read(ms, 0x051f, &v8);
++	ms7210_read(ms, 0x0520, &va);
++	cnt_a = (va << 16) | (v8 << 8) | v6;
++	msleep(1000);
++	ms7210_read(ms, 0x051e, &v6);
++	ms7210_read(ms, 0x051f, &v8);
++	ms7210_read(ms, 0x0520, &va);
++	cnt_c = (va << 16) | (v8 << 8) | v6;
++	dev_err(dev, "cnt16ms 写后: t2=%06x t3=%06x 1s 差值=%u（若基线差 0、写后差≈60 ⇒ 0x0003 就是 TX 时钟开关）\n",
++		cnt_a, cnt_c, cnt_c - cnt_a);
++
++	/* ⑨ 判据二：lane rate / 内部测试通路状态 */
++	ms7210_read(ms, 0x0521, &lr);
++	ms7210_read(ms, 0x0522, &lrb);
++	ms7210_read(ms, 0x0524, &tbus);
++	ms7210_read(ms, 0x0525, &dout);
++	for (i = 0; i < 4; i++) {
++		if (ms7210_read(ms, 0x0527 + i, &lf[i]))
++			lf[i] = 0xee;
++	}
++	dev_err(dev, "lane: LR_FREQ_DET=%02x LR_BIT=%02x TBUS_SEL=%02x DOUT_SEL=%02x LFSR=%02x/%02x/%02x/%02x\n",
++		lr, lrb, tbus, dout, lf[0], lf[1], lf[2], lf[3]);
++
++	/* ⑩ STATUS / INFO_STATUS / CTS_STABLE（含 1s 复读） */
++	ms7210_read(ms, 0x0502, &st);
++	ms7210_read(ms, 0x0517, &v6);
++	ms7210_read(ms, 0x051d, &cts);
++	ms7210_read(ms, 0x0500, &intr);
++	dev_err(dev, "shell: STATUS=%02x INFO_STATUS=%02x CTS_STABLE=%02x(bit4=%d) INTR=%02x\n",
++		st, v6, cts, !!(cts & 0x10), intr);
++	msleep(1000);
++	ms7210_read(ms, 0x0502, &v8);
++	ms7210_read(ms, 0x0517, &va);
++	dev_err(dev, "shell1s: STATUS=%02x INFO_STATUS=%02x\n", v8, va);
++
++	/* ⑪ 强档 ↔ 弱档对切 */
++	ms7210_tx_chan_write(ms, 0, MS7210_HDMI_TX_PHY_MAIN_PO0_1_REG, 0x11);
++	ms7210_tx_chan_write(ms, 0, MS7210_HDMI_TX_PHY_MAIN_POC_2_REG, 0x01);
++	ms7210_tx_chan_write(ms, 0, MS7210_HDMI_TX_PHY_POST_PO0_1_REG, 0x11);
++	ms7210_tx_chan_write(ms, 0, MS7210_HDMI_TX_PHY_POST_PO2_REG, 0x01);
++	msleep(300);
++	ms7210_read(ms, 0x0502, &st);
++	ms7210_read(ms, 0x0517, &v6);
++	dev_err(dev, "弱档: STATUS=%02x INFO_STATUS=%02x\n", st, v6);
++	ms7210_hdmi_tx_set_swing(ms);
++
++	/* ⑫ 判据三：纯红常量输出（只测 TMDS + 时序，与像素数据无关） */
++	ms7210_write(ms, 0x0510, 0xff);
++	ms7210_write(ms, 0x0511, 0x00);
++	ms7210_write(ms, 0x0512, 0x00);
++	ms7210_write(ms, 0x0513, 0x01);
++	msleep(400);
++	ms7210_read(ms, 0x0513, &v8);
++	ms7210_read(ms, 0x0502, &st);
++	ms7210_read(ms, 0x0521, &lr);
++	dev_err(dev, "纯红: RGBEN=%02x STATUS=%02x LR_FREQ_DET=%02x（电视此刻应整屏纯红；仍无信号则 TX 没发）\n",
++		v8, st, lr);
++	dev_err(dev, "判定: ① cnt16ms 基线/写后两行对比——只有「写后」才涨 ⇒ 0x0003 是 TX 时钟开关；② 纯红是否出现；③ LR_FREQ_DET 是否非 0\n");
++
++iounmap(vop);
 +	of_node_put(np);
 +}
 +

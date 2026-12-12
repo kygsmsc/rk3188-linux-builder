@@ -606,28 +606,20 @@
 		 * 不用 gpio-hog（hog 依赖 probe 先后，gpiod 获取会自己 EPROBE_DEFER）。 */
 		enable-gpios = <&gpio3 RK_PB2 GPIO_ACTIVE_HIGH>;
 
-		/* 第 146 轮：改成电视自己最想要的那一档 —— 1920x1080@60（CEA-861 VIC 16）。
-		 * 依据：145 轮从芯片 DDC 桥读到的真 EDID 里，PHILIPS TV 的首选时序就是
-		 *   148.50MHz / 1920x1080（字节 54..71 = 02 3a 80 18 71 38 2d 40 58 2c 45 00 ...
-		 *   ⇒ pixclk 0x3a02=14850，hactive 1920、htotal 2200）。
-		 *   电视对"自己 EDID 里写着首选"的格式几乎一定认，对没声明的格式才容易报无信号。
-		 * 同时把同步极性改成 CEA 标准：1080p60 的 HS/VS 都是正极性（原来给的负极性
-		 * 不符合 CEA-861，电视用极性一起做模式匹配，极性不对也可能判成"无信号"）。
-		 * 2200*1125*60 = 148.5MHz，与下面 panel-timing 逐项对齐：
-		 *   hfront 88 + hsync 44 + hback 148 = 280，1920+280 = 2200
-		 *   vfront 4 + vsync 5 + vback 36 = 45，1080+45 = 1125
-		 * 注意：ms,hsync-negative / ms,vsync-negative 已删 —— 那两个属性决定芯片要不要
-		 * 翻转输入同步极性，现在给的是标准正极性，不能再翻转。 */
-		ms,pixel-clock = <148500000>;
-		ms,htotal = <2200>;
-		ms,vtotal = <1125>;
-		ms,hactive = <1920>;
-		ms,vactive = <1080>;
-		ms,hsync-start = <2008>;
-		ms,hsync-end = <2052>;
-		ms,vsync-start = <1084>;
-		ms,vsync-end = <1089>;
-		ms,vic = <16>;	/* CEA-861 VIC 16 = 1920x1080p60 */
+		/* 回到原厂默认档：1280x720@60，dclk 74.25MHz（vtotal 750 / htotal 1650），
+		 * 与下面 panel-timing 严格一致 */
+		ms,pixel-clock = <74250000>;
+		ms,htotal = <1650>;
+		ms,vtotal = <750>;
+		ms,hactive = <1280>;
+		ms,vactive = <720>;
+		ms,hsync-start = <1390>;
+		ms,hsync-end = <1430>;
+		ms,vsync-start = <725>;
+		ms,vsync-end = <730>;
+		ms,hsync-negative;
+		ms,vsync-negative;
+		ms,vic = <4>;	/* CEA-861 VIC 4 = 1280x720p60 */
 	};
 
 	/* VGA 桥，原厂都探不到，保持关闭 */
@@ -760,23 +752,22 @@
 		 * 也不是合法枚举值（合法为 rgb888），留着只会误导。 */
 
 		panel-timing {
-			/* 第 146 轮：1920x1080@60（CEA-861 VIC 16 标准时序），dclk 148.5MHz。
-			 * 2200*1125*60 = 148.5MHz，与上面 hdmi@2b 的 ms,* 逐项对齐：
-			 *   hfront 88 + hsync 44 + hback 148 = 280，1920+280 = 2200
-			 *   vfront 4 + vsync 5 + vback 36 = 45，1080+45 = 1125
-			 * 极性：CEA-861 对 1080p60 规定 HS/VS 都是正极性 ⇒ hsync-active=1/ vsync-active=1。
-			 * （125 轮起一直给的是 0（负极性），与 CEA 标准不符，这次一并纠正。） */
-			clock-frequency = <148500000>;
-			hactive = <1920>;
-			hfront-porch = <88>;
-			hsync-len = <44>;
-			hback-porch = <148>;
-			vactive = <1080>;
-			vfront-porch = <4>;
+			/* 第 125 轮修正：第 123 轮的 1024x768/65MHz 是"本机无 HDMI"时的
+			 * 错误结论，这里真正回到 1280x720@60。
+			 * 1650*750*60 = 74.25MHz，与上面 hdmi@2b 的 ms,* 逐项对齐：
+			 *   hfront 110 + hsync 40 + hback 220 = 370，1280+370 = 1650
+			 *   vfront 5 + vsync 5 + vback 20 = 30，720+30 = 750 */
+			clock-frequency = <74250000>;
+			hactive = <1280>;
+			hfront-porch = <110>;
+			hsync-len = <40>;
+			hback-porch = <220>;
+			vactive = <720>;
+			vfront-porch = <5>;
 			vsync-len = <5>;
-			vback-porch = <36>;
-			hsync-active = <1>;
-			vsync-active = <1>;
+			vback-porch = <20>;
+			hsync-active = <0>;
+			vsync-active = <0>;
 			de-active = <1>;
 			pixelclk-active = <0>;
 		};
