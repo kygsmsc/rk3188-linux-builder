@@ -1164,6 +1164,23 @@ jobs:
         grep -qF 'ms7210_phase_scan(ms);' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 149 轮相位扫描没有被调用"; exit 1; }
         echo "  ✅ ms7210 149：0x0003/0x1000=0x5a + 0x1281 相位扫描 + PHY 补写，全部已进 program()"
+        # 【第 150 轮】原厂在 DVIN 配置之后会显式打开输入实测并触发一次读取：
+        #   0xc06c00dc 写 0x1207=0x10 → 0xc06c00e8 写 0x1237=0x01。
+        # 我们的驱动定义了 RD_TRIG 却一次都没写过 ⇒ HVDET/RD0..2 恒为 0。
+        # 本轮必须：① 补上这两条；② 把 RD0..2 打出来；③ 若仍全 0，就换 4 组 0x1207 控制位再试。
+        grep -q 'ms7210_dvin_detect_probe' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 150 轮没有补 DVIN 实测触发（dvin_detect_probe 缺失）"; exit 1; }
+        grep -qF 'ms7210_write(ms, MS7210_DVIN_HVDET_REG, 0x10);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 150 轮没有照原厂写 0x1207=0x10"; exit 1; }
+        grep -qF 'ms7210_write(ms, MS7210_DVIN_RD_TRIG_REG, 0x01);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 150 轮没有触发 0x1237=0x01（RD_TRIG）"; exit 1; }
+        grep -qF '150 实测: 1207=%02x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 150 轮没有把 RD0/1/2 打出来"; exit 1; }
+        grep -qF '150 扫描[%u]' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 150 轮没有 0x1207 控制位扫描"; exit 1; }
+        grep -qF 'ms7210_dvin_detect_probe(ms);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 150 轮 DVIN 实测扫描没有被调用"; exit 1; }
+        echo "  ✅ ms7210 150：DVIN 实测触发（0x1207=0x10 + 0x1237=0x01）+ 4 组控制位扫描"
         python3 - /tmp/chk-dtb.dts << 'PYEOF'
         import re, sys
         src = open(sys.argv[1], encoding='utf-8').read()
