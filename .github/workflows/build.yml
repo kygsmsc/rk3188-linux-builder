@@ -1215,9 +1215,28 @@ jobs:
         grep -qF 'ms7210_input_path_test(ms);' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 157 轮结构判定没有被调用"; exit 1; }
         echo "  ✅ ms7210 157：开/停/改 HTOTAL 闭环判定（A/B/C/D/E 五组读数）"
-        grep -qF '第 157 轮 v2 已装载' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 没有版本横幅（无法从 TTL 判断刷的是哪一版固件）"; exit 1; }
-        echo "  ✅ 版本横幅：probe 会打印「第 157 轮 v2 已装载」"
+        grep -qF '第 158 轮 已装载' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 版本横幅没改成 158"; exit 1; }
+        echo "  ✅ 版本横幅：probe 会打印「第 158 轮 已装载」"
+        # 【第 158 轮】157 实机证明：停输出、改 HTOTAL 都影响不到芯片读数 ⇒ 芯片根本没接在这条线上。
+        # 反汇编发现原厂 board init 最后一步是 enable_vga_display() → gpio_set_value(vga_ctl=0xcc, 1)，
+        # 我们的内核从不做。158 就把「IOMUX 仍为纯 GPIO 且无人占用」的脚逐个拉高，
+        # 用 MS7210 自己的 DVIN 实测值当探测器，找出这个（或同通路上的）使能脚。
+        grep -q 'ms7210_vga_ctl_sweep' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 158 轮没有空闲脚扫描函数"; exit 1; }
+        grep -qF '158 基线: ch0=%u ch1=%u ch2=%u' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 158 轮没有基线读数"; exit 1; }
+        grep -qF '158 脚 %u 拉高后变了' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 158 轮没有逐脚变化打印"; exit 1; }
+        grep -qF '158 命中: 脚 %u 保持高电平' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 158 轮没有命中判定"; exit 1; }
+        grep -qF '158 结论: 试了 %u 个空闲脚' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 158 轮没有扫完总结"; exit 1; }
+        grep -qF '158-vga-ctl' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 158 轮没有按名字申请 GPIO（无法排除被占脚）"; exit 1; }
+        grep -qF 'ms7210_vga_ctl_sweep(ms);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 158 轮空闲脚扫描没有被调用"; exit 1; }
+        echo "  ✅ ms7210 158：补原厂 vga_ctl 动作 —— 空闲脚逐个拉高，芯片读数当探测器"
         # 【第 151/152 轮】150 四组 0x1207 全试完 RD0..2 仍全 0，且回读等于写入 ⇒「检测没使能」排除；
         # 反汇编也确认 DVIN 配置序列与原厂逐条一致。151 实机发现两件事：
         #   ① EDID 预读 ret=-1 —— 原因是我们把 0x0012 写成 0x0f，实测只有 0x0e 才能读到 0x50；
