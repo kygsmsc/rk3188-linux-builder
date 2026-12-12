@@ -1159,8 +1159,12 @@ jobs:
           || { echo "❌ 149 轮没有补写并回读 0x0930~0x0934"; exit 1; }
         grep -q 'ms7210_phase_scan' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 149 轮没有相位扫描（0~7）"; exit 1; }
-        grep -qF '149 扫描: 1281=%u' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 149 轮没有把 8 个相位值逐个打出来"; exit 1; }
+        grep -qF '156 扫: flip=%02x ph=%u ch0=%u ch1=%u ch2=%u 分数=%lu' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 156 轮没有把 32 个组合的实测值与分数逐条打出来"; exit 1; }
+        grep -qF '分数 = |ch1 - 1650| + |ch0 - 750|' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 156 轮没有以实测值（而不是 CTS 位）当判据"; exit 1; }
+        grep -qF '最小分数=%lu ch0=%u ch1=%u' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 156 轮没有把选中组合的分数与读数打出来"; exit 1; }
         grep -qF 'ms7210_phase_scan(ms);' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 149 轮相位扫描没有被调用"; exit 1; }
         echo "  ✅ ms7210 149：0x0003/0x1000=0x5a + 0x1281 相位扫描 + PHY 补写，全部已进 program()"
