@@ -71,9 +71,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,2673 @@
+@@ -0,0 +1,2701 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -2110,48 +2111,76 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +}
 +
 +/*
-+ * 第 149 轮：相位扫描。原厂固定写 0x1281=0b101，但板上 PCB 走线延迟各家不同，
-+ * 所以一条固件里把 0~7 全扫一遍，按 CTS_STABLE(0x051d) bit4 = timing_stable 选值：
-+ * 只要某个值能把 bit4 打起来，就说明「输入采样相位」确实是我们丢图的那一环，
-+ * 而且当次开机就直接停在那个可用值上，不用再刷一次。
++ * 第 149 / 156 轮：把「输入采样」这一环用芯片自己的读数扫穿。
++ *
++ * 155 已经证明芯片量得到输入（不再是全 0）：开机第一次读到 ch1=1751、ch0=762，
++ * 对应的真值是 1650 / 750，只差 6% / 1.6% ⇒ 采样相位差一点，而且在可对上的范围内。
++ * 所以不再用 CTS 位当判据（它从 149 到 155 一次都没起来过），改用实测值本身当判据：
++ *   分数 = |ch1 - 1650| + |ch0 - 750|
++ * 在 (SYNCIN_FLIP 低两位 4 种) × (0x1281 相位 0..7) = 32 个组合里挑分数最小的留下。
++ * 只要有一个组合能接近 1650/750，就说明输入确实通了、只是取样没对准，本轮直接停在那个值上。
 + */
 +static void ms7210_phase_scan(struct ms7210 *ms)
 +{
 +	struct device *dev = &ms->i2c->dev;
-+	unsigned int cts = 0, st = 0, best = 0xff, p;
++	static const unsigned int fl[4] = { 0x10, 0x13, 0x11, 0x12 };
++	unsigned int cts = 0, st = 0, best = 0xff, bfl = 0x10, p, i;
++	unsigned int v0, v1, v2, bev0 = 0, bev1 = 0;
++	unsigned long score, bscore = ~0UL;
++	int e0, e1;
 +
 +	ms7210_read(ms, 0x051d, &cts);
 +	ms7210_read(ms, 0x0502, &st);
 +	dev_err(dev, "149 现状: CTS_STABLE(051d)=%02x timing_stable=%d STATUS(0502)=%02x\n",
 +		cts, !!(cts & 0x10), st);
 +
-+	if (cts & 0x10) {
-+		dev_err(dev, "149: 相位 0b101 已 timing_stable，跳过 0~7 扫描\n");
-+		return;
++	ms7210_dvin_measure_dump(ms, "156 扫前基线");
++
++	for (i = 0; i < 4; i++) {
++		ms7210_update_bits(ms, MS7210_DVIN_SYNCIN_FLIP_REG, 0x03, fl[i] & 0x03);
++		for (p = 0; p < 8; p++) {
++			ms7210_dvin_clk_reset_release(ms, false);
++			ms7210_update_bits(ms, 0x1281, 0x07, p);
++			ms7210_dvin_clk_reset_release(ms, true);
++			mdelay(40);
++			v0 = ms7210_dvin_measure_ch(ms, 0);
++			v1 = ms7210_dvin_measure_ch(ms, 1);
++			v2 = ms7210_dvin_measure_ch(ms, 2);
++			e0 = (int)v1 - 1650;
++			if (e0 < 0)
++				e0 = -e0;
++			e1 = (int)v0 - 750;
++			if (e1 < 0)
++				e1 = -e1;
++			score = (unsigned long)(e0 + e1);
++			dev_err(dev, "156 扫: flip=%02x ph=%u ch0=%u ch1=%u ch2=%u 分数=%lu\n",
++				fl[i], p, v0, v1, v2, score);
++			if (score < bscore) {
++				bscore = score;
++				bfl = fl[i];
++				best = p;
++				bev0 = v0;
++				bev1 = v1;
++			}
++		}
 +	}
 +
-+	for (p = 0; p < 8; p++) {
-+		ms7210_dvin_clk_reset_release(ms, false);
-+		ms7210_update_bits(ms, 0x1281, 0x07, p);
-+		ms7210_dvin_clk_reset_release(ms, true);
-+		mdelay(40);
-+		cts = 0;
-+		ms7210_read(ms, 0x051d, &cts);
-+		dev_err(dev, "149 扫描: 1281=%u → CTS=%02x timing_stable=%d\n",
-+			p, cts, !!(cts & 0x10));
-+		if ((cts & 0x10) && best == 0xff)
-+			best = p;
-+	}
-+
-+	if (best == 0xff)
++	if (best == 0xff) {
 +		best = 5;
++		bfl = 0x10;
++	}
 +
-+	/* 不管扫没扫到，都要把选中的值写回（不然会停在循环最后那个 7） */
++	/* 把分数最小的组合留下：先写 flip，再在 dvin 复位窗口里写相位 */
++	ms7210_update_bits(ms, MS7210_DVIN_SYNCIN_FLIP_REG, 0x03, bfl & 0x03);
 +	ms7210_dvin_clk_reset_release(ms, false);
 +	ms7210_update_bits(ms, 0x1281, 0x07, best);
 +	ms7210_read(ms, 0x1281, &cts);
 +	ms7210_dvin_clk_reset_release(ms, true);
-+	dev_err(dev, "149 扫描结束: 停在 1281=%u（回读 %02x）\n", best, cts & 0x07);
++	dev_err(dev, "149 扫描结束: 停在 1281=%u（回读 %02x） flip=%02x 最小分数=%lu ch0=%u ch1=%u\n",
++		best, cts & 0x07, bfl, bscore, bev0, bev1);
++
++	mdelay(60);
++	ms7210_dvin_measure_dump(ms, "156 选值后复测");
 +}
 +
 +/*
