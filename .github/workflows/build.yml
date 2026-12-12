@@ -1196,6 +1196,25 @@ jobs:
         grep -qF 'ms7210_dvin_detect_probe(ms);' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 155 轮 DVIN 实测（VOP 运行中）没有被调用"; exit 1; }
         echo "  ✅ ms7210 155：照原厂 0x1207 bit0=1 实测 ch0/ch1/ch2 + 频率 + stable + 上升沿复拉"
+        # 【第 157 轮】156 的 32 组 sweep 全是乱数 ⇒ 不再猜相位，改成结构性判定：
+        #   A 正常扫帧 / B 置 standby 停输出 / C 恢复 / D 只改 HTOTAL(+150) 看读数跟不跟 / E 精确写回
+        grep -q 'ms7210_input_path_test' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 157 轮没有输入通路结构判定函数"; exit 1; }
+        grep -qF 'VOP_DSP_HTOTAL_HS_END' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 157 轮没有 VOP HTOTAL 寄存器偏移（TRM 0x06c）"; exit 1; }
+        grep -qF '157 A[%u]: ch0=%u ch1=%u ch2=%u' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 157 轮没有 A 组（正常扫帧）读数"; exit 1; }
+        grep -qF '157 B[%u]: ch0=%u ch1=%u ch2=%u' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 157 轮没有 B 组（standby 停输出）读数"; exit 1; }
+        grep -qF '157 C[%u]: 输出已恢复 ch0=%u ch1=%u ch2=%u' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 157 轮没有 C 组（恢复输出）读数"; exit 1; }
+        grep -qF '157 D[%u]: ch0=%u ch1=%u ch2=%u' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 157 轮没有 D 组（HTOTAL +150）读数"; exit 1; }
+        grep -qF '157 E: HTOTAL 已精确写回 %u' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 157 轮没有把 HTOTAL 精确写回并复测"; exit 1; }
+        grep -qF 'ms7210_input_path_test(ms);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 157 轮结构判定没有被调用"; exit 1; }
+        echo "  ✅ ms7210 157：开/停/改 HTOTAL 闭环判定（A/B/C/D/E 五组读数）"
         # 【第 151/152 轮】150 四组 0x1207 全试完 RD0..2 仍全 0，且回读等于写入 ⇒「检测没使能」排除；
         # 反汇编也确认 DVIN 配置序列与原厂逐条一致。151 实机发现两件事：
         #   ① EDID 预读 ret=-1 —— 原因是我们把 0x0012 写成 0x0f，实测只有 0x0e 才能读到 0x50；
