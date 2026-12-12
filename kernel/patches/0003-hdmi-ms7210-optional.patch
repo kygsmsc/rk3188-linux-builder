@@ -58,9 +58,11 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,2071 @@
+@@ -0,0 +1,2149 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -1680,9 +1682,9 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +/* 第 145 轮：一次把 51 个关键寄存器抓下来，再靠「LCDC0 停/开」做差分。
 + * 不去猜哪个寄存器是"输入状态"，让差分自己把会动的寄存器挑出来。 */
 +static const unsigned int ms7210_snap_regs[] = {
-+	/* MISC（时钟/DDC/引脚/频率计） */
-+	0x0007, 0x0009, 0x0012, 0x0013, 0x0016, 0x0019, 0x001e, 0x001f,
-+	0x0079, 0x00a5, 0x00c0,
++	/* MISC（HDMI shell 时钟 / misc clk+reset / 时钟选 / DDC / 引脚 / 频率计 / 音频） */
++	0x0006, 0x0008, 0x000a, 0x0048, 0x0007, 0x0009, 0x0012, 0x0013,
++	0x0016, 0x0019, 0x001e, 0x001f, 0x0079, 0x00a5, 0x00c0,
 +	/* DVIN（输入侧） */
 +	0x1200, 0x1202, 0x1206, 0x1207, 0x1208, 0x1209, 0x120a, 0x120b,
 +	0x1237, 0x1262, 0x1263, 0x1264, 0x1265,
@@ -1735,17 +1737,26 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +				ms7210_snap_regs[i + 2], val[i + 2],
 +				ms7210_snap_regs[i + 3], val[i + 3]);
 +			break;
-+		default:
++		case 3:
 +			dev_err(dev, "snap %s[%02u] %04x=%02x %04x=%02x %04x=%02x\n",
 +				tag, i, ms7210_snap_regs[i], val[i],
 +				ms7210_snap_regs[i + 1], val[i + 1],
 +				ms7210_snap_regs[i + 2], val[i + 2]);
 +			break;
++		case 2:
++			dev_err(dev, "snap %s[%02u] %04x=%02x %04x=%02x\n",
++				tag, i, ms7210_snap_regs[i], val[i],
++				ms7210_snap_regs[i + 1], val[i + 1]);
++			break;
++		default:
++			dev_err(dev, "snap %s[%02u] %04x=%02x\n",
++				tag, i, ms7210_snap_regs[i], val[i]);
++			break;
 +		}
 +	}
 +}
 +
-+static void ms7210_snap_diff(struct ms7210 *ms, const char *tag,
++static void __maybe_unused ms7210_snap_diff(struct ms7210 *ms, const char *tag,
 +			     unsigned int *a, unsigned int *b)
 +{
 +	struct device *dev = &ms->i2c->dev;
@@ -1768,14 +1779,14 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +/* 第 145 轮：把显示器 EDID 整块 128 字节读出来。
 + * 目的：① 判断 0x50 应答的是"真显示器"还是芯片内部仿冒的 EDID；② 看显示器到底支持哪些时序。
 + * 做法：先不打开芯片的 DDC 桥（保持默认），读一次；再打开桥，读一次；两次结果都打出来。 */
-+static int ms7210_edid_read(struct ms7210 *ms, u8 *buf)
++static int ms7210_edid_block(struct ms7210 *ms, unsigned int blk, u8 *buf)
 +{
 +	struct i2c_msg msg[2];
 +	u8 off;
 +	unsigned int k;
 +
 +	for (k = 0; k < 16; k++) {
-+		off = k * 8;
++		off = blk * 128 + k * 8;
 +		msg[0].addr = 0x50;
 +		msg[0].flags = 0;
 +		msg[0].len = 1;
@@ -1788,6 +1799,41 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +			return -1;
 +	}
 +	return 0;
++}
++
++static int ms7210_edid_read(struct ms7210 *ms, u8 *buf)
++{
++	return ms7210_edid_block(ms, 0, buf);
++}
++
++/* CEA-861 扩展块：把里面声明的 VIC（视频模式编号）列出来 */
++static void ms7210_edid_cea(struct ms7210 *ms, const char *tag)
++{
++	struct device *dev = &ms->i2c->dev;
++	u8 b[128];
++	unsigned int i = 4, tagc, len, j;
++	int printed = 0;
++
++	if (ms7210_edid_block(ms, 1, b)) {
++		dev_err(dev, "edid %s: 读扩展块失败\n", tag);
++		return;
++	}
++	dev_err(dev, "edid %s: 扩展块 标记=%02x 版本=%u 起始=%u flags=%02x\n",
++		tag, b[0], b[1], b[2], b[3]);
++	while (i < 127 && b[i]) {
++		tagc = b[i] >> 5;
++		len = b[i] & 0x1f;
++		if (tagc == 2) {
++			dev_err(dev, "edid %s: 视频模式块 %u 个 VIC：", tag, len);
++			for (j = 0; j < len; j++) {
++				printed = 1;
++				dev_err(dev, "edid %s: VIC=%u\n", tag, b[i + 1 + j]);
++			}
++		}
++		i += len + 1;
++	}
++	if (!printed)
++		dev_err(dev, "edid %s: 扩展块里没有视频模式块\n", tag);
 +}
 +
 +static void ms7210_edid_dump(struct ms7210 *ms, const char *tag)
@@ -1843,10 +1889,12 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	struct clk *aclk, *dclk, *hclk;
 +	void __iomem *vop, *grf;
 +	unsigned int sys = 0, dsp1 = 0, ist = 0, io4 = 0, intr = 0, st = 0;
-+	unsigned int a[MS7210_SNAP_N], b[MS7210_SNAP_N], c[MS7210_SNAP_N];
++	unsigned int a[MS7210_SNAP_N];
++	unsigned int v6 = 0, v8 = 0, va = 0, cts = 0;
++	unsigned int sw[8], i;
 +	long c0, c1;
 +
-+	dev_err(dev, "exp: 145 判定开始（30s）：抓 51 个关键寄存器 ×3 次，用「LCDC0 停/开」做差分\n");
++	dev_err(dev, "exp: 146 判定开始（30s）：① 两路 TX 都开时钟，看通道 1 到底活不活；② 通道 0 / 通道 1 各整体配一遍（谁配谁该出图）；③ 回读 swing/pre 与 PLL 分频比；④ 读 EDID 扩展块\n");
 +
 +	/* LCD0/LCDC1 的 IO 电压域钉在 3.3V（bit13/14 写 0，HIWORD 掩码） */
 +	grf = ioremap(RK3188_GRF_BASE, 0x200);
@@ -1900,6 +1948,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	ms7210_write(ms, MS7210_HDMI_TX_MISC_DDC_ENABLE_REG, 0x0f & ~(1 << 0));
 +	msleep(30);
 +	ms7210_edid_dump(ms, "桥读");
++	ms7210_edid_cea(ms, "桥读");
 +	ms7210_write(ms, MS7210_HDMI_TX_MISC_DDC_ENABLE_REG, 0x0f);
 +
 +	/* ③ 清掉 SHELL 里挂着的四个事件（写 1 清） */
@@ -1911,30 +1960,61 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	ms7210_read(ms, 0x0500, &intr);
 +	dev_err(dev, "shell: 清后 INTR=%02x\n", intr);
 +
-+	/* A：LCDC0 在扫帧 */
++	/* ④ A：LCDC0 在扫帧时拍一次快照（对照用） */
 +	ms7210_snap_read(ms, a);
 +	ms7210_snap_dump(ms, "A", a);
 +
-+	/* B：停掉 LCDC0 输出 */
-+	writel(sys | BIT(30), vop + VOP_SYS_CTRL);
-+	writel(1, vop + VOP_CFG_DONE);
-+	mdelay(300);
-+	dev_err(dev, "snap: 已把 LCDC0 standby=1（停输出）\n");
-+	ms7210_snap_read(ms, b);
-+	ms7210_snap_dump(ms, "B", b);
++	/* ⑤ 两个 TX 通道都开「视频/音频时钟」。厂商只给当前通道开，通道 1 一直是黑的；
++	   如果这块板其实接的是 TX1，它的寄存器会因为没时钟而整片读 0 */
++	ms7210_read(ms, 0x0006, &v6);
++	ms7210_update_bits(ms, 0x0006, 0x33, 0x33);
++	ms7210_read(ms, 0x0006, &v8);
++	dev_err(dev, "clk: 0x0006 原=%02x → 现=%02x（0x11<<0 与 0x22<<1 都置位才是 0x33）\n",
++		v6, v8);
 +
-+	/* C：恢复输出 */
-+	writel(sys, vop + VOP_SYS_CTRL);
-+	writel(1, vop + VOP_CFG_DONE);
-+	mdelay(300);
-+	dev_err(dev, "snap: 已恢复 LCDC0 输出\n");
-+	ms7210_snap_read(ms, c);
-+	ms7210_snap_dump(ms, "C", c);
++	ms7210_tx_chan_read(ms, 1, 0x0502, &st);
++	ms7210_tx_chan_read(ms, 1, 0x051d, &cts);
++	ms7210_tx_chan_read(ms, 1, 0x091f, &v8);
++	ms7210_tx_chan_read(ms, 1, 0x0920, &va);
++	dev_err(dev, "ch1: 开钟后 STATUS=%02x CTS=%02x DATA_DRV=%02x PHY_PWR=%02x（全 0 ⇒ 通道 1 无时钟或硬件不存在）\n",
++		st, cts, v8, va);
 +
-+	ms7210_snap_diff(ms, "A/B（扫帧 vs 停输出）", a, b);
-+	ms7210_snap_diff(ms, "A/C（两段都在扫帧）", a, c);
++	/* ⑥ 通道 0：输入正在跑的时候整体重配一次（PLL 重新自校准） */
++	ms7210_program(ms);
++	msleep(200);
++	ms7210_read(ms, 0x0502, &st);
++	ms7210_read(ms, 0x051d, &cts);
++	ms7210_read(ms, 0x090f, &v6);
++	ms7210_read(ms, 0x091f, &v8);
++	ms7210_read(ms, 0x0920, &va);
++	dev_err(dev, "ch0: STATUS=%02x CTS=%02x(bit4=%d) PLL_CFG_SEL=%02x DATA_DRV=%02x PHY_PWR=%02x\n",
++		st, cts, !!(cts & 0x10), v6, v8, va);
 +
-+	dev_err(dev, "判定: A/C 之间应当几乎无差异（同一状态）；A/B 之间若有寄存器变化，那些就是真正的「输入端状态」寄存器\n");
++	/* 幅度/预加重/分频比：厂商 phy_init 写死这几项，我们从来没回读过 */
++	for (i = 0; i < 8; i++) {
++		if (ms7210_tx_chan_read(ms, 0, 0x0923 + i, &sw[i]))
++			sw[i] = 0xee;
++	}
++	dev_err(dev, "ch0 驱动档: 0923=%02x 0924=%02x 0925=%02x 0926=%02x 0927=%02x 0928=%02x 0929=%02x 092a=%02x（前七是 swing/pre，092a 是 PLL 分频比）\n",
++		sw[0], sw[1], sw[2], sw[3], sw[4], sw[5], sw[6], sw[7]);
++
++	/* ⑦ 通道 1 也整体配一遍：板子若接的就是 TX1，这一步应该直接把画面打出来 */
++	ms->hdmi_tx_chan = 1;
++	ms7210_program(ms);
++	msleep(300);
++	ms7210_tx_chan_read(ms, 1, 0x0502, &st);
++	ms7210_tx_chan_read(ms, 1, 0x051d, &cts);
++	ms7210_tx_chan_read(ms, 1, 0x091f, &v8);
++	ms7210_tx_chan_read(ms, 1, 0x0920, &va);
++	ms7210_tx_chan_read(ms, 1, 0x0926, &sw[0]);
++	dev_err(dev, "ch1 配后: STATUS=%02x CTS=%02x(bit4=%d) DATA_DRV=%02x PHY_PWR=%02x MAIN_PO=%02x\n",
++		st, cts, !!(cts & 0x10), v8, va, sw[0]);
++
++	/* ⑧ 切回通道 0 再配一次，两路都保持在工作状态 */
++	ms->hdmi_tx_chan = 0;
++	ms7210_program(ms);
++	msleep(200);
++	dev_err(dev, "判定: ch1 的 STATUS/CTS 非 0 ⇒ 通道 1 是活的，屏幕这时候应亮（下一轮就把通道钉成 1）；ch0 的 0923..0929 与厂商值一致 ⇒ swing/pre 没问题\n");
 +	iounmap(vop);
 +	of_node_put(np);
 +}
