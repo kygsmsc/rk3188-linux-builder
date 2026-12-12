@@ -55,9 +55,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,1982 @@
+@@ -0,0 +1,1945 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -1674,26 +1675,28 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	return sum;
 +}
 +
-+static void ms7210_chip_dump(struct ms7210 *ms, const char *tag)
++static void ms7210_chip_dump(struct ms7210 *ms, const char *tag, unsigned int chan)
 +{
 +	struct device *dev = &ms->i2c->dev;
++	unsigned int o = chan * MS7210_HDMI_TX_CHN_REG_ADDRESS_OFST;
 +	unsigned int st = 0, im = 0, dvi = 0, mode = 0, ctrl = 0, cfg = 0;
-+	unsigned int rgben = 0, swrst = 0, mute = 0, cts = 0, info = 0;
++	unsigned int rgben = 0, swrst = 0, mute = 0, cts = 0, info = 0, intr = 0;
 +
-+	ms7210_read(ms, MS7210_HDMI_TX_SHELL_STATUS_REG, &st);
-+	ms7210_read(ms, MS7210_HDMI_TX_SHELL_INT_MASK_REG, &im);
-+	ms7210_read(ms, MS7210_HDMI_TX_SHELL_DVI_REG, &dvi);
-+	ms7210_read(ms, MS7210_HDMI_TX_SHELL_MODE_REG, &mode);
-+	ms7210_read(ms, MS7210_HDMI_TX_SHELL_CTRL_REG, &ctrl);
-+	ms7210_read(ms, MS7210_HDMI_TX_SHELL_CFG_REG, &cfg);
-+	ms7210_read(ms, MS7210_HDMI_TX_SHELL_RGBEN_REG, &rgben);
-+	ms7210_read(ms, MS7210_HDMI_TX_SHELL_SWRST_REG, &swrst);
-+	ms7210_read(ms, MS7210_HDMI_TX_SHELL_AVMUTE_REG, &mute);
-+	ms7210_read(ms, MS7210_HDMI_TX_SHELL_CTS_STABLE_REG, &cts);
-+	ms7210_read(ms, MS7210_HDMI_TX_SHELL_INFO_STATUS_REG, &info);
-+	dev_err(dev, "%s SHELL: STATUS=%02x IM=%02x DVI=%02x MODE=%02x CTRL=%02x CFG=%02x RGBEN=%02x SWRST=%02x AVMUTE=%02x CTS=%02x(hpd/stable=%d) INFO=%02x\n",
-+		tag, st, im, dvi, mode, ctrl, cfg, rgben, swrst, mute,
-+		cts, !!(cts & 0x10), info);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_INTERRUPT_REG + o, &intr);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_STATUS_REG + o, &st);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_INT_MASK_REG + o, &im);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_DVI_REG + o, &dvi);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_MODE_REG + o, &mode);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_CTRL_REG + o, &ctrl);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_CFG_REG + o, &cfg);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_RGBEN_REG + o, &rgben);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_SWRST_REG + o, &swrst);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_AVMUTE_REG + o, &mute);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_CTS_STABLE_REG + o, &cts);
++	ms7210_read(ms, MS7210_HDMI_TX_SHELL_INFO_STATUS_REG + o, &info);
++	dev_err(dev, "%s[%u] INT=%02x STATUS=%02x IM=%02x DVI=%02x MODE=%02x CTRL=%02x CFG=%02x RGBEN=%02x SWRST=%02x AVMUTE=%02x CTS=%02x(bit4=%d) INFO=%02x\n",
++		tag, chan, intr, st, im, dvi, mode, ctrl, cfg, rgben, swrst,
++		mute, cts, !!(cts & 0x10), info);
 +}
 +
 +static void ms7210_vop1_work(struct work_struct *work)
@@ -1704,18 +1707,13 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	struct device_node *np;
 +	struct clk *aclk, *dclk, *hclk;
 +	void __iomem *vop;
-+	unsigned int sys = 0, dsp1 = 0;
-+	unsigned int ht0 = 0, vt0 = 0, ht1 = 0, vt1 = 0, hsw1 = 0, vsw1 = 0;
-+	unsigned int hv = 0, rd0 = 0, rd1 = 0, rd2 = 0;
-+	unsigned int cts = 0, fctl = 0, fout = 0, cclk = 0;
-+	unsigned int tmp = 0, dbg = 0, ro = 0;
++	unsigned int sys = 0, dsp1 = 0, fout[8], fctl = 0;
++	unsigned int on_max = 0, on_min = 255, off_max = 0, off_min = 255;
++	unsigned int hv = 0, rd0 = 0, rd1 = 0, rd2 = 0, i;
 +	long c0, c1;
-+	u8 edid[8];
-+	int i, n, ok;
-+	int edid_ok = 0;
-+	struct i2c_msg msg[2];
++	int chan;
 +
-+	dev_err(dev, "exp: 143 判定开始（30s）：① 时序寄存器是「配置」还是「实测」；② 显示器会不会应答 EDID；③ TX 侧状态\n");
++	dev_err(dev, "exp: 144 判定开始（30s）：① 频率计是不是真在量 LCDC0 的 PCLK；② 两个 TX 通道都配一遍\n");
 +
 +	np = of_find_node_by_path("/vop@1010c000");
 +	if (np) {
@@ -1729,122 +1727,88 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		if (!IS_ERR(hclk))
 +			clk_prepare_enable(hclk);
 +		vop = ioremap(RK3188_VOP0_BASE, 0x100);
-+		if (vop) {
-+			sys = readl(vop + VOP_SYS_CTRL);
-+			dsp1 = readl(vop + VOP_DSP_CTRL1);
-+			dev_err(dev, "vop0: SYS=0x%08x（standby=%d win0_en=%d）DSP1=0x%08x（dsp_blank=%d）\n",
-+				sys, !!(sys & BIT(30)), !!(sys & 1), dsp1,
-+				!!(dsp1 & BIT(24)));
-+			iounmap(vop);
++		if (!vop) {
++			dev_err(dev, "vop0: ioremap 失败\n");
++			of_node_put(np);
++			return;
 +		}
++
++		sys = readl(vop + VOP_SYS_CTRL);
++		dsp1 = readl(vop + VOP_DSP_CTRL1);
++		dev_err(dev, "vop0: SYS=0x%08x（standby=%d win0_en=%d）DSP1=0x%08x（dsp_blank=%d）\n",
++			sys, !!(sys & BIT(30)), !!(sys & 1), dsp1, !!(dsp1 & BIT(24)));
++
 +		c0 = ms7210_irq_count("1010c000.vop");
-+		msleep(1000);
++		msleep(500);
 +		c1 = ms7210_irq_count("1010c000.vop");
-+		dev_err(dev, "vop0: vop 中断计数 %ld → %ld（1s 增量 %ld）\n",
++		dev_err(dev, "vop0: vop 中断计数 %ld → %ld（0.5s 增量 %ld）\n",
 +			c0, c1, (c0 >= 0 && c1 >= 0) ? c1 - c0 : -1L);
++
++		/* -------- ① 频率计：先确认它是个"活"计数器 -------- */
++		ms7210_update_bits(ms, MS7210_MISC_DVIN_ENABLE_REG, 0x04, 0x04);
++		ms7210_update_bits(ms, MS7210_MISC_DVIN_RESET_REG, 0x01, 0x01);
++		ms7210_write(ms, MS7210_MISC_FREQ_CTRL_REG, 0x07);
++		mdelay(10);
++		ms7210_read(ms, MS7210_MISC_FREQ_CTRL_REG, &fctl);
++		for (i = 0; i < 8; i++) {
++			ms7210_read(ms, MS7210_MISC_FREQ_OUT_L_REG, &fout[i]);
++			if (fout[i] > on_max)
++				on_max = fout[i];
++			if (fout[i] < on_min)
++				on_min = fout[i];
++			msleep(60);
++		}
++		dev_err(dev, "freq: FREQ_CTRL=0x%02x，LCDC0 在扫帧时连采 8 次：%02x %02x %02x %02x %02x %02x %02x %02x（min=%u max=%u）\n",
++			fctl, fout[0], fout[1], fout[2], fout[3], fout[4],
++			fout[5], fout[6], fout[7], on_min, on_max);
++
++		/* -------- 把源停掉，看频率计会不会跟着变 -------- */
++		writel(sys | BIT(30), vop + VOP_SYS_CTRL);	/* standby=1：停输出（其它位保持） */
++		writel(1, vop + VOP_CFG_DONE);
++		mdelay(200);
++		dev_err(dev, "freq: 已把 LCDC0 standby=1（停输出）\n");
++		for (i = 0; i < 8; i++) {
++			ms7210_read(ms, MS7210_MISC_FREQ_OUT_L_REG, &fout[i]);
++			if (fout[i] > off_max)
++				off_max = fout[i];
++			if (fout[i] < off_min)
++				off_min = fout[i];
++			msleep(60);
++		}
++		dev_err(dev, "freq: 停输出后连采 8 次：%02x %02x %02x %02x %02x %02x %02x %02x（min=%u max=%u）\n",
++			fout[0], fout[1], fout[2], fout[3], fout[4],
++			fout[5], fout[6], fout[7], off_min, off_max);
++
++		/* 恢复输出 */
++		writel(sys, vop + VOP_SYS_CTRL);	/* 恢复原值（standby=0） */
++		writel(1, vop + VOP_CFG_DONE);
++		mdelay(200);
++		ms7210_read(ms, MS7210_DVIN_HVDET_REG, &hv);
++		ms7210_read(ms, MS7210_DVIN_HVDET_RD0_REG, &rd0);
++		ms7210_read(ms, MS7210_DVIN_HVDET_RD1_REG, &rd1);
++		ms7210_read(ms, MS7210_DVIN_HVDET_RD2_REG, &rd2);
++		dev_err(dev, "freq: 恢复输出，HVDET=0x%02x RD=%02x %02x %02x\n",
++			hv, rd0, rd1, rd2);
++		dev_err(dev, "freq: ⇒ %s\n",
++			(off_max < on_min || off_max == 0) ?
++				"停输出后计数明显变小/归零 ⇒ 频率计量的就是 LCDC0 的 PCLK，输入端**通着**" :
++				"停输出后计数几乎没变 ⇒ 这个数不是来自 LCDC0，输入端仍未证实");
++		iounmap(vop);
 +		of_node_put(np);
 +	} else {
 +		dev_err(dev, "vop0: 找不到 /vop@1010c000 节点\n");
 +	}
 +
-+	/* ---------- ① 时序寄存器：是"我们写的配置"还是"芯片实测被硬件写回" ---------- */
-+	ms7210_update_bits(ms, MS7210_MISC_DVIN_ENABLE_REG, 0x04, 0x04);
-+	ms7210_update_bits(ms, MS7210_MISC_DVIN_RESET_REG, 0x01, 0x01);
-+	mdelay(20);
-+	ms7210_read(ms, MS7210_DVIN_HT_L_REG, &tmp);
-+	ms7210_read(ms, MS7210_DVIN_HT_H_REG, &hv);
-+	ht0 = tmp | ((hv & 0xff) << 8);
-+	ms7210_read(ms, MS7210_DVIN_VT_L_REG, &tmp);
-+	ms7210_read(ms, MS7210_DVIN_VT_H_REG, &hv);
-+	vt0 = tmp | ((hv & 0xff) << 8);
-+
-+	/* 故意写一组绝不可能"被测出来"的哨兵值，看芯片会不会覆盖它 */
-+	ms7210_write16(ms, MS7210_DVIN_HT_L_REG, 0x1111);
-+	ms7210_write16(ms, MS7210_DVIN_VT_L_REG, 0x2222);
-+	ms7210_write16(ms, MS7210_DVIN_HSW_L_REG, 0x0033);
-+	ms7210_write16(ms, MS7210_DVIN_VSW_L_REG, 0x0044);
-+	msleep(150);
-+	ms7210_read(ms, MS7210_DVIN_HT_L_REG, &tmp);
-+	ms7210_read(ms, MS7210_DVIN_HT_H_REG, &hv);
-+	ht1 = tmp | ((hv & 0xff) << 8);
-+	ms7210_read(ms, MS7210_DVIN_VT_L_REG, &tmp);
-+	ms7210_read(ms, MS7210_DVIN_VT_H_REG, &hv);
-+	vt1 = tmp | ((hv & 0xff) << 8);
-+	ms7210_read(ms, MS7210_DVIN_HSW_L_REG, &hsw1);
-+	ms7210_read(ms, MS7210_DVIN_VSW_L_REG, &vsw1);
-+
-+	dev_err(dev, "seq: 写哨兵前 HT=%u VT=%u；写 0x1111/0x2222/0x33/0x44 后回读 HT=%u VT=%u HSW=%u VSW=%u\n",
-+		ht0, vt0, ht1, vt1, hsw1, vsw1);
-+	if (ht1 == 0x1111 && vt1 == 0x2222)
-+		dev_err(dev, "seq: ⇒ 这几个是**只写配置寄存器**，回读只会看到自己写的值；142 轮那组 1650/750 是「我们自己写进去的」，不是芯片实测\n");
-+	else
-+		dev_err(dev, "seq: ⇒ 芯片把哨兵覆盖成了 HT=%u VT=%u，说明它是**硬件实测寄存器**（有输入在更新它）\n",
-+			ht1, vt1);
-+
-+	/* ---------- ② 让芯片去问显示器要 EDID（HPD/DDC 通路在不在） ---------- */
-+	ms7210_read(ms, MS7210_HDMI_TX_MISC_DDC_DEBUG_REG, &dbg);
-+	ms7210_read(ms, MS7210_HDMI_TX_MISC_DDC_RO_REG, &ro);
-+	dev_err(dev, "ddc: 使能前 DDC_DEBUG=0x%02x DDC_RO=0x%02x\n", dbg, ro);
-+
-+	ms7210_write(ms, MS7210_HDMI_TX_MISC_DDC_CTRL_REG, 0xff);
-+	ms7210_write(ms, MS7210_HDMI_TX_MISC_DDC_ENABLE_REG, 0x0f & ~(1 << 0));
-+	msleep(30);
-+
-+	ok = 1;
-+	for (i = 0; i < 1; i++) {
-+		u8 off = 0;
-+		msg[0].addr = 0x50;
-+		msg[0].flags = 0;
-+		msg[0].len = 1;
-+		msg[0].buf = &off;
-+		msg[1].addr = 0x50;
-+		msg[1].flags = I2C_M_RD;
-+		msg[1].len = 8;
-+		msg[1].buf = edid;
-+		n = i2c_transfer(ms->i2c->adapter, msg, 2);
-+		if (n != 2) {
-+			ok = 0;
-+			dev_err(dev, "ddc: 读 0x50 失败（i2c_transfer=%d）→ 显示器没应答（HPD/DDC 不通）\n", n);
-+		}
++	/* -------- ② 两个 TX 通道各配一遍（可能板子用的是通道 1） -------- */
++	for (chan = 0; chan < 2; chan++) {
++		ms->hdmi_tx_chan = chan;
++		ms7210_program(ms);
++		msleep(200);
++		ms7210_chip_dump(ms, "tx", chan);
 +	}
-+	ms7210_read(ms, MS7210_HDMI_TX_MISC_DDC_DEBUG_REG, &dbg);
-+	ms7210_read(ms, MS7210_HDMI_TX_MISC_DDC_RO_REG, &ro);
-+	dev_err(dev, "ddc: 读后 DDC_DEBUG=0x%02x DDC_RO=0x%02x\n", dbg, ro);
-+	ms7210_write(ms, MS7210_HDMI_TX_MISC_DDC_ENABLE_REG, 0x0f);
++	ms->hdmi_tx_chan = 0;
 +
-+	if (ok && edid[0] == 0x00 && edid[1] == 0xff && edid[2] == 0xff &&
-+	    edid[6] == 0xff && edid[7] == 0x00) {
-+		edid_ok = 1;
-+		dev_err(dev, "ddc: 读到 EDID 头 %02x %02x %02x %02x %02x %02x %02x %02x → 显示器在线、DDC 通路通\n",
-+			edid[0], edid[1], edid[2], edid[3], edid[4], edid[5], edid[6], edid[7]);
-+	} else if (ok) {
-+		dev_err(dev, "ddc: 0x50 有应答但内容不像 EDID：%02x %02x %02x %02x %02x %02x %02x %02x\n",
-+			edid[0], edid[1], edid[2], edid[3], edid[4], edid[5], edid[6], edid[7]);
-+	}
-+
-+	/* ---------- ③ TX 侧、输入侧其余状态 ---------- */
-+	ms7210_chip_dump(ms, "tx:");
-+	ms7210_read(ms, MS7210_MISC_FREQ_CTRL_REG, &fctl);
-+	ms7210_read(ms, MS7210_MISC_FREQ_OUT_L_REG, &fout);
-+	ms7210_read(ms, MS7210_HDMI_TX_MISC_HDMI_CTS_CLK_REG, &cclk);
-+	ms7210_read(ms, MS7210_DVIN_HVDET_REG, &hv);
-+	ms7210_read(ms, MS7210_DVIN_HVDET_RD0_REG, &rd0);
-+	ms7210_read(ms, MS7210_DVIN_HVDET_RD1_REG, &rd1);
-+	ms7210_read(ms, MS7210_DVIN_HVDET_RD2_REG, &rd2);
-+	ms7210_read(ms, MS7210_HDMI_TX_SHELL_CTS_STABLE_REG, &cts);
-+	dev_err(dev, "chip: FREQ_CTRL=0x%02x FREQ_OUT=0x%02x CTS_CLK=0x%02x HVDET=0x%02x RD=%02x %02x %02x CTS_STABLE=0x%02x\n",
-+		fctl, fout, cclk, hv, rd0, rd1, rd2, cts);
-+
-+	dev_err(dev, "判定: %s；%s\n",
-+		(ht1 == 0x1111) ? "DVIN 时序寄存器只写（142 轮读数无效）" :
-+				  "DVIN 时序寄存器被硬件实测更新（输入确实在动）",
-+		edid_ok ? "显示器 EDID 能读到（线材/HPD/DDC 正常）" :
-+			  "读不到显示器 EDID（HPD/DDC/线材/接口可疑）");
-+
-+	/* 把时序恢复正常（哨兵写坏了，必须重配一遍） */
-+	ms7210_program(ms);
-+	msleep(300);
-+	ms7210_chip_dump(ms, "tx+");
++	dev_err(dev, "判定: 见上面 freq: ⇒ 那行（输入端通/没通）；tx[0]/tx[1] 两行看哪一路在发\n");
 +}
 +
 +/* /sys/bus/i2c/devices/2-002b/reprogram ：写任意内容即重配一次 */
