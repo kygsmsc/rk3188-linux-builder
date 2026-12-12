@@ -74,9 +74,11 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,2793 @@
+@@ -0,0 +1,2895 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -100,6 +102,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +#include <linux/kernel.h>
 +#include <linux/math64.h>
 +#include <linux/sysfs.h>
++#include <linux/gpio.h>
 +#include <linux/gpio/consumer.h>
 +#include <linux/io.h>	/* 第 133 轮临时诊断：ioremap/readl 读 GRF 引脚复用，用完即删 */
 +#include <linux/clk.h>	/* 第 136 轮临时实验：按 vop 节点索引取 aclk/dclk/hclk */
@@ -2348,6 +2351,104 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		v0, v1, v1 - v0, lr1, t1, p1);
 +}
 +
++/*
++ * 第 158 轮：原厂 board init 的最后一步是 enable_vga_display() → gpio_set_value(vga_ctl, 1)。
++ * 我们的内核从头到尾不做这一步。这里把「IOMUX 还是纯 GPIO、而且没人占用」的脚逐个拉高，
++ * 用 MS7210 自己的 DVIN 实测值当探测器：某个脚一拉高 ch0 就从常数跳到 ~1650，
++ * 它就是原厂那个 vga_ctl（或者同一条显示通路上的使能脚）。
++ * 只扫 bank1..bank3（32..127）：bank0 全是系统脚（电源、看门狗、USB、LED、RTC），不碰。
++ */
++static void ms7210_vga_ctl_sweep(struct ms7210 *ms)
++{
++	struct device *dev = &ms->i2c->dev;
++	void __iomem *grf;
++	unsigned int g, i, tried = 0, muxed = 0, busy = 0;
++	unsigned int b0, b1, b2, h0, h1, h2;
++	unsigned int found = 0xffff;
++
++	grf = ioremap(RK3188_GRF_BASE, 0x400);
++	if (!grf) {
++		dev_err(dev, "158: GRF ioremap 失败\n");
++		return;
++	}
++
++	b0 = ms7210_dvin_measure_ch(ms, 0);
++	b1 = ms7210_dvin_measure_ch(ms, 1);
++	b2 = ms7210_dvin_measure_ch(ms, 2);
++	dev_err(dev, "158 基线: ch0=%u ch1=%u ch2=%u（每个脚拉高后跟这组比）\n",
++		b0, b1, b2);
++
++	for (g = 32; g < 128 && found == 0xffff; g++) {
++		unsigned int off, sh, mux;
++
++		switch (g) {
++		case 38:	/* 拉高即重启（已实测） */
++		case 106:	/* MS7210 使能脚，我们自己在用 */
++		case 120:	/* MDIO */
++		case 121:	/* MDC */
++		case 122:	/* PHY 电源 */
++			continue;
++		}
++
++		off = 0x80 + (g / 8) * 4;
++		sh = (g % 8) * 2;
++		mux = (readl(grf + off) >> sh) & 0x3;
++		if (mux != 0) {
++			muxed++;	/* 已经被 IOMUX 交给外设（UART/eMMC/RMII/LCD），别踩 */
++			continue;
++		}
++
++		if (gpio_request(g, "158-vga-ctl")) {
++			busy++;		/* 已经被别的驱动或 DT hog 占了 */
++			continue;
++		}
++		tried++;
++
++		gpio_direction_output(g, 1);
++		mdelay(60);
++		h0 = ms7210_dvin_measure_ch(ms, 0);
++		h1 = ms7210_dvin_measure_ch(ms, 1);
++		h2 = ms7210_dvin_measure_ch(ms, 2);
++
++		if (h0 != b0 || h1 != b1 || h2 != b2) {
++			dev_err(dev,
++				"158 脚 %u 拉高后变了: ch0=%u ch1=%u ch2=%u（基线 %u/%u/%u）\n",
++				g, h0, h1, h2, b0, b1, b2);
++			if (h1 > 300 && h1 < 4000 && h1 != b1)
++				found = g;	/* ch1 落在 vtotal 量程 = 像量到真时序了 */
++		}
++
++		if (found == 0xffff) {
++			gpio_set_value(g, 0);
++			gpio_direction_input(g);
++			gpio_free(g);
++		}
++	}
++
++	if (found != 0xffff) {
++		dev_err(dev, "158 命中: 脚 %u 保持高电平，连量三次（若这里变正常，下一轮就把它做成固定 hog）\n",
++			found);
++		for (i = 0; i < 3; i++) {
++			h0 = ms7210_dvin_measure_ch(ms, 0);
++			h1 = ms7210_dvin_measure_ch(ms, 1);
++			h2 = ms7210_dvin_measure_ch(ms, 2);
++			dev_err(dev, "158 命中后[%u]: ch0=%u ch1=%u ch2=%u\n",
++				i, h0, h1, h2);
++		}
++	} else {
++		dev_err(dev,
++			"158 结论: 试了 %u 个空闲脚（跳过 %u 个被复用、%u 个已被占），没有一个能改变读数\n",
++			tried, muxed, busy);
++		h0 = ms7210_dvin_measure_ch(ms, 0);
++		h1 = ms7210_dvin_measure_ch(ms, 1);
++		h2 = ms7210_dvin_measure_ch(ms, 2);
++		dev_err(dev, "158 复查: ch0=%u ch1=%u ch2=%u（应仍等于基线）\n",
++			h0, h1, h2);
++	}
++
++	iounmap(grf);
++}
++
 +static void ms7210_vop1_work(struct work_struct *work)
 +{
 +	struct ms7210 *ms = container_of(to_delayed_work(work),
@@ -2369,6 +2470,9 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	long c0, c1;
 +
 +	dev_err(dev, "exp: 148 判定开始（30s）：① 数 TX 时钟域的 16ms 计数器（芯片到底有没有收到 PCLK）；② 读 lane rate 检测；③ 纯红常量 RGB 测试（TMDS 通不通）\n");
++
++	/* 第 158 轮：补原厂 board init 最后那一步（vga_ctl=1），用读数当探测器找这个脚 */
++	ms7210_vga_ctl_sweep(ms);
 +
 +	/* 第 157 轮：先做「输入通路到底连没连上」的结构性判定（开/停/改 HTOTAL 闭环） */
 +	ms7210_input_path_test(ms);
@@ -2726,7 +2830,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	if (!ms)
 +		return -ENOMEM;
 +
-+	dev_err(dev, "ms7210 驱动版本: 第 157 轮 v2 已装载（含 A/B/C/D/E 输入通路因果判定）\n");
++	dev_err(dev, "ms7210 驱动版本: 第 158 轮 已装载（含 vga_ctl 空闲脚扫描）\n");
 +
 +	ms->i2c = i2c;
 +	ms->hdmi_tx_chan = 0;
