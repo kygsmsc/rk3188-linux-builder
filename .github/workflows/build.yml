@@ -1181,6 +1181,25 @@ jobs:
         grep -qF 'ms7210_dvin_detect_probe(ms);' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 150 轮 DVIN 实测扫描没有被调用"; exit 1; }
         echo "  ✅ ms7210 150：DVIN 实测触发（0x1207=0x10 + 0x1237=0x01）+ 4 组控制位扫描"
+        # 【第 151 轮】150 四组 0x1207 全试完，RD0..2 仍是 0，且回读值等于写入值
+        #   ⇒ 「检测没使能」这条排除。反汇编也确认 DVIN 配置序列与原厂逐条一致。
+        # 本轮两件事：① 照原厂顺序「先读 EDID 再 config_video」（我们一直是先 config）；
+        #   ② 用 LCDC0「停—开」做差分，判决芯片到底有没有对这条输入起反应。
+        grep -qF 'static int ms7210_edid_read(struct ms7210 *ms, u8 *buf);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 151 轮 EDID 预读缺少前置声明"; exit 1; }
+        grep -qF '151 EDID 预读: ret=%d' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 151 轮 program() 没有先读 EDID"; exit 1; }
+        grep -qF '151 差分: 输出开 STATUS=%02x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 151 轮没有 LCDC0 停/开差分判决"; exit 1; }
+        grep -qF 'writel(sys_keep | BIT(30), vop + VOP_SYS_CTRL);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 151 轮没有真把 LCDC0 置 standby"; exit 1; }
+        grep -qF 'vop0: DSP0=0x%08x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 151 轮没有打印 VOP0 DSP_CTRL0"; exit 1; }
+        grep -qF '151 复配后: STATUS=%02x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 151 轮没有 EDID 之后的重配置"; exit 1; }
+        grep -qF '0x000b, 0x00c1,' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 151 轮 0x000b/0x00c1 没进快照表"; exit 1; }
+        echo "  ✅ ms7210 151：EDID 预读 + LCDC0 停/开差分 + 0x000b/0x00c1 快照 + EDID 后复配"
         python3 - /tmp/chk-dtb.dts << 'PYEOF'
         import re, sys
         src = open(sys.argv[1], encoding='utf-8').read()
