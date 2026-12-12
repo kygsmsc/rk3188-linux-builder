@@ -1083,7 +1083,7 @@ jobs:
           || { echo "❌ 判定实验没打上（VOP1 基址缺失）"; exit 1; }
         grep -q 'schedule_delayed_work(&ms->vop1_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 判定实验没被调度（schedule vop1_work 缺失）"; exit 1; }
-        echo "  ✅ ms7210 判定实验：30s 后做频率计差分（停 LCDC0 看变不变）+ 两个 TX 通道各配一遍"
+        echo "  ✅ ms7210 判定实验：30s 后抓 51 个寄存器 ×3 状态做差分 + 读完整 EDID（裸读/桥读各一次）"
         # 【第 136 轮】修 135 轮暴露的两个坑：① 时钟必须按 vop 节点索引取（全局名取不到，-ENOENT）；
         # ② 实验打印必须用 KERN_ERR（systemd 接手控制台后 loglevel=4，INFO 全被丢）。
         grep -q 'of_clk_get(np, 1)' drivers/video/ms7210/ms7210.c \
@@ -1097,14 +1097,18 @@ jobs:
           || { echo "❌ 142 轮缺少中断计数函数"; exit 1; }
         grep -q '1010c000.vop' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 142 轮没读 LCDC0 的中断计数"; exit 1; }
-        grep -q 'freq: 停输出后连采 8 次' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 144 轮没有做「停掉 LCDC0 看频率计变不变」的差分测试"; exit 1; }
-        grep -q 'ms7210_chip_dump' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 144 轮缺少 TX 通道 dump"; exit 1; }
-        grep -qF '[%u] INT=%02x STATUS=' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 144 轮的 dump 没有按通道分开"; exit 1; }
-        grep -q 'exp: 144 判定开始' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 144 轮缺少开始标记（exp: 144 判定开始）"; exit 1; }
+        grep -q 'ms7210_snap_diff' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 145 轮没有做「51 个寄存器 ×3 状态」的差分"; exit 1; }
+        grep -qF 'diff %s: %u 个寄存器一个都没变' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 145 轮的差分结果没有打出来"; exit 1; }
+        grep -q 'ms7210_edid_dump' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 145 轮没有读完整 EDID"; exit 1; }
+        grep -qF 'edid %s: 头=%02x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 145 轮的 EDID 没有解厂商/名字"; exit 1; }
+        grep -qF 'snap %s[%02u]' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 145 轮的寄存器快照没有按 5 个一组打"; exit 1; }
+        grep -q 'exp: 145 判定开始' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 145 轮缺少开始标记（exp: 145 判定开始）"; exit 1; }
         grep -q 'msecs_to_jiffies(30000)' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 142 轮实验没延到 30s"; exit 1; }
         echo "  ✅ ms7210 输入端判定：LCDC0 中断计数 + 芯片自报 HT/VT/HVDET/FREQ"
