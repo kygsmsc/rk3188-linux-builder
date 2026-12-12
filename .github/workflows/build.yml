@@ -1107,40 +1107,63 @@ jobs:
           || { echo "❌ 145 轮的 EDID 没有解厂商/名字"; exit 1; }
         grep -qF 'snap %s[%02u]' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 145 轮的寄存器快照没有按 5 个一组打"; exit 1; }
-        grep -q 'exp: 146 判定开始' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 146 轮缺少开始标记（exp: 146 判定开始）"; exit 1; }
-        # 【第 146 轮】这一轮要验「是不是配错了 TX 通道」：芯片有两个 TX 通道（寄存器差 0x100），
-        # 厂商默认只给当前通道开时钟，另一路整片读 0。若板子实际接的是 TX1，那 145 轮所有读数
-        # 都是「一个没人接的通道」的完美配置 —— 这正是"寄存器全对、屏幕上没信号"的典型长相。
-        #   ① 两路时钟都开（0x0006 写 0x33），再看通道 1 的 STATUS/CTS/DATA_DRV/PHY_PWR；
-        #   ② 通道 0 与通道 1 各整体配一遍（谁配谁出图）；
-        #   ③ 回读 swing/pre 与 PLL 分频比（0x0923..0x092a）——厂商写死但从未验证过；
-        #   ④ 读 EDID 扩展块，列出电视声明的 VIC。
-        grep -qF 'clk: 0x0006 原=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 146 轮没有把两路 TX 时钟都打开"; exit 1; }
-        grep -q 'ms7210_update_bits(ms, 0x0006, 0x33, 0x33)' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 146 轮没有真的写 0x33 开两路时钟"; exit 1; }
-        grep -qF 'ch1: 开钟后 STATUS=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 146 轮没有读通道 1 的状态"; exit 1; }
-        grep -q 'ms7210_tx_chan_read(ms, 1, 0x0502' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 146 轮通道 1 的读法不对（必须 tx_chan_read(chan=1)）"; exit 1; }
-        grep -qF 'ch0 驱动档: 0923=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 146 轮没有回读 swing/pre/分频比"; exit 1; }
-        grep -qF 'ch1 配后: STATUS=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 146 轮没有把通道 1 整体配一遍"; exit 1; }
-        grep -q 'ms->hdmi_tx_chan = 1;' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 146 轮没有切到通道 1"; exit 1; }
-        grep -q 'ms->hdmi_tx_chan = 0;' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 146 轮没有切回通道 0（两路都要保持工作）"; exit 1; }
-        grep -q 'ms7210_edid_block' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 146 轮没有按块读 EDID（读不了扩展块）"; exit 1; }
-        grep -qF 'edid %s: 扩展块 标记=%02x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 146 轮没有解析 EDID 扩展块"; exit 1; }
-        grep -q 'ms7210_edid_cea' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 146 轮没有列出电视声明的 VIC"; exit 1; }
-        grep -q 'msecs_to_jiffies(30000)' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 142 轮实验没延到 30s"; exit 1; }
-        echo "  ✅ ms7210 通道判定：两路 TX 都开时钟 + 通道 0/1 各配一遍 + swing/pre 回读 + EDID 扩展块"
+        grep -q 'exp: 148 判定开始' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 148 轮缺少开始标记（exp: 148 判定开始）"; exit 1; }
+        # 【第 148 轮】两条硬判据 + 一条可视判据：
+        #   ① SHELL(0x051e/1f/20) 的 16ms 计数器——它跑在 TX 时钟域，而 TX 时钟源被设成
+        #      "来自 DVIN 像素时钟" ⇒ 只要芯片真收到 PCLK，1s 必须涨；不涨 = 没收到 PCLK。
+        #   ② LR_FREQ_DET(0x0521) 等 lane 检测寄存器。
+        #   ③ 纯红常量输出（0x0510/11/12 + RGBEN 0x0513）——只测 TMDS+时序，与像素数据无关。
+        grep -qF 'cnt16ms 基线: t0=%06x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 148 轮没有数 16ms 计数器（判 PCLK 的唯一硬证据）"; exit 1; }
+        grep -qF 'cnt16ms 写后: t2=%06x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 148 轮没有做「写 0x0003 前后」的计数器对比"; exit 1; }
+        grep -qF 'ms7210_write(ms, 0x0003, 0x5a)' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 148 轮没有照原厂 SDK 写 0x0003=0x5a"; exit 1; }
+        grep -qF 'misc: 0003=%02x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 148 轮没有读 0x0003/0x0004"; exit 1; }
+        grep -qF 'chip: 1000=%02x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 148 轮没有读 0x1000/0x1001（原厂版本号寄存器）"; exit 1; }
+        grep -qF 'ms7210_read(ms, 0x0520, &va)' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 148 轮没有读 0x0520（CNT16MS_H）"; exit 1; }
+        grep -qF 'lane: LR_FREQ_DET=%02x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 148 轮没有读 lane rate 检测"; exit 1; }
+        grep -qF 'ms7210_write(ms, 0x0513, 0x01)' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 148 轮没有打开纯红输出（RGBEN=0x01）"; exit 1; }
+        grep -qF '纯红: RGBEN=%02x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 148 轮没有回读纯红状态"; exit 1; }
+        grep -qF 'ms7210_hdmi_tx_set_swing(ms);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 147 轮没把强档接进 program"; exit 1; }
+        grep -qF 'MAIN_PO0_1_REG, 0xdd' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 147 轮强档没写 MAIN_PO0_1=0xdd"; exit 1; }
+        grep -qF '弱档: STATUS=%02x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 147 轮没有做强/弱档对切"; exit 1; }
+        echo "  ✅ ms7210 148：TX 时钟计数器 + lane 检测 + 纯红常量输出（判 TMDS 通不通）"
+        # 【第 149 轮】反汇编原厂 3-boot.img 内核后照抄的三组写入（厂商 Linux 驱动一条都没有）：
+        #   ① 0x0003 = 0x5a、0x1000 = 0x5a（原厂 probe 的自检写，0x1000 原本是 0x27）
+        #   ② 0x1281 bit[2:0] = 0b101（dvin_phase_adjust(1,1)，必须在 DVIN 关闭窗口里写）
+        #   ③ 0x0934/0x0930/0x0932/0x0913 = 29/23/11/03（Android 多做的 PHY 补写）
+        grep -q 'ms7210_android_extra_init' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 149 轮没有把原厂三组写入加进驱动"; exit 1; }
+        grep -qF 'ms7210_write(ms, 0x1000, 0x5a)' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 149 轮没有照原厂写 0x1000=0x5a（原厂 0x1000 本来是 0x27）"; exit 1; }
+        grep -qF 'ms7210_update_bits(ms, 0x1281, 0x07, 0x05)' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 149 轮没有写相位 0x1281=0b101"; exit 1; }
+        grep -qF '149 写后: 0003=%02x 1000=%02x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 149 轮没有把两条 0x5a 的回读打出来"; exit 1; }
+        grep -qF '149 相位: 1281 bit[2:0]=%02x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 149 轮没有回读 0x1281"; exit 1; }
+        grep -qF 'ms7210_write(ms, 0x0934, 0x29)' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 149 轮没有写 0x0934=0x29"; exit 1; }
+        grep -qF '149 PHY 补写: 0934=%02x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 149 轮没有补写并回读 0x0930~0x0934"; exit 1; }
+        grep -q 'ms7210_phase_scan' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 149 轮没有相位扫描（0~7）"; exit 1; }
+        grep -qF '149 扫描: 1281=%u' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 149 轮没有把 8 个相位值逐个打出来"; exit 1; }
+        grep -qF 'ms7210_phase_scan(ms);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 149 轮相位扫描没有被调用"; exit 1; }
+        echo "  ✅ ms7210 149：0x0003/0x1000=0x5a + 0x1281 相位扫描 + PHY 补写，全部已进 program()"
         python3 - /tmp/chk-dtb.dts << 'PYEOF'
         import re, sys
         src = open(sys.argv[1], encoding='utf-8').read()
@@ -1184,31 +1207,32 @@ jobs:
             raise SystemExit("FAIL: DTB 里没有 hdmi@2b 节点")
         if 'status = "okay"' not in body:
             raise SystemExit("FAIL: hdmi@2b 应为 okay（芯片已在板上，必须 probe）")
-        if cell(body, 'ms,pixel-clock') != 148500000:
-            raise SystemExit("FAIL: hdmi@2b 的 ms,pixel-clock 不是 148.5MHz（1080p60）")
-        if cell(body, 'ms,htotal') != 2200 or cell(body, 'ms,vtotal') != 1125:
-            raise SystemExit("FAIL: hdmi@2b 的 ms,htotal/vtotal 不是 2200x1125（1080p60）")
+        # 【第 147 轮】回到 720p60：145 轮时芯片在 720p 下自报「输入时序稳定」(CTS bit4=1)、
+        # INFO_STATUS=02，而换到 1080p 后同一套配置变成 CTS=0、INFO_STATUS=00
+        # ⇒ 1080p 反而让芯片的输入侧不满意，先退回芯片认可的这一档，只改一个变量：TMDS 强档。
+        if cell(body, 'ms,pixel-clock') != 74250000:
+            raise SystemExit("FAIL: hdmi@2b 的 ms,pixel-clock 不是 74.25MHz（720p60）")
+        if cell(body, 'ms,htotal') != 1650 or cell(body, 'ms,vtotal') != 750:
+            raise SystemExit("FAIL: hdmi@2b 的 ms,htotal/vtotal 不是 1650x750（720p60）")
         # 注意：原来的写法是 cell(src, 'clock-frequency')，在整棵反编译树上找，
         # 第一个命中是 i2c0/i2c1 的 400000/100000，所以永远判失败。
         # 这里先取 panel-timing 节点 body，再在 body 里取属性。
         pt = node_named(src, 'panel-timing')
         if pt is None:
             raise SystemExit("FAIL: DTB 里没有 panel-timing 节点")
-        if cell(pt, 'clock-frequency') != 148500000:
-            raise SystemExit("FAIL: panel-timing clock-frequency=%s，应为 148500000（1080p60）" % cell(pt, 'clock-frequency'))
-        if cell(pt, 'hactive') != 1920 or cell(pt, 'vactive') != 1080:
-            raise SystemExit("FAIL: panel-timing 分辨率 %sx%s，应为 1920x1080" % (cell(pt, 'hactive'), cell(pt, 'vactive')))
-        if cell(pt, 'hfront-porch') != 88 or cell(pt, 'hsync-len') != 44 or cell(pt, 'hback-porch') != 148:
-            raise SystemExit("FAIL: panel-timing 行时序不是 CEA-861 1080p60（88/44/148）")
-        if cell(pt, 'vfront-porch') != 4 or cell(pt, 'vsync-len') != 5 or cell(pt, 'vback-porch') != 36:
-            raise SystemExit("FAIL: panel-timing 场时序不是 CEA-861 1080p60（4/5/36）")
-        # 【第 146 轮】同步极性必须是 CEA 标准正极性：hsync-active=1 / vsync-active=1。
-        # 以前一直是 0（负极性），与 CEA-861 对 1080p60 的规定不符，电视做模式匹配时可能直接判无信号。
-        if cell(pt, 'hsync-active') != 1 or cell(pt, 'vsync-active') != 1:
-            raise SystemExit("FAIL: panel-timing 同步极性应为正极性（hsync-active=1 / vsync-active=1）")
-        # 正极性时芯片不能再翻转输入同步（ms,hsync-negative / ms,vsync-negative 必须已删）
-        if 'hsync-negative' in body or 'vsync-negative' in body:
-            raise SystemExit("FAIL: hdmi@2b 还挂着 ms,hsync-negative/ms,vsync-negative（正极性不该翻转）")
+        if cell(pt, 'clock-frequency') != 74250000:
+            raise SystemExit("FAIL: panel-timing clock-frequency=%s，应为 74250000（720p60）" % cell(pt, 'clock-frequency'))
+        if cell(pt, 'hactive') != 1280 or cell(pt, 'vactive') != 720:
+            raise SystemExit("FAIL: panel-timing 分辨率 %sx%s，应为 1280x720" % (cell(pt, 'hactive'), cell(pt, 'vactive')))
+        if cell(pt, 'hfront-porch') != 110 or cell(pt, 'hsync-len') != 40 or cell(pt, 'hback-porch') != 220:
+            raise SystemExit("FAIL: panel-timing 行时序不是 720p60（110/40/220）")
+        if cell(pt, 'vfront-porch') != 5 or cell(pt, 'vsync-len') != 5 or cell(pt, 'vback-porch') != 20:
+            raise SystemExit("FAIL: panel-timing 场时序不是 720p60（5/5/20）")
+        # 回到 145 轮的状态：负极性同步 + 芯片翻转开关一致（ms,hsync-negative / ms,vsync-negative 必须在）
+        if cell(pt, 'hsync-active') != 0 or cell(pt, 'vsync-active') != 0:
+            raise SystemExit("FAIL: panel-timing 同步极性应回到负极性（hsync-active=0 / vsync-active=0）")
+        if 'hsync-negative' not in body or 'vsync-negative' not in body:
+            raise SystemExit("FAIL: hdmi@2b 少了 ms,hsync-negative/ms,vsync-negative（负极性必须告诉芯片）")
         # 第 128 轮：使能脚必须在 DTS 里（GPIO3_B2 = bank3 bit10 = gpio106）
         # 注意：这里读的是反编译回来的 /tmp/chk-dtb.dts，RK_PB2 宏已被展开成数字，
         #       所以按"第二个 cell 必须是 10"来判，不能再找宏名。
@@ -1252,7 +1276,7 @@ jobs:
             raise SystemExit("FAIL: panel 缺 remote-endpoint（面板没接到 VOP 上）")
         if int(m.group(1), 0) not in ph:
             raise SystemExit("FAIL: panel 的 remote-endpoint 没指向 vop@1010c000 的 endpoint（还挂在别的 VOP 上）")
-        print("  OK: hdmi@2b=okay + 1080p60（148.5MHz、2200x1125、正极性）时序 + enable-gpios(GPIO3_B2/bit10)"
+        print("  OK: hdmi@2b=okay + 720p60（74.25MHz、1650x750、负极性）时序 + enable-gpios(GPIO3_B2/bit10)"
               " + vop0=okay 且不带 pinctrl（LCDC0 专用焊盘）、面板 endpoint 指回 vop0、vop1=disabled")
         PYEOF
 
