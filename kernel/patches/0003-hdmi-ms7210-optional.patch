@@ -65,9 +65,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,2327 @@
+@@ -0,0 +1,2384 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -1555,6 +1556,29 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +
 +	ms7210_timing_config(ms, &dc, &ms->vt, &hc);
 +	ms7210_dvin_video_config(ms, true);
++
++	/*
++	 * 第 150 轮：原厂在 DVIN 配置之后会显式打开「输入实测」并触发一次读取
++	 * （反汇编 0xc06c00dc 写 0x1207=0x10，紧接 0xc06c00e8 写 0x1237=0x01）。
++	 * 我们驱动沿用的是厂商 Linux 版，虽然定义了 RD_TRIG 却从来没写过一次，
++	 * 所以芯片的 HVDET/RD0..2 一直是 0 —— 看起来像“没收到信号”，也可能是
++	 * “从来没让它去量”。这里照原厂补上，并把量到的值打出来。
++	 */
++	ms7210_write(ms, MS7210_DVIN_HVDET_REG, 0x10);
++	mdelay(2);
++	ms7210_write(ms, MS7210_DVIN_RD_TRIG_REG, 0x01);
++	mdelay(2);
++	{
++		struct device *dev = &ms->i2c->dev;
++		unsigned int h = 0, r0 = 0, r1 = 0, r2 = 0;
++
++		ms7210_read(ms, MS7210_DVIN_HVDET_REG, &h);
++		ms7210_read(ms, MS7210_DVIN_HVDET_RD0_REG, &r0);
++		ms7210_read(ms, MS7210_DVIN_HVDET_RD1_REG, &r1);
++		ms7210_read(ms, MS7210_DVIN_HVDET_RD2_REG, &r2);
++		dev_err(dev, "150 实测: 1207=%02x RD0=%02x RD1=%02x RD2=%02x（全 0 = 芯片没量到行，非 0 = 真收到输入）\n",
++			h, r0, r1, r2);
++	}
 +	ms7210_hdmi_tx_output_config(ms, &hc);
 +	ms7210_hdmi_tx_set_swing(ms);
 +
@@ -2011,6 +2035,37 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	dev_err(dev, "149 扫描结束: 停在 1281=%u（回读 %02x）\n", best, cts & 0x07);
 +}
 +
++/*
++ * 第 150 轮：如果按原厂值 0x1207=0x10 触发后 RD0..2 仍然全 0，就把 0x1207 的
++ * 控制位再试几个组合，每种都重新触发一次读取，一条固件把「哪组检测使能位能让
++ * 芯片真的量到输入」问明白；末了回到原厂值 0x10。
++ */
++static void ms7210_dvin_detect_probe(struct ms7210 *ms)
++{
++	struct device *dev = &ms->i2c->dev;
++	static const unsigned int ctl[4] = { 0x10, 0x00, 0x30, 0x20 };
++	unsigned int i, h, r0, r1, r2;
++
++	for (i = 0; i < 4; i++) {
++		ms7210_write(ms, MS7210_DVIN_HVDET_REG, ctl[i]);
++		ms7210_write(ms, MS7210_DVIN_RD_TRIG_REG, 0x01);
++		mdelay(3);
++		h = r0 = r1 = r2 = 0;
++		ms7210_read(ms, MS7210_DVIN_HVDET_REG, &h);
++		ms7210_read(ms, MS7210_DVIN_HVDET_RD0_REG, &r0);
++		ms7210_read(ms, MS7210_DVIN_HVDET_RD1_REG, &r1);
++		ms7210_read(ms, MS7210_DVIN_HVDET_RD2_REG, &r2);
++		dev_err(dev, "150 扫描[%u]: 1207 写 %02x → 回读 %02x RD0=%02x RD1=%02x RD2=%02x\n",
++			i, ctl[i], h, r0, r1, r2);
++		if (r0 || r1 || r2)
++			break;
++	}
++
++	ms7210_write(ms, MS7210_DVIN_HVDET_REG, 0x10);
++	ms7210_write(ms, MS7210_DVIN_RD_TRIG_REG, 0x01);
++	dev_err(dev, "150 扫描结束: 已回到 0x1207=0x10 并重新触发\n");
++}
++
 +static void ms7210_vop1_work(struct work_struct *work)
 +{
 +	struct ms7210 *ms = container_of(to_delayed_work(work),
@@ -2031,6 +2086,9 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +
 +	/* 第 149 轮：先判相位（原厂唯一多出来的输入侧动作），再往下跑 148 的老判据 */
 +	ms7210_phase_scan(ms);
++
++	/* 第 150 轮：判「芯片到底有没有被允许去量输入」——RD0..2 全 0 是我们最大的疑点 */
++	ms7210_dvin_detect_probe(ms);
 +
 +	/* LCD0/LCDC1 的 IO 电压域钉在 3.3V（bit13/14 写 0，HIWORD 掩码） */
 +	grf = ioremap(RK3188_GRF_BASE, 0x200);
