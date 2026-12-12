@@ -1101,7 +1101,7 @@ jobs:
           || { echo "❌ 144 轮没有做「停掉 LCDC0 看频率计变不变」的差分测试"; exit 1; }
         grep -q 'ms7210_chip_dump' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 144 轮缺少 TX 通道 dump"; exit 1; }
-        grep -q '[%u] INT=%02x STATUS=' drivers/video/ms7210/ms7210.c \
+        grep -qF '[%u] INT=%02x STATUS=' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 144 轮的 dump 没有按通道分开"; exit 1; }
         grep -q 'exp: 144 判定开始' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 144 轮缺少开始标记（exp: 144 判定开始）"; exit 1; }
