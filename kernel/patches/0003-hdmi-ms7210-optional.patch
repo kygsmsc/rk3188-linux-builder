@@ -69,9 +69,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,2579 @@
+@@ -0,0 +1,2640 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -1673,6 +1674,14 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +#define RK3188_GRF_BASE		0x20008000
 +#define RK3188_GRF_IO_CON4	0x0104
 +
++/* 第 154 轮：CRU 里 LCDC0 那几组时钟的寄存器（mainline clk-rk3188 的同一套偏移：
++ * CLKSEL_CON(n) = n*4 + 0x44，CLKGATE_CON(n) = n*4 + 0xd0，门控位 1 = 关时钟） */
++#define RK3188_CRU_BASE		0x20000000
++#define RK3188_CRU_CLKSEL27	0x00b0
++#define RK3188_CRU_CLKSEL31	0x00c0
++#define RK3188_CRU_CLKGATE3	0x00dc
++#define RK3188_CRU_CLKGATE6	0x00e8
++
 +static void ms7210_diag_work(struct work_struct *work)
 +{
 +	struct ms7210 *ms = container_of(to_delayed_work(work),
@@ -2284,6 +2293,59 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		msleep(100);
 +		lf1 = (readl(vop + VOP_INT_STATUS) >> 12) & 0xfff;
 +		dev_err(dev, "153 dclk: line_flag %u → %u（100ms 内变过 ⇒ VOP 内部 dclk 真在跑；一直不动 ⇒ CRU 给 VOP 的 dclk 是假的）\n",
++			lf0, lf1);
++	}
++
++	/*
++	 * 第 154 轮：153 的 line_flag 100ms 一动不动，把「VOP 到底有没有在扫」摆到台面上。
++	 * ① 先把 CRU 里 LCDC0 那几组时钟的真身读出来：门控位 + 分频 + 实际 rate。
++	 * ② 再手工把 aclk_lcdc0_pre / dclk_lcdc0 / aclk_vio0 / aclk_lcdc0 / hclk_lcdc0
++	 *    这五道门全部打开（CLKGATE 里 1=关，bit(16+n) 是写使能）。
++	 * ③ 把 VOP 停 20ms 再放开并写 cfg_done，然后复测扫行计数器。
++	 */
++	{
++		void __iomem *cru = ioremap(RK3188_CRU_BASE, 0x200);
++
++		if (cru) {
++			unsigned int sel27 = readl(cru + RK3188_CRU_CLKSEL27);
++			unsigned int sel31 = readl(cru + RK3188_CRU_CLKSEL31);
++			unsigned int g3 = readl(cru + RK3188_CRU_CLKGATE3);
++			unsigned int g6 = readl(cru + RK3188_CRU_CLKGATE6);
++
++			dev_err(dev, "154 cru: CLKSEL27=%08x（dclk mux=%u div=%u）CLKSEL31=%08x（aclk div=%u）\n",
++				sel27, sel27 & 1, (sel27 >> 8) & 0xff, sel31, sel31 & 0x1f);
++			dev_err(dev, "154 cru: CLKGATE3=%08x（bit0=aclk_lcdc0_pre bit1=dclk_lcdc0，1=关）CLKGATE6=%08x（bit13=aclk_vio0 bit0=aclk_lcdc0 bit1=hclk_lcdc0）\n",
++				g3, g6);
++			dev_err(dev, "154 rate: dclk=%lu aclk=%lu hclk=%lu\n",
++				IS_ERR(dclk) ? 0UL : clk_get_rate(dclk),
++				IS_ERR(aclk) ? 0UL : clk_get_rate(aclk),
++				IS_ERR(hclk) ? 0UL : clk_get_rate(hclk));
++
++			writel(0x00030000, cru + RK3188_CRU_CLKGATE3);
++			writel(((1u << 13) | (1u << 1) | (1u << 0)) << 16,
++			       cru + RK3188_CRU_CLKGATE6);
++			dev_err(dev, "154 开门后: CLKGATE3=%08x CLKGATE6=%08x\n",
++				readl(cru + RK3188_CRU_CLKGATE3),
++				readl(cru + RK3188_CRU_CLKGATE6));
++			iounmap(cru);
++		} else {
++			dev_err(dev, "154 cru: ioremap 失败\n");
++		}
++	}
++
++	sys_keep = readl(vop + VOP_SYS_CTRL);
++	writel(sys_keep | BIT(30), vop + VOP_SYS_CTRL);	/* standby */
++	mdelay(20);
++	writel(sys_keep & ~BIT(30), vop + VOP_SYS_CTRL);	/* 放开 */
++	writel(0x90, vop + VOP_CFG_DONE);
++	mdelay(20);
++	{
++		unsigned int lf0 = (readl(vop + VOP_INT_STATUS) >> 12) & 0xfff;
++		unsigned int lf1;
++
++		msleep(100);
++		lf1 = (readl(vop + VOP_INT_STATUS) >> 12) & 0xfff;
++		dev_err(dev, "154 line_flag 复测: %u → %u（动 = VOP 在扫，问题在焊盘/芯片侧；不动 = VOP 真没扫）\n",
 +			lf0, lf1);
 +	}
 +
