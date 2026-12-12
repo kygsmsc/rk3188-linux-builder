@@ -72,9 +72,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,2701 @@
+@@ -0,0 +1,2791 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -1833,6 +1834,9 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +#define VOP_DSP_CTRL0		0x04
 +#define VOP_DSP_CTRL1		0x08
 +#define VOP_INT_STATUS		0x10
++/* 第 157 轮：TRM 22.5 的时序寄存器（[27:16]=总长，[11:0]=同步脉宽/有效终点） */
++#define VOP_DSP_HTOTAL_HS_END	0x06c
++#define VOP_DSP_VTOTAL_VS_END	0x074
 +#define VOP_WIN0_YRGB_MST0	0x20
 +#define VOP_WIN_VIR		0x30
 +#define VOP_WIN0_ACT_INFO	0x34
@@ -2195,6 +2199,90 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	ms7210_dvin_measure_dump(ms, "VOP 运行中 B(+200ms)");
 +}
 +
++/*
++ * 第 157 轮：把「芯片到底有没有在看 LCDC0 这路」这件事问死。
++ *
++ * 156 的 32 组（flip × 相位）全扫完，读数仍然是乱的（ch0 在 273~457 之间抖，
++ * ch1 一会儿 700 一会儿 60000，ch2 只有 1~94），说明这不是「相位差一点」。
++ * 那就换个问法：让 SoC 这一侧主动改变，看芯片的读数跟不跟着变。
++ *
++ *   A  VOP 正常扫帧，连量 3 次
++ *   B  把 VOP 的 SYS_CTRL bit30（standby）置 1，停输出，连量 3 次
++ *      → 若 A 与 B 的读数分布一样，说明芯片根本没在量我们这路（它量的是自己的噪声）
++ *   C  恢复输出，再量 2 次
++ *   D  只把 HTOTAL 加 150 像素（hact 不动），再量 2 次
++ *      → 若 ch 跟着变大 ~9%，就证明它确实在数我们这路的行周期
++ *   E  把 HTOTAL 精确写回，再量 1 次
++ */
++static void ms7210_input_path_test(struct ms7210 *ms)
++{
++	struct device *dev = &ms->i2c->dev;
++	void __iomem *vop = ioremap(RK3188_VOP0_BASE, 0x100);
++	unsigned int sys, ht, vt, htotal, i, v0, v1, v2;
++
++	if (!vop) {
++		dev_err(dev, "157: VOP0 ioremap 失败\n");
++		return;
++	}
++
++	sys = readl(vop + VOP_SYS_CTRL);
++	dev_err(dev, "157 A: VOP SYS=%08x（正常扫帧），连量 3 次\n", sys);
++	for (i = 0; i < 3; i++) {
++		v0 = ms7210_dvin_measure_ch(ms, 0);
++		v1 = ms7210_dvin_measure_ch(ms, 1);
++		v2 = ms7210_dvin_measure_ch(ms, 2);
++		dev_err(dev, "157 A[%u]: ch0=%u ch1=%u ch2=%u\n", i, v0, v1, v2);
++	}
++
++	writel(sys | BIT(30), vop + VOP_SYS_CTRL);
++	mdelay(150);
++	dev_err(dev, "157 B: 已把 SYS_CTRL bit30 置 1 停输出，连量 3 次（读数与 A 一样 = 芯片没在量这路）\n");
++	for (i = 0; i < 3; i++) {
++		v0 = ms7210_dvin_measure_ch(ms, 0);
++		v1 = ms7210_dvin_measure_ch(ms, 1);
++		v2 = ms7210_dvin_measure_ch(ms, 2);
++		dev_err(dev, "157 B[%u]: ch0=%u ch1=%u ch2=%u\n", i, v0, v1, v2);
++	}
++
++	writel(sys, vop + VOP_SYS_CTRL);
++	mdelay(150);
++	for (i = 0; i < 2; i++) {
++		v0 = ms7210_dvin_measure_ch(ms, 0);
++		v1 = ms7210_dvin_measure_ch(ms, 1);
++		v2 = ms7210_dvin_measure_ch(ms, 2);
++		dev_err(dev, "157 C[%u]: 输出已恢复 ch0=%u ch1=%u ch2=%u\n", i, v0, v1, v2);
++	}
++
++	ht = readl(vop + VOP_DSP_HTOTAL_HS_END);
++	vt = readl(vop + VOP_DSP_VTOTAL_VS_END);
++	htotal = (ht >> 16) & 0xfff;
++	dev_err(dev, "157 D: 改 HTOTAL 前 ht=%08x vt=%08x（htotal=%u vtotal=%u）\n",
++		ht, vt, htotal, (vt >> 16) & 0xfff);
++
++	writel((ht & 0x0000ffff) | (((htotal + 150) & 0xfff) << 16),
++	       vop + VOP_DSP_HTOTAL_HS_END);
++	mdelay(120);
++	dev_err(dev, "157 D: HTOTAL 已改成 %u（+150），读数若跟着变大就证明它在数我们的行\n",
++		htotal + 150);
++	for (i = 0; i < 2; i++) {
++		v0 = ms7210_dvin_measure_ch(ms, 0);
++		v1 = ms7210_dvin_measure_ch(ms, 1);
++		v2 = ms7210_dvin_measure_ch(ms, 2);
++		dev_err(dev, "157 D[%u]: ch0=%u ch1=%u ch2=%u\n", i, v0, v1, v2);
++	}
++
++	writel(ht, vop + VOP_DSP_HTOTAL_HS_END);
++	mdelay(120);
++	v0 = ms7210_dvin_measure_ch(ms, 0);
++	v1 = ms7210_dvin_measure_ch(ms, 1);
++	v2 = ms7210_dvin_measure_ch(ms, 2);
++	dev_err(dev, "157 E: HTOTAL 已精确写回 %u，复测 ch0=%u ch1=%u ch2=%u\n",
++		htotal, v0, v1, v2);
++	dev_err(dev, "157 结论提示: A/B 一样 ⇒ 物理通路；B 归零且 D 跟着变 ⇒ 芯片在量、只是取样/格式不对；D 不跟 ⇒ 芯片量的是别的信号源\n");
++
++	iounmap(vop);
++}
++
 +static unsigned int ms7210_cnt16ms_val(struct ms7210 *ms)
 +{
 +	unsigned int a = 0, b = 0, c = 0;
@@ -2280,6 +2368,9 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	long c0, c1;
 +
 +	dev_err(dev, "exp: 148 判定开始（30s）：① 数 TX 时钟域的 16ms 计数器（芯片到底有没有收到 PCLK）；② 读 lane rate 检测；③ 纯红常量 RGB 测试（TMDS 通不通）\n");
++
++	/* 第 157 轮：先做「输入通路到底连没连上」的结构性判定（开/停/改 HTOTAL 闭环） */
++	ms7210_input_path_test(ms);
 +
 +	/* 第 149 轮：先判相位（原厂唯一多出来的输入侧动作），再往下跑 148 的老判据 */
 +	ms7210_phase_scan(ms);
