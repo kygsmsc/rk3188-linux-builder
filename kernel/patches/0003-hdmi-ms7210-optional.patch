@@ -70,9 +70,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,2640 @@
+@@ -0,0 +1,2673 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -357,6 +358,62 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		return err;
 +
 +	return ms7210_write(ms, reg + 1, val >> 8);
++}
++
++/*
++ * 第 155 轮（反汇编成果落地）：原厂「输入实测」的真实写法。
++ *
++ * 全部来自 kernel.img 反汇编（Android boot.img 里的 Image，vaddr 0xc0408000 起）：
++ *   0xc06c00c4  单通道测量：write8(0x1207, ((ch << 4) | 0x01) & 0xf1)
++ *                           write8(0x1237, 0x01)
++ *                           然后 read16(0x1208)、read16(0x120a)
++ *   0xc06c0108  依次测 ch 0/1/2，把三个 16 位结果存进结构体 r4[0]/r4[2]/r4[4]
++ *   0xc06c2288  freq = (read8(0x001e) * 2700) >> 12          (0xa8c = 2700)
++ *   0xc06c2714  stable = (ch2 > 49) && (ch1 > 49) && (ch0 >= ch2) && (freq <= 500)
++ *   0xc06c31e0  轮询线程只在 stable 从 0 变 1 的上升沿才真正拉起 TX
++ *
++ * 关键点：0x1207 的 bit0 是检测使能，原厂写进去的值恒带 bit0=1（0x01/0x11/0x21）。
++ * 我们之前照「0x1207=0x10」写（bit0=0），等于把检测引擎一直关着，
++ * 所以 RD0..2 永远是 0 —— 那是我们自己量不出，不是芯片没收到。
++ */
++static unsigned int ms7210_read16(struct ms7210 *ms, unsigned int reg)
++{
++	unsigned int lo = 0, hi = 0;
++
++	ms7210_read(ms, reg, &lo);
++	ms7210_read(ms, reg + 1, &hi);
++
++	return (lo & 0xff) | ((hi & 0xff) << 8);
++}
++
++static unsigned int ms7210_dvin_measure_ch(struct ms7210 *ms, unsigned int ch)
++{
++	ms7210_write(ms, MS7210_DVIN_HVDET_REG, ((ch << 4) | 0x01) & 0xf1);
++	ms7210_write(ms, MS7210_DVIN_RD_TRIG_REG, 0x01);
++	mdelay(2);
++
++	return ms7210_read16(ms, MS7210_DVIN_HVDET_RD0_REG);
++}
++
++static void ms7210_dvin_measure_dump(struct ms7210 *ms, const char *tag)
++{
++	struct device *dev = &ms->i2c->dev;
++	unsigned int v0, v1, v2, fraw = 0, freq, stable;
++
++	v0 = ms7210_dvin_measure_ch(ms, 0);
++	v1 = ms7210_dvin_measure_ch(ms, 1);
++	v2 = ms7210_dvin_measure_ch(ms, 2);
++	ms7210_read(ms, MS7210_MISC_FREQ_OUT_L_REG, &fraw);
++	fraw &= 0xff;
++	freq = (fraw * 2700) >> 12;
++	stable = (freq <= 500 && v2 > 0x31 && v1 > 0x31 && v0 >= v2) ? 1 : 0;
++
++	dev_err(dev,
++		"155 %s: 实测 ch0=%u ch1=%u ch2=%u freq=%u(原始 %u) => timing_stable=%u\n",
++		tag, v0, v1, v2, freq, fraw, stable);
++	dev_err(dev,
++		"155 %s: 720p60 期望 ch0≈1650(行总) ch1≈750(场总) ch2≈1280(行有效)；全 0 = 芯片一个像素都没量到\n",
++		tag);
 +}
 +
 +static int ms7210_tx_chan_write(struct ms7210 *ms, unsigned int chan,
@@ -1592,27 +1649,11 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	ms7210_dvin_video_config(ms, true);
 +
 +	/*
-+	 * 第 150 轮：原厂在 DVIN 配置之后会显式打开「输入实测」并触发一次读取
-+	 * （反汇编 0xc06c00dc 写 0x1207=0x10，紧接 0xc06c00e8 写 0x1237=0x01）。
-+	 * 我们驱动沿用的是厂商 Linux 版，虽然定义了 RD_TRIG 却从来没写过一次，
-+	 * 所以芯片的 HVDET/RD0..2 一直是 0 —— 看起来像“没收到信号”，也可能是
-+	 * “从来没让它去量”。这里照原厂补上，并把量到的值打出来。
++	 * 第 155 轮：这里原来是 150 的「写 0x1207=0x10 + 0x1237 触发」，
++	 * 反汇编确认 0x1207 的 bit0 是检测使能、原厂恒写 bit0=1，
++	 * 我们写 0x10 等于把检测引擎关掉，所以 RD 一直 0。改成原厂写法。
 +	 */
-+	ms7210_write(ms, MS7210_DVIN_HVDET_REG, 0x10);
-+	mdelay(2);
-+	ms7210_write(ms, MS7210_DVIN_RD_TRIG_REG, 0x01);
-+	mdelay(2);
-+	{
-+		struct device *dev = &ms->i2c->dev;
-+		unsigned int h = 0, r0 = 0, r1 = 0, r2 = 0;
-+
-+		ms7210_read(ms, MS7210_DVIN_HVDET_REG, &h);
-+		ms7210_read(ms, MS7210_DVIN_HVDET_RD0_REG, &r0);
-+		ms7210_read(ms, MS7210_DVIN_HVDET_RD1_REG, &r1);
-+		ms7210_read(ms, MS7210_DVIN_HVDET_RD2_REG, &r2);
-+		dev_err(dev, "150 实测: 1207=%02x RD0=%02x RD1=%02x RD2=%02x（全 0 = 芯片没量到行，非 0 = 真收到输入）\n",
-+			h, r0, r1, r2);
-+	}
++	ms7210_dvin_measure_dump(ms, "program 末尾");
 +	ms7210_hdmi_tx_output_config(ms, &hc);
 +	ms7210_hdmi_tx_set_swing(ms);
 +
@@ -1646,18 +1687,30 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +					 struct ms7210, bringup_work);
 +	int stable;
 +
-+	dev_info(&ms->i2c->dev, "bringup: re-programming MS7210\n");
++	dev_err(&ms->i2c->dev, "bringup: re-programming MS7210\n");
 +	ms7210_program(ms);
 +
 +	msleep(150);
 +	stable = ms7210_hdmi_tx_shell_timing_stable(ms);
-+	dev_info(&ms->i2c->dev, "bringup: timing_stable=%d after 150ms\n", stable);
++	dev_err(&ms->i2c->dev, "bringup: timing_stable=%d after 150ms\n", stable);
 +
 +	if (!stable) {
 +		msleep(400);
 +		stable = ms7210_hdmi_tx_shell_timing_stable(ms);
-+		dev_info(&ms->i2c->dev, "bringup: timing_stable=%d after 550ms\n", stable);
++		dev_err(&ms->i2c->dev,
++			"bringup: timing_stable=%d after 550ms\n", stable);
 +	}
++
++	/*
++	 * 第 155 轮：原厂的 TX 是在「时序稳定」的 0→1 上升沿才真正拉起来的
++	 * （反汇编 0xc06c31e0 的轮询线程只在 stable 变 1 时调 0xc06c2800 这一整套）。
++	 * 照这个语义：只要这次量到时序稳定，就再完整跑一遍 program()。
++	 */
++	stable = ms7210_hdmi_tx_shell_timing_stable(ms);
++	dev_err(&ms->i2c->dev, "155 bringup: timing_stable=%d，稳定则按原厂上升沿再拉一次\n",
++		stable);
++	if (stable)
++		ms7210_program(ms);
 +}
 +
 +/*
@@ -2102,34 +2155,15 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +}
 +
 +/*
-+ * 第 150 轮：如果按原厂值 0x1207=0x10 触发后 RD0..2 仍然全 0，就把 0x1207 的
-+ * 控制位再试几个组合，每种都重新触发一次读取，一条固件把「哪组检测使能位能让
-+ * 芯片真的量到输入」问明白；末了回到原厂值 0x10。
++ * 第 155 轮：VOP 已经在跑帧的时候，用原厂那套写法连续量两次，
++ * 看芯片到底能不能把 1650/750/1280 这套时序量出来。
++ * 量得出来 = 输入通路是通的，问题在 TX 配置；全 0 = 物理通路没送到芯片。
 + */
 +static void ms7210_dvin_detect_probe(struct ms7210 *ms)
 +{
-+	struct device *dev = &ms->i2c->dev;
-+	static const unsigned int ctl[4] = { 0x10, 0x00, 0x30, 0x20 };
-+	unsigned int i, h, r0, r1, r2;
-+
-+	for (i = 0; i < 4; i++) {
-+		ms7210_write(ms, MS7210_DVIN_HVDET_REG, ctl[i]);
-+		ms7210_write(ms, MS7210_DVIN_RD_TRIG_REG, 0x01);
-+		mdelay(3);
-+		h = r0 = r1 = r2 = 0;
-+		ms7210_read(ms, MS7210_DVIN_HVDET_REG, &h);
-+		ms7210_read(ms, MS7210_DVIN_HVDET_RD0_REG, &r0);
-+		ms7210_read(ms, MS7210_DVIN_HVDET_RD1_REG, &r1);
-+		ms7210_read(ms, MS7210_DVIN_HVDET_RD2_REG, &r2);
-+		dev_err(dev, "150 扫描[%u]: 1207 写 %02x → 回读 %02x RD0=%02x RD1=%02x RD2=%02x\n",
-+			i, ctl[i], h, r0, r1, r2);
-+		if (r0 || r1 || r2)
-+			break;
-+	}
-+
-+	ms7210_write(ms, MS7210_DVIN_HVDET_REG, 0x10);
-+	ms7210_write(ms, MS7210_DVIN_RD_TRIG_REG, 0x01);
-+	dev_err(dev, "150 扫描结束: 已回到 0x1207=0x10 并重新触发\n");
++	ms7210_dvin_measure_dump(ms, "VOP 运行中 A");
++	mdelay(200);
++	ms7210_dvin_measure_dump(ms, "VOP 运行中 B(+200ms)");
 +}
 +
 +static unsigned int ms7210_cnt16ms_val(struct ms7210 *ms)
