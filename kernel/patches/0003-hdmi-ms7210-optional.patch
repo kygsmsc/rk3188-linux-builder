@@ -66,9 +66,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,2384 @@
+@@ -0,0 +1,2457 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -1521,6 +1522,8 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		d, e, f, g);
 +}
 +
++static int ms7210_edid_read(struct ms7210 *ms, u8 *buf);
++
 +static int ms7210_program(struct ms7210 *ms)
 +{
 +	struct dvin_config dc = {
@@ -1549,6 +1552,26 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		.audio_channels = HDMI_AUD_2CH,
 +		.audio_speaker_locations = 0,
 +	};
++
++	/*
++	 * 第 151 轮：原厂顺序是 probe → 读 EDID（经芯片自己的 DDC 桥把 sink 信息拉进来）
++	 * → config_video。我们的驱动一直是先 config、30s 后才读 EDID，也就是说
++	 * 芯片在被配置的那一刻可能还不知道电视机存在。这里照原厂顺序先读一遍。
++	 */
++	ms7210_write(ms, MS7210_HDMI_TX_MISC_DDC_CTRL_REG, 0xff);
++	ms7210_write(ms, MS7210_HDMI_TX_MISC_DDC_ENABLE_REG, 0x0f);
++	msleep(40);
++	{
++		u8 *blk = kmalloc(128, GFP_KERNEL);
++
++		if (blk) {
++			int r = ms7210_edid_read(ms, blk);
++
++			dev_err(&ms->i2c->dev, "151 EDID 预读: ret=%d 头=%02x %02x %02x %02x\n",
++				r, blk[0], blk[1], blk[2], blk[3]);
++			kfree(blk);
++		}
++	}
 +
 +	ms7210_android_extra_init(ms);
 +
@@ -1804,6 +1827,9 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	/* HDMI TX PHY / PLL */
 +	0x0900, 0x0901, 0x0904, 0x0905, 0x0906, 0x090f, 0x0910,
 +	0x091c, 0x091d, 0x091e, 0x091f, 0x0920,
++	/* 第 151 轮补的两个：0x000b = 通道 0 视频/音频复位（0 = 已放开），
++	 * 0x00c1 = DIG_CLK_SEL（bit0 = 像素时钟 x2 档，跟 PLL 分频直接相关） */
++	0x000b, 0x00c1,
 +};
 +
 +#define MS7210_SNAP_N (sizeof(ms7210_snap_regs) / sizeof(ms7210_snap_regs[0]))
@@ -2080,6 +2106,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	unsigned int sw[8], i;
 +	unsigned int cnt_a = 0, cnt_b = 0, cnt_c = 0;
 +	unsigned int lr = 0, lrb = 0, tbus = 0, dout = 0, lf[4];
++	unsigned int dsp0 = 0, sys_keep = 0;
++	unsigned int st_a = 0, inf_a = 0, cts_a = 0;
++	unsigned int st_b = 0, inf_b = 0, cts_b = 0;
++	unsigned int st_c = 0, inf_c = 0, cts_c = 0;
 +	long c0, c1;
 +
 +	dev_err(dev, "exp: 148 判定开始（30s）：① 数 TX 时钟域的 16ms 计数器（芯片到底有没有收到 PCLK）；② 读 lane rate 检测；③ 纯红常量 RGB 测试（TMDS 通不通）\n");
@@ -2134,6 +2164,37 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	dev_err(dev, "vop0: 中断 %ld → %ld（0.5s 增量 %ld；fs_en=0 时增量恒 0，别当没扫帧）\n",
 +		c0, c1, (c0 >= 0 && c1 >= 0) ? c1 - c0 : -1L);
 +
++	dsp0 = readl(vop + VOP_DSP_CTRL0);
++	dev_err(dev, "vop0: DSP0=0x%08x（out_mode=%u pin_pol=0x%x dclk_ddr=%d）\n",
++		dsp0, dsp0 & 0xf, (dsp0 >> 4) & 0xf, !!(dsp0 & BIT(25)));
++
++	/*
++	 * 第 151 轮的关键判决：把 LCDC0 的像素输出「停 — 开」一次，同时读芯片。
++	 * 芯片如果真在看这条输入，停掉 DCLK/DE 之后它的 STATUS / INFO_STATUS /
++	 * CTS_STABLE 一定会变；三次读数完全一样则说明它对我们这条输入毫无反应
++	 * （= PCLK 根本没到芯片），那就不是寄存器配置问题，得去查走线/供电。
++	 */
++	ms7210_read(ms, 0x0502, &st_a);
++	ms7210_read(ms, 0x0517, &inf_a);
++	ms7210_read(ms, 0x051d, &cts_a);
++
++	sys_keep = readl(vop + VOP_SYS_CTRL);
++	writel(sys_keep | BIT(30), vop + VOP_SYS_CTRL);	/* standby=1，停像素输出 */
++	msleep(300);
++	ms7210_read(ms, 0x0502, &st_b);
++	ms7210_read(ms, 0x0517, &inf_b);
++	ms7210_read(ms, 0x051d, &cts_b);
++
++	writel(sys_keep, vop + VOP_SYS_CTRL);		/* 恢复 */
++	msleep(300);
++	ms7210_read(ms, 0x0502, &st_c);
++	ms7210_read(ms, 0x0517, &inf_c);
++	ms7210_read(ms, 0x051d, &cts_c);
++
++	dev_err(dev, "151 差分: 输出开 STATUS=%02x INFO=%02x CTS=%02x | 输出停 STATUS=%02x INFO=%02x CTS=%02x | 恢复 STATUS=%02x INFO=%02x CTS=%02x\n",
++		st_a, inf_a, cts_a, st_b, inf_b, cts_b, st_c, inf_c, cts_c);
++	dev_err(dev, "151 差分判读: 三行里芯片侧有任何一列跟着变 ⇒ 芯片在看输入，问题在配置；三列全等 ⇒ PCLK 没到芯片\n");
++
 +	/* ① 先不碰芯片 DDC 桥，直接读一次（判断 DDC 是不是直连到 i2c-2） */
 +	ms7210_edid_dump(ms, "裸读");
 +
@@ -2144,6 +2205,19 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	ms7210_edid_dump(ms, "桥读");
 +	ms7210_edid_cea(ms, "桥读");
 +	ms7210_write(ms, MS7210_HDMI_TX_MISC_DDC_ENABLE_REG, 0x0f);
++
++	/*
++	 * 第 151 轮：原厂是「读 EDID → config_video」。我们已经让 program() 先读 EDID 再配，
++	 * 这里再补一次：DDC 通路完整走过一遍（sink 已在芯片内部登记）之后重新配一遍 TMDS。
++	 */
++	dev_err(dev, "151 复配: EDID 已读到，按原厂顺序再跑一次完整配置\n");
++	ms7210_program(ms);
++	msleep(100);
++	ms7210_read(ms, 0x0502, &st_c);
++	ms7210_read(ms, 0x0517, &inf_c);
++	ms7210_read(ms, 0x051d, &cts_c);
++	dev_err(dev, "151 复配后: STATUS=%02x INFO_STATUS=%02x CTS_STABLE=%02x(bit4=%d)\n",
++		st_c, inf_c, cts_c, !!(cts_c & 0x10));
 +
 +	/* ③ 清掉 SHELL 里挂着的四个事件（写 1 清） */
 +	ms7210_read(ms, 0x0500, &intr);
