@@ -79,9 +79,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,2957 @@
+@@ -0,0 +1,3092 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -111,6 +112,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +#include <linux/clk.h>	/* 第 136 轮临时实验：按 vop 节点索引取 aclk/dclk/hclk */
 +#include <linux/of.h>		/* 第 136 轮：of_find_node_by_path / of_clk_get */
 +#include <linux/fs.h>		/* 第 139 轮：filp_open/kernel_read 读 /proc/interrupts */
++#include <linux/fb.h>		/* 第 160 轮：直接往 registered_fb 里画彩条 */
 +#include <linux/string.h>
 +
 +#include "ms7210.h"
@@ -325,6 +327,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	struct delayed_work bringup_work;
 +	struct delayed_work diag_work;	/* 第 133 轮：开机自检打印，用完即删 */
 +	struct delayed_work vop1_work;	/* 第 141 轮：30s 后判 LCDC1 扫帧 + 往 GPIO2 注信号问芯片，用完即删 */
++	struct delayed_work fb_work;	/* 第 160 轮：往 fb 里画彩条，判「黑屏是没内容还是像素没到芯片」 */
 +};
 +
 +static const struct regmap_config ms7210_regmap_config = {
@@ -2426,13 +2429,15 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +
 +/*
 + * 一次状态测量：v44 / v96 传 -1 表示那一脚保持原状。
-+ * 返回 1 = ch1 落在 720p 的场总 750 附近。
++ * 返回值按位：bit0 = ch1 落在 720p 场总 750 附近；
++ *             bit1 = ch0/ch2 与 htotal(1650)/hactive(1280) 对上 ⇒ 这一路真的在量我们
 + */
 +static int ms7210_pin_state(struct ms7210 *ms, const char *tag, int v44, int v96)
 +{
 +	struct device *dev = &ms->i2c->dev;
-+	unsigned int c0[3], c1v[3], c2[3], k, mn, mx;
-+	int e1 = 0, e2 = 0, hit = 0;
++	unsigned int c0[3], c1v[3], c2[3], k, bits = 0;
++	unsigned int mn0, mx0, mn1, mx1, mn2, mx2;
++	int e1 = 0, e2 = 0;
 +
 +	if (v44 >= 0)
 +		e1 = ms7210_pin_out(ms, MS7210_PIN_VGA_CTL, &vga_ctl_owned,
@@ -2447,57 +2452,179 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		c1v[k] = ms7210_dvin_measure_ch(ms, 1);
 +		c2[k] = ms7210_dvin_measure_ch(ms, 2);
 +	}
-+	mn = c1v[0];
-+	mx = c1v[0];
++	mn0 = mx0 = c0[0];
++	mn1 = mx1 = c1v[0];
++	mn2 = mx2 = c2[0];
 +	for (k = 1; k < 3; k++) {
-+		if (c1v[k] < mn)
-+			mn = c1v[k];
-+		if (c1v[k] > mx)
-+			mx = c1v[k];
++		if (c0[k] < mn0)
++			mn0 = c0[k];
++		if (c0[k] > mx0)
++			mx0 = c0[k];
++		if (c1v[k] < mn1)
++			mn1 = c1v[k];
++		if (c1v[k] > mx1)
++			mx1 = c1v[k];
++		if (c2[k] < mn2)
++			mn2 = c2[k];
++		if (c2[k] > mx2)
++			mx2 = c2[k];
 +	}
-+	if (mn >= 600 && mx <= 900 && (mx - mn) <= 150)
-+		hit = 1;
++	if (mn1 >= 600 && mx1 <= 900 && (mx1 - mn1) <= 150)
++		bits |= 1;
++	if (mn0 >= 1600 && mx0 <= 1700 && (mx0 - mn0) <= 50 &&
++	    mn2 >= 1230 && mx2 <= 1330 && (mx2 - mn2) <= 50)
++		bits |= 2;
 +
 +	dev_err(dev,
-+		"159 %s [44=%d rc%d/96=%d rc%d] ch0=%u/%u/%u ch1=%u/%u/%u ch2=%u/%u/%u 幅度差=%u%s\n",
++		"159 %s [44=%d rc%d/96=%d rc%d] ch0=%u/%u/%u ch1=%u/%u/%u ch2=%u/%u/%u 幅度差=%u 判=%u\n",
 +		tag, v44, e1, v96, e2,
 +		c0[0], c0[1], c0[2], c1v[0], c1v[1], c1v[2],
-+		c2[0], c2[1], c2[2], mx - mn, hit ? " 命中" : "");
-+	return hit;
++		c2[0], c2[1], c2[2], mx1 - mn1, bits);
++	return (int)bits;
 +}
 +
 +/*
 + * 30s 判定：先停在原厂态量一次，再逐只脚单独翻一次，最后回原厂态。
-+ * 这样一次开机就能分清「到底是哪只脚决定了输入通路」。
++ * 159 v2 的实机数据已经说明 ch0/ch2 就是 htotal/hactive（改 HTOTAL 会跟着变），
++ * 所以这里真正的判据是 bit1，而不是 ch1（ch1 一直是个 57852 这种怪值）。
 + */
 +static void ms7210_pin_ab(struct ms7210 *ms)
 +{
 +	struct device *dev = &ms->i2c->dev;
-+	int hit1, hit2, hit3, hit4;
++	int b1, b2, b3, b4;
 +
 +	dev_err(dev,
-+		"159 原厂三只脚: 44(GPIO1_B4)=低 96(GPIO3_A0)=低 106(GPIO3_B2)=复位脉冲 1→0→1\n");
++		"159 原厂三只脚: 44(GPIO1_B4)=低 96(GPIO3_A0)=低 106(GPIO3_B2)=复位脉冲\n");
 +
-+	hit1 = ms7210_pin_state(ms, "S1 原厂态", 0, 0);
-+	if (hit1) {
-+		dev_err(dev, "159 S1 就命中: 照抄三只脚后 ch1 已落在 720p 场总上\n");
++	b1 = ms7210_pin_state(ms, "S1 原厂态", 0, 0);
++	b2 = ms7210_pin_state(ms, "S2 只把 44 拉高", 1, -1);
++	b3 = ms7210_pin_state(ms, "S3 44 回低+96 拉高", 0, 1);
++	b4 = ms7210_pin_state(ms, "S4 全部回原厂态", 0, 0);
++
++	if (b1 & 2)
++		dev_err(dev,
++			"159 结论: S1 就把 htotal/hactive 量对了 ⇒ 输入通路是通的，黑屏不在这些 GPIO 上\n");
++	else if ((b2 & 2) || (b3 & 2) || (b4 & 2))
++		dev_err(dev,
++			"159 结论: 翻脚之后才量对 ⇒ 关键脚已定位（S2=%d S3=%d S4=%d）\n",
++			b2, b3, b4);
++	else
++		dev_err(dev,
++			"159 结论: 四态都没量对 htotal/hactive（S1..S4=%d/%d/%d/%d），以 160 彩条结果为准\n",
++			b1, b2, b3, b4);
++}
++
++/*
++ * 第 160 轮：黑屏到底是「没内容」还是「像素没到芯片」？
++ *
++ * 159 v2 之后输入侧已经活了：DVIN 读到 ch0=1650(=htotal)、ch2=1280(=hactive)，
++ * 把 VOP 的 HTOTAL 改成 1800 时 ch0 也跟着变 ⇒ 芯片确实在量我们这一路。
++ * 电视也认到了信号（说明 TMDS 时钟与同步都在发），但画面全黑。
++ * 「时序对、画面黑」最典型的原因就是帧缓冲里一个像素都没被写过（全 0 = 黑）。
++ * 所以这里直接往 registered_fb 的第一个 fb 里刷 8 条彩条，用眼睛做判决：
++ *   出彩条 ⇒ 数据通路通，黑屏只是没人画 fb，接下来只需给 fb 填内容（fbcon/logo）
++ *   仍全黑 ⇒ 像素没到芯片，问题在数据线 / DE / 输入格式，再去查 0x00c0 与 D[23:0] 映射
++ */
++static const u32 ms7210_bars32[8] = {
++	0x00ff0000, 0x0000ff00, 0x000000ff, 0x00ffffff,
++	0x00ffff00, 0x0000ffff, 0x00ff00ff, 0x00000000,
++};
++
++static const u16 ms7210_bars16[8] = {
++	0xf800, 0x07e0, 0x001f, 0xffff, 0xffe0, 0x07ff, 0xf81f, 0x0000,
++};
++
++/* 抽样算个 FNV 校验，用来证明「这块内存真的被改过」 */
++static u32 ms7210_fb_sum(struct fb_info *info)
++{
++	u32 sum = 0x811c9dc5u;
++	unsigned long i, len;
++	const u8 *p;
++
++	if (!info->screen_base)
++		return 0;
++	len = (unsigned long)info->fix.line_length * info->var.yres;
++	p = (const u8 *)info->screen_base;
++	for (i = 0; i + 16 <= len; i += 16) {
++		sum = (sum ^ p[i]) * 16777619u;
++		sum = (sum ^ p[i + 8]) * 16777619u;
++	}
++	return sum;
++}
++
++static int ms7210_fb_paint(struct fb_info *info)
++{
++	u32 xres = info->var.xres, yres = info->var.yres;
++	u32 bpp = info->var.bits_per_pixel, x, y;
++	unsigned long stride = info->fix.line_length;
++	u8 *base = (u8 *)info->screen_base;
++
++	if (!base || !xres || !yres)
++		return -EINVAL;
++	if (bpp != 32 && bpp != 16)
++		return -EINVAL;
++
++	for (y = 0; y < yres; y++) {
++		u8 *row = base + (unsigned long)y * stride;
++
++		for (x = 0; x < xres; x++) {
++			unsigned int bar = (x * 8) / xres;
++
++			if (bar > 7)
++				bar = 7;
++			if (bpp == 32)
++				((u32 *)row)[x] = ms7210_bars32[bar];
++			else
++				((u16 *)row)[x] = ms7210_bars16[bar];
++		}
++	}
++	return 0;
++}
++
++static struct fb_info *ms7210_fb_first(void)
++{
++	int i;
++
++	for (i = 0; i < FB_MAX; i++)
++		if (registered_fb[i])
++			return registered_fb[i];
++	return NULL;
++}
++
++static void ms7210_fb_paint_all(struct ms7210 *ms, const char *tag)
++{
++	struct device *dev = &ms->i2c->dev;
++	struct fb_info *info = ms7210_fb_first();
++	u32 before, after;
++
++	if (!info) {
++		dev_err(dev, "160 %s: 还没有任何 framebuffer 注册，没人往 fb 里画 ⇒ 电视当然全黑\n",
++			tag);
 +		return;
 +	}
-+	hit2 = ms7210_pin_state(ms, "S2 只把 44 拉高", 1, -1);
-+	hit3 = ms7210_pin_state(ms, "S3 44 回低+96 拉高", 0, 1);
-+	hit4 = ms7210_pin_state(ms, "S4 全部回原厂态", 0, 0);
-+
-+	if (hit2 || hit3 || hit4) {
-+		dev_err(dev,
-+			"159 有态命中: S2=%d S3=%d S4=%d，按当前态再配一次视频\n",
-+			hit2, hit3, hit4);
-+		ms7210_program(ms);
-+		mdelay(50);
-+		ms7210_pin_state(ms, "S5 重配后", -1, -1);
-+	} else {
-+		dev_err(dev,
-+			"159 四态全不收敛(S1..S4 全 0): 44/96/106 都不是关键，问题在芯片内部 DVIN 前端\n");
++	before = ms7210_fb_sum(info);
++	dev_err(dev,
++		"160 %s: fb%u %ux%u bpp=%u stride=%lu smem=%llx sum前=%08x\n",
++		tag, info->node, info->var.xres, info->var.yres,
++		info->var.bits_per_pixel, info->fix.line_length,
++		(unsigned long long)info->fix.smem_start, before);
++	if (ms7210_fb_paint(info)) {
++		dev_err(dev, "160 %s: bpp=%u 不支持，只画 16/32bpp\n",
++			tag, info->var.bits_per_pixel);
++		return;
 +	}
++	after = ms7210_fb_sum(info);
++	dev_err(dev,
++		"160 %s: 已画 8 条彩条 sum后=%08x（电视出彩条 ⇒ 通路通；仍黑 ⇒ 像素没到芯片）\n",
++		tag, after);
++}
++
++static void ms7210_fb_work(struct work_struct *work)
++{
++	struct ms7210 *ms = container_of(to_delayed_work(work),
++					 struct ms7210, fb_work);
++
++	ms7210_fb_paint_all(ms, "1.5s");
 +}
 +
 +static void ms7210_vop1_work(struct work_struct *work)
@@ -2521,6 +2648,9 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	long c0, c1;
 +
 +	dev_err(dev, "exp: 148 判定开始（30s）：① 数 TX 时钟域的 16ms 计数器（芯片到底有没有收到 PCLK）；② 读 lane rate 检测；③ 纯红常量 RGB 测试（TMDS 通不通）\n");
++
++	/* 第 160 轮：30s 先重画一次彩条（万一 fbcon 或清屏把它抹了），再读 DVIN */
++	ms7210_fb_paint_all(ms, "30s");
 +
 +	/* 第 159 轮 v2：44=低 / 96=低 / 106=脉冲，三只脚按原厂顺序逐只翻一次 */
 +	ms7210_pin_ab(ms);
@@ -2881,7 +3011,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	if (!ms)
 +		return -ENOMEM;
 +
-+	dev_err(dev, "ms7210 驱动版本: 第 159 轮 已装载（照抄原厂三只脚：44 低 / 96 低 / 106 复位脉冲 1-0-1）\n");
++	dev_err(dev, "ms7210 驱动版本: 第 160 轮 已装载（159v2 已让输入通路活起来，本轮往 fb 画彩条判黑屏）\n");
 +
 +	ms->i2c = i2c;
 +	ms->hdmi_tx_chan = 0;
@@ -2995,6 +3125,11 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	INIT_DELAYED_WORK(&ms->vop1_work, ms7210_vop1_work);
 +	schedule_delayed_work(&ms->vop1_work, msecs_to_jiffies(30000));
 +
++	/* 第 160 轮临时判定：1.5 秒后往第一个 fb 里刷 8 条彩条，
++	 * 电视出彩条 ⇒ 数据通路通（黑屏只是没人画 fb）；仍黑 ⇒ 像素没到芯片。用完即删。 */
++	INIT_DELAYED_WORK(&ms->fb_work, ms7210_fb_work);
++	schedule_delayed_work(&ms->fb_work, msecs_to_jiffies(1500));
++
 +	dev_info(dev, "MS7210 configured (24bit RGB / HSVSDE / SDR)\n");
 +	return 0;
 +}
@@ -3006,6 +3141,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	cancel_delayed_work_sync(&ms->bringup_work);
 +	cancel_delayed_work_sync(&ms->diag_work);
 +	cancel_delayed_work_sync(&ms->vop1_work);
++	cancel_delayed_work_sync(&ms->fb_work);
 +	device_remove_file(&i2c->dev, &dev_attr_status);
 +	device_remove_file(&i2c->dev, &dev_attr_reprogram);
 +	ms7210_power_off(ms, true);
