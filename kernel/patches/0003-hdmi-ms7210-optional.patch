@@ -95,9 +95,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,3465 @@
+@@ -0,0 +1,3469 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -2865,10 +2866,16 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +
 +	(void)ms;	/* 这条线程只写文件和裸 UART，不需要设备指针 */
 +
-+	for (i = 1; i <= 100 && !kthread_should_stop(); i++) {
++	for (i = 1; i <= 140 && !kthread_should_stop(); i++) {
 +		char u[24];
 +
-+		msleep(i == 1 ? 6000 : 2000);
++		/*
++		 * 第 168 轮：首拍提前到 probe 之后 1 秒（约 7.9s），前 40 拍 1 秒一拍。
++		 * 上一轮首拍在 12.9s，而卡死发生在 10.0s —— 仪器还没开始记录，
++		 * 那个死的瞬间就被跳过去了。这一版把 7.9~47.9s 铺满 1 秒粒度，
++		 * 10s 前后到底是"活着但没声"还是"真死"，看串口上 H 号停在哪一拍就知道。
++		 */
++		msleep(i <= 40 ? 1000 : 2000);
 +
 +		wch[0] = '\0';
 +		ms7210_pid1_wchan(wch, sizeof(wch));
@@ -2899,11 +2906,9 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	ms7210_trace_line("PRB start\n");
 +	dev_err(&ms->i2c->dev, "167 printk 探针 %d：串口上能看到这句，说明 printk 这条链是活的\n", k);
 +	ms7210_trace_line("PRB done\n");
-+	/* 14s / 30s / 60s 各探一次：先跨过 10~11s 的卡点，再看后面会不会又死 */
-+	if (k == 1)
-+		schedule_delayed_work(&ms->prb_work, msecs_to_jiffies(16000));
-+	else if (k == 2)
-+		schedule_delayed_work(&ms->prb_work, msecs_to_jiffies(30000));
++	/* 14s 起每 15s 探一次（共 5 次）：14 / 29 / 44 / 59 / 74s */
++	if (k <= 5)
++		schedule_delayed_work(&ms->prb_work, msecs_to_jiffies(15000));
 +}
 +
 +static void ms7210_beat_work(struct work_struct *work)
@@ -3380,7 +3385,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	if (!ms)
 +		return -ENOMEM;
 +
-+	dev_err(dev, "ms7210 驱动版本: 第 167 轮 已装载（fbcon 已关；心跳线程 + printk 三次探针；不写帧内存）\n");
++	dev_err(dev, "ms7210 驱动版本: 第 168 轮 已装载（1 秒粒度心跳（7.9s 起）+ printk 五次探针；fbcon 仍关；不写帧内存）\n");
 +
 +	ms->i2c = i2c;
 +	ms->hdmi_tx_chan = 0;
