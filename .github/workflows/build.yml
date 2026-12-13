@@ -1302,7 +1302,8 @@ jobs:
         grep -qF 'ms7210_hb_thread' drivers/video/ms7210/ms7210.c \
         grep -qF 'kthread_run(ms7210_hb_thread' drivers/video/ms7210/ms7210.c \
         grep -qF 'ms7210_prb_work' drivers/video/ms7210/ms7210.c \
-        grep -qF 'vfs_fsync(f, 0)' drivers/video/ms7210/ms7210.c \
+        grep -qF 'memcpy(comm, p->comm, TASK_COMM_LEN)' drivers/video/ms7210/ms7210.c \
+        grep -qF 'O_WRONLY | O_APPEND | O_CREAT | O_SYNC' drivers/video/ms7210/ms7210.c \
         grep -qF 'ms7210_trace_line' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 164 轮没有落盘取证通道"; exit 1; }
         grep -qF '/boot-trace.txt' drivers/video/ms7210/ms7210.c \
