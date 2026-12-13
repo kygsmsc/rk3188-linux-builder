@@ -80,9 +80,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,3092 @@
+@@ -0,0 +1,3089 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -112,7 +113,6 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +#include <linux/clk.h>	/* 第 136 轮临时实验：按 vop 节点索引取 aclk/dclk/hclk */
 +#include <linux/of.h>		/* 第 136 轮：of_find_node_by_path / of_clk_get */
 +#include <linux/fs.h>		/* 第 139 轮：filp_open/kernel_read 读 /proc/interrupts */
-+#include <linux/fb.h>		/* 第 160 轮：直接往 registered_fb 里画彩条 */
 +#include <linux/string.h>
 +
 +#include "ms7210.h"
@@ -2521,8 +2521,8 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 + * 把 VOP 的 HTOTAL 改成 1800 时 ch0 也跟着变 ⇒ 芯片确实在量我们这一路。
 + * 电视也认到了信号（说明 TMDS 时钟与同步都在发），但画面全黑。
 + * 「时序对、画面黑」最典型的原因就是帧缓冲里一个像素都没被写过（全 0 = 黑）。
-+ * 所以这里直接往 registered_fb 的第一个 fb 里刷 8 条彩条，用眼睛做判决：
-+ *   出彩条 ⇒ 数据通路通，黑屏只是没人画 fb，接下来只需给 fb 填内容（fbcon/logo）
++ * 所以这里按 VOP 的窗口寄存器找到「它此刻正在扫的那块物理内存」，刷 8 条彩条，用眼睛判决：
++ *   出彩条 ⇒ 数据通路通，黑屏只是没人画那块内存，接下来只需给它填内容（fbcon/logo）
 + *   仍全黑 ⇒ 像素没到芯片，问题在数据线 / DE / 输入格式，再去查 0x00c0 与 D[23:0] 映射
 + */
 +static const u32 ms7210_bars32[8] = {
@@ -2534,89 +2534,87 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	0xf800, 0x07e0, 0x001f, 0xffff, 0xffe0, 0x07ff, 0xf81f, 0x0000,
 +};
 +
-+/* 抽样算个 FNV 校验，用来证明「这块内存真的被改过」 */
-+static u32 ms7210_fb_sum(struct fb_info *info)
++/* 抽样算个 FNV（每 64 字节取一个 32 位），用来证明「这块内存真的被改过」 */
++static u32 ms7210_fb_sum(void __iomem *base, unsigned long len)
 +{
 +	u32 sum = 0x811c9dc5u;
-+	unsigned long i, len;
-+	const u8 *p;
++	unsigned long i;
 +
-+	if (!info->screen_base)
-+		return 0;
-+	len = (unsigned long)info->fix.line_length * info->var.yres;
-+	p = (const u8 *)info->screen_base;
-+	for (i = 0; i + 16 <= len; i += 16) {
-+		sum = (sum ^ p[i]) * 16777619u;
-+		sum = (sum ^ p[i + 8]) * 16777619u;
-+	}
++	for (i = 0; i + 4 <= len; i += 64)
++		sum = (sum ^ readl(base + i)) * 16777619u;
 +	return sum;
 +}
 +
-+static int ms7210_fb_paint(struct fb_info *info)
-+{
-+	u32 xres = info->var.xres, yres = info->var.yres;
-+	u32 bpp = info->var.bits_per_pixel, x, y;
-+	unsigned long stride = info->fix.line_length;
-+	u8 *base = (u8 *)info->screen_base;
-+
-+	if (!base || !xres || !yres)
-+		return -EINVAL;
-+	if (bpp != 32 && bpp != 16)
-+		return -EINVAL;
-+
-+	for (y = 0; y < yres; y++) {
-+		u8 *row = base + (unsigned long)y * stride;
-+
-+		for (x = 0; x < xres; x++) {
-+			unsigned int bar = (x * 8) / xres;
-+
-+			if (bar > 7)
-+				bar = 7;
-+			if (bpp == 32)
-+				((u32 *)row)[x] = ms7210_bars32[bar];
-+			else
-+				((u16 *)row)[x] = ms7210_bars16[bar];
-+		}
-+	}
-+	return 0;
-+}
-+
-+static struct fb_info *ms7210_fb_first(void)
-+{
-+	int i;
-+
-+	for (i = 0; i < FB_MAX; i++)
-+		if (registered_fb[i])
-+			return registered_fb[i];
-+	return NULL;
-+}
-+
++/*
++ * 第 160 轮（v2，编译安全的版本）：不碰 fb 子系统内部符号，直接按 VOP 自己的
++ * 窗口寄存器找「它此刻正在扫的那块内存」，往那块内存里刷 8 条彩条：
++ *   WIN0_YRGB_MST0(0x20) = 扫描起始物理地址
++ *   WIN_VIR(0x30)[15:0]  = 行步长 / 4（主 driver 写的是 DIV_ROUND_UP(pitch,4)）
++ *   WIN0_DSP_INFO(0x38)  = [11:0]+1 宽，[27:16]+1 高
++ *   DSP_CTRL0[3:0] out_mode = 0 时是 P888（32bpp），否则按 16bpp 兜底
++ * 好处：不依赖 registered_fb / FB_MAX / /dev/fb0 是否就绪，画的就是屏幕那块。
++ * 判读：出彩条 ⇒ 数据通路通，黑屏只是没人画内存；仍全黑 ⇒ 像素没到芯片。
++ */
 +static void ms7210_fb_paint_all(struct ms7210 *ms, const char *tag)
 +{
 +	struct device *dev = &ms->i2c->dev;
-+	struct fb_info *info = ms7210_fb_first();
++	void __iomem *vop, *mem, *row;
++	unsigned int sys, mst, vir, info, outmode;
++	unsigned int w, h, x, y;
++	unsigned long stride, len;
 +	u32 before, after;
 +
-+	if (!info) {
-+		dev_err(dev, "160 %s: 还没有任何 framebuffer 注册，没人往 fb 里画 ⇒ 电视当然全黑\n",
-+			tag);
++	vop = ioremap(RK3188_VOP0_BASE, 0x100);
++	if (!vop) {
++		dev_err(dev, "160 %s: ioremap VOP0 失败\n", tag);
 +		return;
 +	}
-+	before = ms7210_fb_sum(info);
++	sys = readl(vop + VOP_SYS_CTRL);
++	mst = readl(vop + VOP_WIN0_YRGB_MST0);
++	vir = readl(vop + VOP_WIN_VIR) & 0xffff;
++	info = readl(vop + VOP_WIN0_DSP_INFO);
++	outmode = readl(vop + VOP_DSP_CTRL0) & 0xf;
++	iounmap(vop);
++
++	w = (info & 0xfff) + 1;
++	h = ((info >> 16) & 0xfff) + 1;
++	stride = (unsigned long)vir * 4;
 +	dev_err(dev,
-+		"160 %s: fb%u %ux%u bpp=%u stride=%lu smem=%llx sum前=%08x\n",
-+		tag, info->node, info->var.xres, info->var.yres,
-+		info->var.bits_per_pixel, info->fix.line_length,
-+		(unsigned long long)info->fix.smem_start, before);
-+	if (ms7210_fb_paint(info)) {
-+		dev_err(dev, "160 %s: bpp=%u 不支持，只画 16/32bpp\n",
-+			tag, info->var.bits_per_pixel);
++		"160 %s: VOP0 SYS=%08x 扫描地址=%08x stride=%lu 宽=%u 高=%u out_mode=%u\n",
++		tag, sys, mst, stride, w, h, outmode);
++
++	if (!(sys & 1) || !mst || stride < 4 || w < 8 || h < 8) {
++		dev_err(dev, "160 %s: WIN0 没开或扫描地址为 0，没东西可画（SYS=%08x mst=%08x）\n",
++			tag, sys, mst);
 +		return;
 +	}
-+	after = ms7210_fb_sum(info);
++
++	len = stride * h;
++	mem = memremap(mst, len, MEMREMAP_WC);
++	if (!mem) {
++		dev_err(dev, "160 %s: memremap 物理地址 %08x（%lu 字节）失败\n",
++			tag, mst, len);
++		return;
++	}
++	before = ms7210_fb_sum(mem, len);
++	for (y = 0; y < h; y++) {
++		row = mem + (unsigned long)y * stride;
++		for (x = 0; x < w; x++) {
++			unsigned int bar = (x * 8) / w;
++
++			if (bar > 7)
++				bar = 7;
++			if (outmode == 0)
++				writel(ms7210_bars32[bar], row + x * 4);
++			else
++				writew(ms7210_bars16[bar], row + x * 2);
++		}
++	}
++	after = ms7210_fb_sum(mem, len);
 +	dev_err(dev,
-+		"160 %s: 已画 8 条彩条 sum后=%08x（电视出彩条 ⇒ 通路通；仍黑 ⇒ 像素没到芯片）\n",
-+		tag, after);
++		"160 %s: 已画 8 条彩条 sum前=%08x sum后=%08x（出彩条 ⇒ 通路通；仍黑 ⇒ 像素没到芯片）\n",
++		tag, before, after);
++	memunmap(mem);
 +}
 +
 +static void ms7210_fb_work(struct work_struct *work)
