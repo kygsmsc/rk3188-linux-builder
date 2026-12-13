@@ -87,9 +87,15 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,3259 @@
+@@ -0,0 +1,3456 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -118,8 +124,12 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +#include <linux/io.h>	/* 第 133 轮临时诊断：ioremap/readl 读 GRF 引脚复用，用完即删 */
 +#include <linux/clk.h>	/* 第 136 轮临时实验：按 vop 节点索引取 aclk/dclk/hclk */
 +#include <linux/of.h>		/* 第 136 轮：of_find_node_by_path / of_clk_get */
-+#include <linux/fs.h>		/* 第 139 轮：filp_open/kernel_read 读 /proc/interrupts */
++#include <linux/fs.h>
++#include <linux/jiffies.h>		/* 第 139 轮：filp_open/kernel_read 读 /proc/interrupts */
 +#include <linux/string.h>
++#include <linux/sched.h>		/* 第 166 轮：for_each_process / get_task_comm */
++#include <linux/kthread.h>		/* 第 166 轮：独立心跳线程（绝不碰 printk） */
++#include <linux/sched/signal.h>
 +#include <asm/cacheflush.h>	/* 第 160 轮 v3：__cpuc_flush_dcache_area 清脏行 */
 +#include <asm/outercache.h>	/* 第 160 轮 v3：outer_clean_range 清 L2（RK3188 是 PL310） */
 +
@@ -348,6 +358,8 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	struct delayed_work vop1_work;	/* 第 141 轮：30s 后判 LCDC1 扫帧 + 往 GPIO2 注信号问芯片，用完即删 */
 +	struct delayed_work fb_work;	/* 第 160 轮：往 fb 里画彩条，判「黑屏是没内容还是像素没到芯片」 */
 +	struct delayed_work beat_work;	/* 第 163 轮：5s 一次心跳（双通道），顺便在 60s 刷开机帧 */
++	struct task_struct *hb_task;	/* 第 166 轮：独立心跳线程（只写文件和裸 UART，永不调 printk） */
++	struct delayed_work prb_work;	/* 第 166 轮：printk 探针（唯一会走 printk 的通道，用来验证 printk 是否被抱死） */
 +};
 +
 +static const struct regmap_config ms7210_regmap_config = {
@@ -1713,8 +1725,9 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	return 0;
 +}
 +
-+/* 定义在文件后段（约 2500 行），这里先声明，bringup 末尾要用一次 */
++/* 定义在文件后段，这里先声明 */
 +static void ms7210_fb_paint_all(struct ms7210 *ms, const char *tag);
++static void ms7210_uart_puts(const char *s);
 +
 +static void ms7210_bringup_work(struct work_struct *work)
 +{
@@ -1722,8 +1735,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +					 struct ms7210, bringup_work);
 +	int stable;
 +
++	ms7210_uart_puts("[BU START]\n");
 +	dev_err(&ms->i2c->dev, "bringup: re-programming MS7210\n");
 +	ms7210_program(ms);
++	ms7210_uart_puts("[BU END]\n");
 +
 +	msleep(150);
 +	stable = ms7210_hdmi_tx_shell_timing_stable(ms);
@@ -1873,6 +1888,14 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	static void __iomem *u;
 +	unsigned int guard;
 +
++	/*
++	 * 第 165 轮：默认一条都不写。
++	 * 这是绕开 8250 驱动的 port 锁直接怼 THR 的野路子，理论上可能在
++	 * 驱动正发一半时把 FIFO/IIR 搅乱。它换来的信息，/boot-trace.txt
++	 * 已经能提供，不值得留着这个风险。要复现早期现场才用 ms7210.diag=1。
++	 */
++	if (!diag)
++		return;
 +	if (!u)
 +		u = ioremap(RK3188_UART2_BASE, 0x40);
 +	if (!u)
@@ -2639,6 +2662,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		"160 %s: VOP0 SYS=%08x 扫描地址=%08x stride=%lu 宽=%u 高=%u out_mode=%u\n",
 +		tag, sys, mst, stride, w, h, outmode);
 +	ms7210_uart_puts("[P1 REG]\n");
++	ms7210_trace_line("P1 REG\n");
 +
 +	if (!(sys & 1) || !mst || stride < 4 || w < 8 || h < 8) {
 +		dev_err(dev, "160 %s: WIN0 没开或扫描地址为 0，没东西可画（SYS=%08x mst=%08x）\n",
@@ -2648,8 +2672,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +
 +	len = stride * h;
 +	ms7210_uart_puts("[P1b len]\n");
++	ms7210_trace_line("P1b LEN\n");
 +	mem = memremap((phys_addr_t)mst, len, MEMREMAP_WB);
 +	ms7210_uart_puts(mem ? "[P2 MAP OK]\n" : "[P2 MAP FAIL]\n");
++	ms7210_trace_line(mem ? "P2 MAP OK\n" : "P2 MAP FAIL\n");
 +	if (!mem) {
 +		dev_err(dev, "160 %s: memremap(WB) 物理地址 %08x（%lu 字节）失败\n",
 +			tag, mst, len);
@@ -2686,11 +2712,14 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	}
 +
 +	ms7210_uart_puts("[P3 FILLED]\n");
++	ms7210_trace_line("P3 FILLED\n");
 +	/* 可缓存映射：把脏行清到 DRAM，VOP 才能读到（内层 D-cache + 外层 L2） */
 +	__cpuc_flush_dcache_area(mem, len);
 +	ms7210_uart_puts("[P3b L1]\n");
++	ms7210_trace_line("P3b L1\n");
 +	outer_clean_range((phys_addr_t)mst, (phys_addr_t)mst + len);
 +	ms7210_uart_puts("[P4 L2]\n");
++	ms7210_trace_line("P4 L2\n");
 +
 +	after = ms7210_fb_sum(mem, len);
 +	dev_err(dev,
@@ -2715,6 +2744,55 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 + *   ③ 一直吐到 60s，然后 [PIC START] 一出就哑 ⇒ 凶手是往扫描内存刷帧这一步。
 + * 刷帧挪到 60s，是为了和 11s 那个卡点分开，一次开机就能分开判。
 + */
++/*
++ * 第 164 轮：把取证信息写进 rootfs 上的 /boot-trace.txt。
++ * 这是唯一一条既不怕 printk 被冻、也不依赖串口的通道：就算整机在 11 秒真死、
++ * 串口一个字都吐不出来，重新开机进 shell 也能 cat 出来看它死在哪一条。
++ * rootfs 在 7.4s 就 mounted r/w 了，8s 起的第一条心跳一定写得进去。
++ */
++static void ms7210_trace_line(const char *s)
++{
++	struct file *f;
++	loff_t pos = 0;
++
++	f = filp_open("/boot-trace.txt", O_WRONLY | O_APPEND | O_CREAT, 0600);
++	if (IS_ERR(f))
++		return;
++	kernel_write(f, s, strlen(s), &pos);
++	/*
++	 * 第 166 轮：必须落盘。
++	 * 卡死之后用户是"长按电源/断电"再起的，来不及优雅 unmount，
++	 * 只写进 page cache 的行会整条丢掉。同步一次，宁可慢也要留住。
++	 */
++	vfs_fsync(f, 0);
++	filp_close(f, NULL);
++}
++
++/* 读 PID1 的等待点（/proc/1/wchan）。它空转在 ep_poll 说明 systemd 活着在等某个 unit；
++ * 读不到说明 PID1 已经不在了。 */
++static void ms7210_pid1_wchan(char *out, int len)
++{
++	struct file *f;
++	loff_t pos = 0;
++	ssize_t n;
++
++	out[0] = '\0';
++	f = filp_open("/proc/1/wchan", O_RDONLY, 0);
++	if (IS_ERR(f))
++		return;
++	n = kernel_read(f, out, len - 1, &pos);
++	filp_close(f, NULL);
++	if (n <= 0) {
++		out[0] = '\0';
++		return;
++	}
++	if (n > len - 1)
++		n = len - 1;
++	while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\0'))
++		n--;
++	out[n] = '\0';
++}
++
 +/* 往 /proc/sysrq-trigger 写 't'：让内核把所有任务栈打到控制台。
 + * 如果 10.9s 之后真卡住了，这就是唯一能看到「谁在持锁/谁在等」的办法。
 + * 写它的本意不是修，是取证。 */
@@ -2730,33 +2808,140 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	filp_close(f, NULL);
 +}
 +
++/* 第 166 轮：把所有处于 D（TASK_UNINTERRUPTIBLE）状态的任务名抓出来。
++ * 卡在 8.9~11s 这种位置，最可能是某个任务死等 I/O 或死等一把锁：
++ * 只要能看到 "D:jbd2\/mmcblk1-8" 或者 "D:systemd-udevd"，方向就定了。
++ * 全部拷进内核自己的缓冲区，不碰 printk。 */
++static int ms7210_dstate_scan(char *out, int len)
++{
++	struct task_struct *p;
++	int used = 0;
++
++	rcu_read_lock();
++	for_each_process(p) {
++		char comm[TASK_COMM_LEN];
++
++		if (!(READ_ONCE(p->__state) & TASK_UNINTERRUPTIBLE))
++			continue;
++		get_task_comm(comm, p);
++		used += scnprintf(out + used, len - used, " D:%s\/%d", comm,
++				  task_pid_nr(p));
++		if (len - used < 48)
++			break;
++	}
++	rcu_read_unlock();
++	if (!used)
++		used += scnprintf(out + used, len - used, " D:none");
++	return used;
++}
++
++/*
++ * 第 166 轮的关键改动：心跳搬进一条独立 kthread。
++ *
++ * 之前的教训很硬：心跳用的是 dev_err —— 它走 printk。如果卡死的真相是
++ * "某个控制台回调不再返回，console_lock 被抱死"，那么 printk 自己就是被堵住的
++ * 那条路，心跳现场跟着一起消失，我们什么都看不到（163/164 就吃了这个亏）。
++ *
++ * 这条线程只做两件事：写 /boot-trace.txt（并 fsync）+ 裸写 UART2 的 THR。
++ * 两个通道都不经过 printk、不拿 console_lock，所以只要 CPU 还在调度，
++ * 它就一定能留下痕迹 —— 这正好能把"机器死了"和"机器活着只是没声了"分开。
++ */
++static int ms7210_hb_thread(void *data)
++{
++	struct ms7210 *ms = data;
++	char buf[320];
++	char wch[64];
++	char dst[200];
++	int i;
++
++	for (i = 1; i <= 100 && !kthread_should_stop(); i++) {
++		char u[24];
++
++		msleep(i == 1 ? 6000 : 2000);
++
++		wch[0] = '\0';
++		ms7210_pid1_wchan(wch, sizeof(wch));
++		dst[0] = '\0';
++		ms7210_dstate_scan(dst, sizeof(dst));
++		scnprintf(buf, sizeof(buf), "H%d j=%lu pid1=%s%s\n", i,
++			  jiffies, wch[0] ? wch : "-", dst);
++		ms7210_trace_line(buf);
++
++		/* 裸 UART：一行短标记，绕开 8250 的锁和 printk */
++		scnprintf(u, sizeof(u), "[H%d]\n", i);
++		ms7210_uart_puts(u);
++	}
++	ms7210_trace_line("HB THREAD EXIT\n");
++	return 0;
++}
++
++/* 只做一件事：调一次 dev_err。它回来了说明 printk 还能走；回不来（文件里只有
++ * "PRB start" 没有 "PRB done"，而 H 行还在涨）就证明 printk 被 console 抱死了。 */
++static void ms7210_prb_work(struct work_struct *work)
++{
++	struct ms7210 *ms = container_of(to_delayed_work(work),
++					 struct ms7210, prb_work);
++
++	static int k;
++
++	k++;
++	ms7210_trace_line("PRB start\n");
++	dev_err(&ms->i2c->dev, "167 printk 探针 %d：串口上能看到这句，说明 printk 这条链是活的\n", k);
++	ms7210_trace_line("PRB done\n");
++	/* 14s / 30s / 60s 各探一次：先跨过 10~11s 的卡点，再看后面会不会又死 */
++	if (k == 1)
++		schedule_delayed_work(&ms->prb_work, msecs_to_jiffies(16000));
++	else if (k == 2)
++		schedule_delayed_work(&ms->prb_work, msecs_to_jiffies(30000));
++}
++
 +static void ms7210_beat_work(struct work_struct *work)
 +{
 +	struct ms7210 *ms = container_of(to_delayed_work(work),
 +					 struct ms7210, beat_work);
 +	static int n;
-+	char buf[40];
++	char buf[320];
++	char wch[64];
++	char dst[200];
 +
 +	n++;
++	/*
++	 * 落盘放最前面：dev_err 会走 printk → 控制台。如果这次卡住真是
++	 * console_lock 被谁抱住不放，dev_err 会跟着一起堵在这儿，
++	 * 写在它后面的东西就永远落不了盘。文件这条通道必须先走。
++	 */
++	ms7210_pid1_wchan(wch, sizeof(wch));
++	ms7210_dstate_scan(dst, sizeof(dst));
++	scnprintf(buf, sizeof(buf), "B%d j=%lu pid1=%s%s\n", n, jiffies,
++		  wch[0] ? wch : "-", dst);
++	ms7210_trace_line(buf);
++
 +	scnprintf(buf, sizeof(buf), "\n[BEAT %d]\n", n);
 +	ms7210_uart_puts(buf);
-+	dev_err(&ms->i2c->dev, "163 心跳 %d（printk 通道）\n", n);
++	dev_err(&ms->i2c->dev, "166 心跳 %d（printk 通道）\n", n);
 +
-+	if (n == 12) {
++	/*
++	 * 第 165 轮：刷帧默认不做了。
++	 * 160 v2（memremap 失败、一个像素都没写）不卡；160 v3（真往扫描内存写了
++	 * 3.6MB 并清 L1/L2）从第一次之后就卡 —— 两次之间只差这一个动作，
++	 * 所以先把它彻底停掉，回到"不写帧内存"的状态。
++	 */
++	if (n == 30 && diag) {
 +		ms7210_uart_puts("[PIC START]\n");
-+		dev_err(&ms->i2c->dev, "163 60s：开始刷开机帧\n");
++		ms7210_trace_line("PIC START\n");
++		dev_err(&ms->i2c->dev, "165 63s：diag=1，开始刷开机帧\n");
 +		ms7210_fb_paint_all(ms, "开机");
 +	}
++	ms7210_trace_line("BEAT DONE\n");
 +
 +	/* 约 103s / 123s 各打一次任务栈（123s 那次和 DETECT_HUNG_TASK 的 120s 抖开） */
-+	if (n == 20 || n == 24) {
++	if (diag && (n == 20 || n == 24)) {
 +		ms7210_uart_puts("[SRQ t]\n");
 +		ms7210_sysrq_t();
 +		ms7210_uart_puts("[SRQ done]\n");
 +	}
-+
-+	if (n < 24)
-+		schedule_delayed_work(&ms->beat_work, msecs_to_jiffies(5000));
++	if (n < 60)
++		schedule_delayed_work(&ms->beat_work, msecs_to_jiffies(2000));
 +}
 +
 +static void ms7210_vop1_work(struct work_struct *work)
@@ -3184,7 +3369,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	if (!ms)
 +		return -ENOMEM;
 +
-+	dev_err(dev, "ms7210 驱动版本: 第 163 轮 已装载（双通道心跳：dev_err + 裸 UART；60s 才刷开机帧）\n");
++	dev_err(dev, "ms7210 驱动版本: 第 167 轮 已装载（fbcon 已关；心跳线程 + printk 三次探针；不写帧内存）\n");
 +
 +	ms->i2c = i2c;
 +	ms->hdmi_tx_chan = 0;
@@ -3283,9 +3468,11 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +
 +	i2c_set_clientdata(i2c, ms);
 +
-+	/* VOP 通常比 i2c 晚就绪，等 5 秒再配一次，把“没时钟时配的”纠正回来 */
++	/* 原先 5 秒后再配一次。第 164 轮挪到 30 秒：
++	 * 5 秒 = probe(6.3s) + 5s ≈ 11.3s，正好压住「11 秒卡住」那个点，
++	 * 让两件事在同一秒钟发生，谁都说不清是谁干的。分开才能判。 */
 +	INIT_DELAYED_WORK(&ms->bringup_work, ms7210_bringup_work);
-+	schedule_delayed_work(&ms->bringup_work, msecs_to_jiffies(5000));
++	schedule_delayed_work(&ms->bringup_work, msecs_to_jiffies(30000));
 +
 +	/* 三段自检：1.2s 显示通路快照 / 30s 全量判定 / 1.5s 往扫描内存刷彩条。
 +	 * 第 161 轮起默认不跑（diag=0），只在 CMDLINE 加了 ms7210.diag=1 时才排队。 */
@@ -3294,7 +3481,23 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	INIT_DELAYED_WORK(&ms->fb_work, ms7210_fb_work);
 +	/* 第 163 轮：8s 起每 5s 一次心跳，n=12（约 63s）时刷开机帧 */
 +	INIT_DELAYED_WORK(&ms->beat_work, ms7210_beat_work);
++	INIT_DELAYED_WORK(&ms->prb_work, ms7210_prb_work);
 +	schedule_delayed_work(&ms->beat_work, msecs_to_jiffies(8000));
++
++	/*
++	 * 第 166 轮：独立心跳线程，6s 起每 2s 一次，最多 100 次（约 3.5 分钟）。
++	 * 第一次出现的位置（6s→8s）就压在"8.9~11s 卡住"那个点上，
++	 * 所以哪怕卡死发生在它启动的同时，也能看到它到底有没有再往下走。
++	 */
++	ms->hb_task = kthread_run(ms7210_hb_thread, ms, "ms7210-hb");
++	if (IS_ERR(ms->hb_task)) {
++		dev_err(dev, "166 心跳线程创建失败 (%ld)\n", PTR_ERR(ms->hb_task));
++		ms->hb_task = NULL;
++	}
++
++	/* printk 探针放在 14s：那时正常启动早过了 11s 的坎，探针能回来；
++	 * 若卡死真发生在 11s 且是 console 抱死，探针就再也不回来。 */
++	schedule_delayed_work(&ms->prb_work, msecs_to_jiffies(14000));
 +	if (diag) {
 +		schedule_delayed_work(&ms->diag_work, msecs_to_jiffies(1200));
 +		schedule_delayed_work(&ms->vop1_work, msecs_to_jiffies(30000));

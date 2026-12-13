@@ -3283,10 +3283,14 @@ CONFIG_HDMI=y
 # Console display driver support
 #
 CONFIG_DUMMY_CONSOLE=y
-CONFIG_FRAMEBUFFER_CONSOLE=y
-CONFIG_FRAMEBUFFER_CONSOLE_DETECT_PRIMARY=y
-# CONFIG_FRAMEBUFFER_CONSOLE_ROTATION is not set
-# CONFIG_FRAMEBUFFER_CONSOLE_DEFERRED_TAKEOVER is not set
+#
+# 第 167 轮：关掉 framebuffer console（fbcon）。
+# 依据：卡死时网口灯还在 3 秒循环 ⇒ 用户态活着、systemd normal ⇒ 死的只有 printk。
+# printk 会同时送给所有注册的控制台，只要其中一个回调不返回、console_lock 被抱住，
+# 串口和电视就一起哑掉（这正是 163/164/166 心跳消失的原因）。
+# 这里只保留 8250 一个控制台，printk 不再经过 DRM/fbdev 的原子提交。
+#
+# CONFIG_FRAMEBUFFER_CONSOLE is not set
 # CONFIG_BOOTSPLASH is not set
 # end of Console display driver support
 

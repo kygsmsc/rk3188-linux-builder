@@ -421,6 +421,35 @@ fi
 SH
 chmod +x /usr/local/sbin/firstboot-password.sh
 
+# ---------- 第 167 轮：printk 死了之后，用户态直写 ttyS2 还能不能出字 ----------
+# 实测已确认：卡住那会儿网口灯还在 3 秒循环 ⇒ emac-netd 活着 ⇒ 用户态没死，
+# 死的只是 printk。所以下一刀要先分清"是 printk 被 console_lock 抱死"还是
+# "8250 串口本身被卡住"。用户态写 /dev/ttyS2 走的是 tty 层（tty_lock + port->lock），
+# 不碰 console_lock：
+#   还能看到 TTYTEST ⇒ console_lock 被抱死（凶手是 fbcon/fbdev 那条）；
+#   也看不到        ⇒ 8250 的 port->lock 被占死，问题在串口控制台自身。
+cat > /usr/local/sbin/tty-selftest.sh << 'SH'
+#!/bin/sh
+# 第 167 轮：三次探针，故意跨过 10~11s 那个卡点
+sleep 15; echo "TTYTEST 15s" > /dev/ttyS2 2>&1
+sleep 15; echo "TTYTEST 30s" > /dev/ttyS2 2>&1
+sleep 30; echo "TTYTEST 60s" > /dev/ttyS2 2>&1
+exit 0
+SH
+chmod +x /usr/local/sbin/tty-selftest.sh
+
+cat > /etc/systemd/system/tty-selftest.service << 'SVC'
+[Unit]
+Description=Round167: userland ttyS2 probe (distinguish console_lock from 8250 lock)
+After=local-fs.target
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/tty-selftest.sh
+[Install]
+WantedBy=multi-user.target
+SVC
+systemctl enable tty-selftest.service 2>/dev/null || true
+
 cat > /etc/systemd/system/firstboot-password.service << 'SVC'
 [Unit]
 Description=First boot: reset root password
