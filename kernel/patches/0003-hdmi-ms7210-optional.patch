@@ -78,9 +78,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,2913 @@
+@@ -0,0 +1,2957 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -2354,81 +2355,91 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +}
 +
 +/*
-+ * 第 159 轮：把「原厂到底拉高了哪个脚」从猜变成算术。
++ * 第 159 轮 v2：把「原厂到底怎么点亮显示通路」从猜改成逐条反汇编。
 + *
-+ * 反汇编 board init 尾部：gpio_request(0xcc, ...) → 0xcc = 204，
-+ * 而 enable_vga_display（0xc0451eb4）本体就是 printk + gpio_set_value(204, 1)。
-+ * 这套编号的基准藏在 gpio_request 自己里：
-+ *   c06a3fe4: sub r3, r8, #0xa0 ; cmp r3, #0x7f ; bhi <err>
-+ * 即「合法 GPIO = 0xa0..0x11f = 160..287」，基准 160。
-+ * 同一基准能对上原厂日志里所有已知脚：
-+ *   rtc_dect 0xad=173 → 13 = gpio0_b5（日志原话 get gpio0_b5）
-+ *   mmc1-data1..3 274..276 → 114..116 = GPIO3_C2..C4（SDMMC1 数据脚）
-+ *   mdio/mdc 280/281 → 120/121 = GPIO3_D0/D1（正是我们 DTS 里 bit-bang 的 MDIO/MDC）
-+ * ⇒ vga_ctl = 204 - 160 = 44 = bank1 pin12 = GPIO1_B4。
++ * 一、原厂 GPIO 编号基准（硬证据，藏在 gpio_request 自己的范围校验里）
++ *   c06a3fe4: sub r3, r8, #0xa0 ; cmp r3, #0x7f ; bhi <错误分支>
++ *   ⇒ 原厂认的合法脚 = 0xa0..0x11f = 160..287，即 原厂号 = 160 + 全局号。
++ *   逐条对上：rtc_dect 0xad=173 → 13 = gpio0_b5（原厂日志原话 get gpio0_b5）
++ *             mmc1-data1..3 274..276 → 114..116 = GPIO3_C2..C4
++ *             mdio/mdc 280/281 → 120/121 = GPIO3_D0/D1
 + *
-+ * 158 的「全盘扫」作废：读数本就是悬空噪声，且脚 40/41 一拉高就整机卡死。
-+ * 这一轮只动 44 这一脚，并且和原厂一样永久保持高电平。
++ * 二、全内核 290 个函数扫下来，显示通路上只有三只脚：
++ *   204 → 44  = GPIO1_B4  vga_ctl：disable 输出高、enable 输出低
++ *               （原厂日志 0.58s disable_vga_display、0.7656s enable_vga_display，
++ *                反汇编确认 enable 的体是 gpio_direction_output(204, 0)）
++ *   256 → 96  = GPIO3_A0  ms7210 平台数据第一只脚，probe 里输出低
++ *   266 → 106 = GPIO3_B2  ms7210 平台数据第二只脚，复位脉冲 1 → 0 → 1
++ *   平台数据来源：i2c2 的 board_info 在 c042d984（"ms7210" / addr 0x2b /
++ *   platform_data = 0xc0c109b8），其 +8 = 0x100 = 256、+0xc = 0x10a = 266。
++ *
++ * 三、所以本轮照抄，不自创：44 输出低、96 输出低、106 做 1→0→1 复位脉冲。
++ *   写 DR 对已经 mux 到外设功能的脚没有电气影响，不会像 158 那样整机卡死。
 + */
 +static bool vga_ctl_owned;
++static bool hdmi_pwr_owned;
 +
-+/*
-+ * 只做「把 GPIO1_B4 拉高」这一件事，probe 里提前调用（=原厂在 0.76s 就做了），
-+ * 30s 的判定里再调一次（幂等），保证无论哪条路径先跑，脚都是高的。
-+ */
-+static int ms7210_vga_ctl_on(struct ms7210 *ms)
++#define MS7210_PIN_VGA_CTL	44	/* GPIO1_B4，低 = 开显示 */
++#define MS7210_PIN_HDMI_PWR	96	/* GPIO3_A0 */
++
++static int ms7210_pin_out(struct ms7210 *ms, int gpio, bool *owned,
++			  const char *name, int val)
 +{
 +	struct device *dev = &ms->i2c->dev;
-+	void __iomem *grf;
-+	unsigned int v, mux = 0xff;
 +	int ret;
 +
-+	/* 只读不写：确认这一脚的 IOMUX 真的还是纯 GPIO（0），否则拉 DR 没有意义 */
-+	grf = ioremap(RK3188_GRF_BASE, 0x200);
-+	if (grf) {
-+		v = readl(grf + 0x80 + (44 / 8) * 4);
-+		mux = (v >> ((44 % 8) * 2)) & 0x3;
-+		iounmap(grf);
-+	}
-+	dev_err(dev, "159 脚 44 的 IOMUX 当前 = %u（0 才是纯 GPIO）\n", mux);
-+
-+	if (!vga_ctl_owned) {
-+		ret = gpio_request(44, "159-vga-ctl");
++	if (!*owned) {
++		ret = gpio_request(gpio, name);
 +		if (ret) {
-+			dev_err(dev, "159 脚 44 gpio_request 失败 ret=%d\n", ret);
++			dev_err(dev, "159 脚 %d gpio_request 失败 %d\n",
++				gpio, ret);
 +			return ret;
 +		}
-+		vga_ctl_owned = true;
++		*owned = true;
 +	}
-+	ret = gpio_direction_output(44, 1);
++	ret = gpio_direction_output(gpio, val);
 +	if (ret) {
-+		dev_err(dev, "159 脚 44 输出高失败 ret=%d\n", ret);
++		dev_err(dev, "159 脚 %d 输出 %d 失败 %d\n", gpio, val, ret);
 +		return ret;
 +	}
-+	dev_err(dev, "159 脚 44 已拉高（ret=%d 读回=%d）\n", ret, gpio_get_value(44));
 +	return 0;
 +}
 +
-+static void ms7210_vga_ctl_pin(struct ms7210 *ms)
++/* probe 里调用：照抄原厂，44 = 0、96 = 0 */
++static void ms7210_board_pins_init(struct ms7210 *ms)
 +{
 +	struct device *dev = &ms->i2c->dev;
-+	unsigned int b0, b1, b2, k, mn, mx;
-+	unsigned int c0[3], c1v[3], c2[3];
-+	int ret;
++	int r1, r2, g1 = -1, g2 = -1;
 +
++	r1 = ms7210_pin_out(ms, MS7210_PIN_VGA_CTL, &vga_ctl_owned,
++			    "159-vga-ctl", 0);
++	r2 = ms7210_pin_out(ms, MS7210_PIN_HDMI_PWR, &hdmi_pwr_owned,
++			    "159-hdmi-pwr", 0);
++	if (vga_ctl_owned)
++		g1 = gpio_get_value(MS7210_PIN_VGA_CTL);
++	if (hdmi_pwr_owned)
++		g2 = gpio_get_value(MS7210_PIN_HDMI_PWR);
 +	dev_err(dev,
-+		"159 vga_ctl: 原厂 204 - 基准 160 = 44 = GPIO1_B4（gpio_request 里 0xa0..0x11f 的范围校验已证实基准）\n");
++		"159 照抄原厂: 脚 44(vga_ctl)=低 rc=%d 读回=%d，脚 96=低 rc=%d 读回=%d\n",
++		r1, g1, r2, g2);
++}
 +
-+	b0 = ms7210_dvin_measure_ch(ms, 0);
-+	b1 = ms7210_dvin_measure_ch(ms, 1);
-+	b2 = ms7210_dvin_measure_ch(ms, 2);
-+	dev_err(dev, "159 拉高前基线: ch0=%u ch1=%u ch2=%u\n", b0, b1, b2);
++/*
++ * 一次状态测量：v44 / v96 传 -1 表示那一脚保持原状。
++ * 返回 1 = ch1 落在 720p 的场总 750 附近。
++ */
++static int ms7210_pin_state(struct ms7210 *ms, const char *tag, int v44, int v96)
++{
++	struct device *dev = &ms->i2c->dev;
++	unsigned int c0[3], c1v[3], c2[3], k, mn, mx;
++	int e1 = 0, e2 = 0, hit = 0;
 +
-+	ret = ms7210_vga_ctl_on(ms);
-+	if (ret) {
-+		dev_err(dev, "159 脚 44 没拉起来，跳过判定\n");
-+		return;
-+	}
++	if (v44 >= 0)
++		e1 = ms7210_pin_out(ms, MS7210_PIN_VGA_CTL, &vga_ctl_owned,
++				    "159-vga-ctl", v44);
++	if (v96 >= 0)
++		e2 = ms7210_pin_out(ms, MS7210_PIN_HDMI_PWR, &hdmi_pwr_owned,
++				    "159-hdmi-pwr", v96);
 +	mdelay(80);
 +
 +	for (k = 0; k < 3; k++) {
@@ -2444,27 +2455,49 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		if (c1v[k] > mx)
 +			mx = c1v[k];
 +	}
-+	dev_err(dev,
-+		"159 脚 44 高态: ch0=%u/%u/%u ch1=%u/%u/%u ch2=%u/%u/%u 幅度差=%u\n",
-+		c0[0], c0[1], c0[2], c1v[0], c1v[1], c1v[2],
-+		c2[0], c2[1], c2[2], mx - mn);
++	if (mn >= 600 && mx <= 900 && (mx - mn) <= 150)
++		hit = 1;
 +
-+	if (mx - mn < 256 && mn > 400 && mx < 1200) {
-+		dev_err(dev, "159 命中: 脚 44 就是 vga_ctl，ch1 收敛在 %u~%u（场总应为 750）\n",
-+			mn, mx);
++	dev_err(dev,
++		"159 %s [44=%d rc%d/96=%d rc%d] ch0=%u/%u/%u ch1=%u/%u/%u ch2=%u/%u/%u 幅度差=%u%s\n",
++		tag, v44, e1, v96, e2,
++		c0[0], c0[1], c0[2], c1v[0], c1v[1], c1v[2],
++		c2[0], c2[1], c2[2], mx - mn, hit ? " 命中" : "");
++	return hit;
++}
++
++/*
++ * 30s 判定：先停在原厂态量一次，再逐只脚单独翻一次，最后回原厂态。
++ * 这样一次开机就能分清「到底是哪只脚决定了输入通路」。
++ */
++static void ms7210_pin_ab(struct ms7210 *ms)
++{
++	struct device *dev = &ms->i2c->dev;
++	int hit1, hit2, hit3, hit4;
++
++	dev_err(dev,
++		"159 原厂三只脚: 44(GPIO1_B4)=低 96(GPIO3_A0)=低 106(GPIO3_B2)=复位脉冲 1→0→1\n");
++
++	hit1 = ms7210_pin_state(ms, "S1 原厂态", 0, 0);
++	if (hit1) {
++		dev_err(dev, "159 S1 就命中: 照抄三只脚后 ch1 已落在 720p 场总上\n");
++		return;
++	}
++	hit2 = ms7210_pin_state(ms, "S2 只把 44 拉高", 1, -1);
++	hit3 = ms7210_pin_state(ms, "S3 44 回低+96 拉高", 0, 1);
++	hit4 = ms7210_pin_state(ms, "S4 全部回原厂态", 0, 0);
++
++	if (hit2 || hit3 || hit4) {
++		dev_err(dev,
++			"159 有态命中: S2=%d S3=%d S4=%d，按当前态再配一次视频\n",
++			hit2, hit3, hit4);
 +		ms7210_program(ms);
 +		mdelay(50);
-+		c0[0] = ms7210_dvin_measure_ch(ms, 0);
-+		c1v[0] = ms7210_dvin_measure_ch(ms, 1);
-+		c2[0] = ms7210_dvin_measure_ch(ms, 2);
-+		dev_err(dev, "159 命中后复配一次: ch0=%u ch1=%u ch2=%u\n",
-+			c0[0], c1v[0], c2[0]);
++		ms7210_pin_state(ms, "S5 重配后", -1, -1);
 +	} else {
 +		dev_err(dev,
-+			"159 未收敛: 脚 44 拉高后 ch1 仍在 %u~%u（幅度差 %u），说明它不是显示通路的使能脚\n",
-+			mn, mx, mx - mn);
++			"159 四态全不收敛(S1..S4 全 0): 44/96/106 都不是关键，问题在芯片内部 DVIN 前端\n");
 +	}
-+	/* 与原厂一致：永久保持高电平，不拉低、不释放 */
 +}
 +
 +static void ms7210_vop1_work(struct work_struct *work)
@@ -2489,8 +2522,8 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +
 +	dev_err(dev, "exp: 148 判定开始（30s）：① 数 TX 时钟域的 16ms 计数器（芯片到底有没有收到 PCLK）；② 读 lane rate 检测；③ 纯红常量 RGB 测试（TMDS 通不通）\n");
 +
-+	/* 第 159 轮：原厂 board init 最后一步 vga_ctl(204)=1 → 我们的 GPIO1_B4(44)，直接照做 */
-+	ms7210_vga_ctl_pin(ms);
++	/* 第 159 轮 v2：44=低 / 96=低 / 106=脉冲，三只脚按原厂顺序逐只翻一次 */
++	ms7210_pin_ab(ms);
 +
 +	/* 第 157 轮：先做「输入通路到底连没连上」的结构性判定（开/停/改 HTOTAL 闭环） */
 +	ms7210_input_path_test(ms);
@@ -2848,7 +2881,7 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	if (!ms)
 +		return -ENOMEM;
 +
-+	dev_err(dev, "ms7210 驱动版本: 第 159 轮 已装载（vga_ctl 定点：原厂 204 → GPIO1_B4/44）\n");
++	dev_err(dev, "ms7210 驱动版本: 第 159 轮 已装载（照抄原厂三只脚：44 低 / 96 低 / 106 复位脉冲 1-0-1）\n");
 +
 +	ms->i2c = i2c;
 +	ms->hdmi_tx_chan = 0;
@@ -2882,10 +2915,22 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +		return ret;
 +	}
 +	if (en) {
++		/*
++		 * 第 159 轮 v2：反汇编 ms7210_hdmi_probe(c09f2994) 发现，这只平台数据脚
++		 * 不是「一直拉高」，而是一段复位脉冲：
++		 *   gpio_direction_output(x, 1) → __const_udelay(...) →
++		 *   gpio_direction_output(x, 0) → __const_udelay(...) →
++		 *   gpio_direction_output(x, 1)
++		 * 所以这里也照做一遍 1 → 0 → 1，每段留 25ms。
++		 */
++		gpiod_set_value_cansleep(en, 1);
++		msleep(25);
++		gpiod_set_value_cansleep(en, 0);
++		msleep(25);
 +		gpiod_set_value_cansleep(en, 1);
 +		/* MS7210 上电时序 T1<10ms / T2>10ms，给足 120ms 再读 ID */
 +		msleep(120);
-+		dev_info(dev, "ms7210: enable-gpios 已拉高，等 120ms 后读 ID\n");
++		dev_info(dev, "ms7210: enable-gpios 已做复位脉冲 1 0 1，等 120ms 后读 ID\n");
 +	} else {
 +		dev_warn(dev, "ms7210: dts 未给 enable-gpios，芯片可能仍在复位\n");
 +	}
@@ -2925,8 +2970,8 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	ms7210_parse_dt(ms);
 +
 +	ms7210_power_on(ms);
-+	/* 第 159 轮：原厂 0.76s 就把 vga_ctl 钉高，我们也在配视频之前先钉高 */
-+	ms7210_vga_ctl_on(ms);
++	/* 第 159 轮 v2：照抄原厂——44(vga_ctl)输出低、96 输出低，都在配视频之前 */
++	ms7210_board_pins_init(ms);
 +	ms7210_program(ms);
 +	ms->inited = true;
 +
