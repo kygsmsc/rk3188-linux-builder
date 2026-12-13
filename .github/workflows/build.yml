@@ -1216,9 +1216,9 @@ jobs:
         grep -qF 'ms7210_input_path_test(ms);' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 157 轮结构判定没有被调用"; exit 1; }
         echo "  ✅ ms7210 157：开/停/改 HTOTAL 闭环判定（A/B/C/D/E 五组读数）"
-        grep -qF '第 160 轮 v3 已装载' drivers/video/ms7210/ms7210.c \
+        grep -qF '第 161 轮 已装载' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 版本横幅没改成 160"; exit 1; }
-        echo "  ✅ 版本横幅：probe 会打印「第 160 轮 v3 已装载」"
+        echo "  ✅ 版本横幅：probe 会打印「第 161 轮 已装载」"
         # 【第 159 轮 v2】从 3-boot.img 的 Image 里解出 kallsyms（44945 个符号，markers 校验零误差）后，
         # 逐条反汇编显示通路，得到三条硬事实：
         #   ① gpio_request 内部 c06a3fe4 是 `sub r3,r8,#0xa0; cmp r3,#0x7f; bhi err`
@@ -1274,6 +1274,10 @@ jobs:
           || { echo "❌ 160v3 红场测试后没有还原（会把芯片留在常量色）"; exit 1; }
         grep -qF 'ms7210_fb_paint_all(ms, "尾");' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 160v3 没有末尾定格彩条"; exit 1; }
+        grep -qF 'module_param(diag, bool, 0444);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 161 轮没有 diag 开关（自检会无条件跑，拖慢启动）"; exit 1; }
+        grep -qF '161 自检: 已关闭' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 161 轮没有把自检关掉的打印"; exit 1; }
         grep -qF 'static void ms7210_fb_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 160 轮没有 fb_work"; exit 1; }
         grep -qF 'ms7210_fb_paint_all(ms, "30s");' drivers/video/ms7210/ms7210.c \
