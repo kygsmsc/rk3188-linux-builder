@@ -450,6 +450,101 @@ WantedBy=multi-user.target
 SVC
 systemctl enable tty-selftest.service 2>/dev/null || true
 
+# ============================================================
+# 第一百六十九轮：把"10 秒那一步"拆成 7 步手动复现
+# ============================================================
+# 用 flash/parameter-stress.txt（init=/usr/local/sbin/stress.sh）启动，
+# 完全不经过 systemd，按顺序做 7 件事，每步前后各打一条标记。
+#
+# 关键设计：每步打**两条**标记
+#   "## NN"    走用户态 echo -> tty 层 -> 8250，不经过 printk
+#   "KMSG-NN"  走 /dev/kmsg -> printk -> console_lock -> 8250
+# 卡死时这两条停的位置不一样，就能一刀切开两种死法：
+#   * 两条都在、后面的步骤没有  -> 凶手在下一步里
+#   * "## " 有、"KMSG-" 没有    -> printk/console_lock 被抱死，CPU 还活着
+#   * 两条都没有                -> CPU 整个停了（总线/时钟/电源级）
+#
+# 七步的顺序按嫌疑排序（不是按 systemd 的顺序）：
+#   00 空闲 60s        —— 排除"到点就死的定时器/外部看门狗"
+#   01 eMMC 顺序读 200MB —— 原厂 48MHz，本机实测只跑到 31.8MHz，先压读
+#   02 64KB 写 + fsync ×20 —— systemd 在 10s 干的正是这种小同步写
+#   03 8MB 连写 + fsync   —— 大块写，EDMAC 压力
+#   04 小文件 fsync 风暴 ×200 —— 元数据/journal 写，原厂日志里 38.9s 干的活
+#   05 i2c 读 MS7210 ×200 —— 排除 i2c 总线被谁拖死
+#   06 udevd + 冷插拔    —— systemd 死在 10.0s 时正在跑这个
+#   07 exec /sbin/init  —— 前六步都过，说明凶手在 systemd 自己那套里
+cat > /usr/local/sbin/stress.sh << 'STRESS'
+#!/bin/sh
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mount -t tmpfs tmpfs /run 2>/dev/null
+mkdir -p /run/udev
+
+say()  { echo; echo "## $*"; }
+ds()   { echo "KMSG-$1" > /dev/kmsg 2>/dev/null || true; }
+step() { say "$1 开始"; ds "$1 开始"; }
+pass() { say "$1 通过"; ds "$1 通过"; }
+
+echo
+echo "########## 第 169 轮：卡点七步复现 ##########"
+
+step 00-idle60
+sleep 60
+pass 00-idle60
+
+step 01-read200m
+dd if=/dev/mmcblk1 of=/dev/null bs=1M count=200 2>&1 | tail -1
+pass 01-read200m
+
+step 02-wr64k
+i=0
+while [ $i -lt 20 ]; do
+  dd if=/dev/zero of=/root/st.bin bs=64k count=1 conv=fsync 2>/dev/null
+  i=$((i+1))
+done
+pass 02-wr64k
+
+step 03-wr8m
+dd if=/dev/zero of=/root/st8.bin bs=1M count=8 conv=fsync 2>&1 | tail -1
+grep -E "mmc|dma" /proc/interrupts 2>/dev/null
+pass 03-wr8m
+
+step 04-fsync200
+i=0
+while [ $i -lt 200 ]; do
+  echo x > /root/f$i 2>/dev/null
+  i=$((i+1))
+done
+sync
+rm -f /root/f*
+pass 04-fsync200
+
+step 05-i2c200
+I2CGET=$(command -v i2cget || echo /usr/sbin/i2cget)
+i=0
+while [ $i -lt 200 ]; do
+  "$I2CGET" -y -f 2 0x2b 0x0003 >/dev/null 2>&1
+  i=$((i+1))
+done
+pass 05-i2c200
+
+step 06-coldplug
+UD=/lib/systemd/systemd-udevd
+ADM=$(command -v udevadm || echo /usr/bin/udevadm)
+"$UD" --daemon
+"$ADM" monitor --udev >/dev/ttyS2 2>&1 &
+sleep 2
+"$ADM" trigger --type=subsystems --action=add
+"$ADM" trigger --type=devices --action=add
+"$ADM" settle --timeout=300
+pass 06-coldplug
+
+step 07-exec-systemd
+exec /sbin/init
+STRESS
+chmod +x /usr/local/sbin/stress.sh
+
 cat > /etc/systemd/system/firstboot-password.service << 'SVC'
 [Unit]
 Description=First boot: reset root password
