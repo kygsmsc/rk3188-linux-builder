@@ -1216,9 +1216,9 @@ jobs:
         grep -qF 'ms7210_input_path_test(ms);' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 157 轮结构判定没有被调用"; exit 1; }
         echo "  ✅ ms7210 157：开/停/改 HTOTAL 闭环判定（A/B/C/D/E 五组读数）"
-        grep -qF '第 161 轮 已装载' drivers/video/ms7210/ms7210.c \
+        grep -qF '第 162 轮 已装载' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 版本横幅没改成 160"; exit 1; }
-        echo "  ✅ 版本横幅：probe 会打印「第 161 轮 已装载」"
+        echo "  ✅ 版本横幅：probe 会打印「第 162 轮 已装载」"
         # 【第 159 轮 v2】从 3-boot.img 的 Image 里解出 kallsyms（44945 个符号，markers 校验零误差）后，
         # 逐条反汇编显示通路，得到三条硬事实：
         #   ① gpio_request 内部 c06a3fe4 是 `sub r3,r8,#0xa0; cmp r3,#0x7f; bhi err`
@@ -1278,6 +1278,8 @@ jobs:
           || { echo "❌ 161 轮没有 diag 开关（自检会无条件跑，拖慢启动）"; exit 1; }
         grep -qF '161 自检: 已关闭' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 161 轮没有把自检关掉的打印"; exit 1; }
+        grep -qF 'ms7210_fb_paint_all(ms, "开机");' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 161 轮 bringup 末尾没有刷静态画面"; exit 1; }
         grep -qF 'static void ms7210_fb_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 160 轮没有 fb_work"; exit 1; }
         grep -qF 'ms7210_fb_paint_all(ms, "30s");' drivers/video/ms7210/ms7210.c \
@@ -1748,14 +1750,17 @@ jobs:
         print('  ✅ blkdevparts rootfs 起点 = %d MiB（mtdparts %d MiB + 工具 4MiB）'
               % (bp >> 20, mtb >> 20))
         PYCHK
-        # 【第 160 轮 v3】把 tty0 挂上：fbcon 会往注册好的 fb0 上画内核文本。
-        # 这是与「彩条」互相独立的第二条证据链——彩条测的是我手写内存能不能上屏，
-        # fbcon 测的是官方 DRM/fbdev 通路。两条各出一条就够定位了。
+        # 【第 161 轮】console=tty0 必须没有。
+        # 实测（160 v3 + console=tty0）：电视能看到启动日志，但 systemd 起不来，
+        # 日志停在 EXT4-fs re-mounted 之后；同一次开机改用 init=/bin/sh 进去
+        # `exec /sbin/init`（没有 tty0）systemd 4 秒就跑到 login:。
+        # 差异只有 tty0 这一个，所以这里硬性禁止它回来。
         case "${CMDLINE_BOOT}" in
           *console=tty0*)
-            echo "  ✅ CMDLINE 含 console=tty0（fbcon 会画到 fb0，电视上应能看到内核文本）" ;;
+            echo "❌ parameter.txt 的 CMDLINE 里又出现 console=tty0（实测会让 systemd 卡住）"
+            exit 1 ;;
           *)
-            echo "❌ parameter.txt 的 CMDLINE 缺 console=tty0"; exit 1 ;;
+            echo "  ✅ CMDLINE 无 console=tty0（控制台只在 ttyS2，fbcon 不参与）" ;;
         esac
         case "${CMDLINE_BOOT}" in
           *root=/dev/mmcblk1p1*)
