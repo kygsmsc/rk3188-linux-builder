@@ -1255,10 +1255,12 @@ jobs:
         #   仍全黑 ⇒ 像素没到芯片，去查 0x00c0 输入格式与 D[23:0] 映射。
         grep -qF 'static void ms7210_fb_paint_all' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 160 轮没有 fb 彩条函数"; exit 1; }
-        grep -qF '160 %s: fb%u %ux%u bpp=%u stride=%lu smem=%llx sum前=%08x' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 160 轮没有 fb 信息打印"; exit 1; }
-        grep -qF '160 %s: 已画 8 条彩条 sum后=%08x' drivers/video/ms7210/ms7210.c \
+        grep -qF '160 %s: VOP0 SYS=%08x 扫描地址=%08x stride=%lu 宽=%u 高=%u out_mode=%u' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 160 轮没有 VOP 扫描地址打印"; exit 1; }
+        grep -qF '160 %s: 已画 8 条彩条 sum前=%08x sum后=%08x' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 160 轮没有彩条画完的校验打印"; exit 1; }
+        grep -qF 'memremap(mst, len, MEMREMAP_WC)' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 160 轮没有 memremap 扫描内存"; exit 1; }
         grep -qF 'static void ms7210_fb_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 160 轮没有 fb_work"; exit 1; }
         grep -qF 'ms7210_fb_paint_all(ms, "30s");' drivers/video/ms7210/ms7210.c \
