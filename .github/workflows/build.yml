@@ -2092,6 +2092,17 @@ jobs:
         else
           echo "❌ 仓库缺 flash/parameter-shell.txt（排查卡死全靠它）"; exit 1
         fi
+        # 第 169 轮：卡点七步复现专用 parameter（唯一差别：init=/usr/local/sbin/stress.sh）
+        if [ -f "$GITHUB_WORKSPACE/flash/parameter-stress.txt" ]; then
+          cp "$GITHUB_WORKSPACE/flash/parameter-stress.txt" "$FINAL_DIR/parameter-stress.txt"
+          if grep -q 'init=/usr/local/sbin/stress.sh' "$FINAL_DIR/parameter-stress.txt"; then
+            echo "✅ parameter-stress.txt（init=/usr/local/sbin/stress.sh，卡点七步复现）"
+          else
+            echo "❌ parameter-stress.txt 的 CMDLINE 里没有 init=/usr/local/sbin/stress.sh"; exit 1
+          fi
+        else
+          echo "❌ 仓库缺 flash/parameter-stress.txt"; exit 1
+        fi
         # 救援件配套参数（唯一差别：CMDLINE 保留 initrd=），只给 boot-rescue.img 用。
         # 仓库里有就用仓库的；没有就从 parameter.txt 现派生一份，保证 blkdevparts
         # 与主参数永远一致（避免两份文件各改各的）。
