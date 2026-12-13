@@ -1215,9 +1215,9 @@ jobs:
         grep -qF 'ms7210_input_path_test(ms);' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 157 轮结构判定没有被调用"; exit 1; }
         echo "  ✅ ms7210 157：开/停/改 HTOTAL 闭环判定（A/B/C/D/E 五组读数）"
-        grep -qF '第 159 轮 已装载' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 版本横幅没改成 159"; exit 1; }
-        echo "  ✅ 版本横幅：probe 会打印「第 159 轮 已装载」"
+        grep -qF '第 160 轮 已装载' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 版本横幅没改成 160"; exit 1; }
+        echo "  ✅ 版本横幅：probe 会打印「第 160 轮 已装载」"
         # 【第 159 轮 v2】从 3-boot.img 的 Image 里解出 kallsyms（44945 个符号，markers 校验零误差）后，
         # 逐条反汇编显示通路，得到三条硬事实：
         #   ① gpio_request 内部 c06a3fe4 是 `sub r3,r8,#0xa0; cmp r3,#0x7f; bhi err`
@@ -1234,10 +1234,8 @@ jobs:
           || { echo "❌ 159 轮没有按原厂把 44/96 拉低"; exit 1; }
         grep -qF '159 %s [44=%d rc%d/96=%d rc%d] ch0=%u/%u/%u' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 159 轮没有四态读数格式"; exit 1; }
-        grep -qF '159 S1 就命中' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 159 轮没有 S1 命中分支"; exit 1; }
-        grep -qF '159 四态全不收敛' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 159 轮没有四态全不收敛的结论行"; exit 1; }
+        grep -qF '159 结论: S1 就把 htotal/hactive 量对了' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 159 轮没有 S1 把 htotal/hactive 量对的结论"; exit 1; }
         grep -qF '"159-vga-ctl"' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 159 轮脚 44 没有按名字申请"; exit 1; }
         grep -qF '"159-hdmi-pwr"' drivers/video/ms7210/ms7210.c \
@@ -1249,6 +1247,25 @@ jobs:
         grep -qF 'ms7210_pin_ab(ms);' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 159 轮 30s 四态判定没有被调用"; exit 1; }
         echo "  ✅ ms7210 159：44 低 / 96 低 / 106 复位脉冲（照抄原厂），30s 单脚翻面四态判定"
+        # 【第 160 轮】159 v2 实机已经通了输入侧：DVIN ch0=1650(=htotal)、ch2=1280(=hactive)，
+        # 把 VOP HTOTAL 改 1800 时 ch0 跟着变；电视也认到了信号（TMDS 时钟+同步在发），但画面全黑。
+        # 「时序对、画面黑」最可能是帧缓冲压根没被写过（全 0）。160 就直接往 registered_fb[0]
+        # 里刷 8 条彩条（1.5s 一次、30s 再刷一次），用眼睛判：
+        #   出彩条 ⇒ 数据通路通，剩下只是给 fb 填内容（fbcon / logo）；
+        #   仍全黑 ⇒ 像素没到芯片，去查 0x00c0 输入格式与 D[23:0] 映射。
+        grep -qF 'static void ms7210_fb_paint_all' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 160 轮没有 fb 彩条函数"; exit 1; }
+        grep -qF '160 %s: fb%u %ux%u bpp=%u stride=%lu smem=%llx sum前=%08x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 160 轮没有 fb 信息打印"; exit 1; }
+        grep -qF '160 %s: 已画 8 条彩条 sum后=%08x' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 160 轮没有彩条画完的校验打印"; exit 1; }
+        grep -qF 'static void ms7210_fb_work' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 160 轮没有 fb_work"; exit 1; }
+        grep -qF 'ms7210_fb_paint_all(ms, "30s");' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 160 轮 30s 没有重画彩条"; exit 1; }
+        grep -qF 'schedule_delayed_work(&ms->fb_work' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 160 轮 fb_work 没有被调度"; exit 1; }
+        echo "  ✅ ms7210 160：registered_fb 画 8 条彩条（1.5s + 30s），判「黑屏是没内容还是像素没到」"
         # 【第 151/152 轮】150 四组 0x1207 全试完 RD0..2 仍全 0，且回读等于写入 ⇒「检测没使能」排除；
         # 反汇编也确认 DVIN 配置序列与原厂逐条一致。151 实机发现两件事：
         #   ① EDID 预读 ret=-1 —— 原因是我们把 0x0012 写成 0x0f，实测只有 0x0e 才能读到 0x50；
