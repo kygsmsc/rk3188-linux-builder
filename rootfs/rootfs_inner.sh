@@ -545,6 +545,69 @@ exec /sbin/init
 STRESS
 chmod +x /usr/local/sbin/stress.sh
 
+# ============================================================
+# 第一百七十轮：正常时序启动 systemd，但先挂三条独立"每秒打点"
+# ============================================================
+# 169 的结论：同样的活放到 80s 做，一路到 login（97.6s）、活到 139s。
+# 所以卡死不是某个动作本身，而是"这个动作发生在开机头 10 秒"这件事。
+# 现在只剩两种可能，必须一次分开：
+#   A 机器活着，只是 printk/console 不出声（多任务被 console_lock 抱死）
+#   B 机器整个停了（CPU/总线/电源级）
+#
+# 三条打点刻意分开，谁也别拖累谁：
+#   1 号：echo > /dev/ttyS2   → 只过 tty 层（tty_lock + port->lock），不碰 console_lock
+#   2 号：echo > /dev/kmsg    → 必须过 printk/console_lock（这条死了说明 printk 链死了）
+#   3 号：追加 /boot-ping.txt → 只碰文件系统；顺带每 5 行 sync 一次留尸检记录
+# 判读：
+#   1 号继续涨、2 号停       => A：CPU 活着，printk 死锁
+#   1 号也停                => B：CPU 真停
+#   1 号继续、loadavg 一路涨 => A 的加强版：整机任务都在某个锁上排队（loadavg 会顶到 4~8）
+cat > /usr/local/sbin/preinit.sh << 'PING'
+#!/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null
+mount -t tmpfs tmpfs /run 2>/dev/null
+mkdir -p /run/udev
+echo "" > /boot-ping.txt
+
+# 1 号：tty 通道
+(
+  i=0
+  while [ $i -lt 400 ]; do
+    echo "P t=$(cut -d. -f1 /proc/uptime 2>/dev/null)" > /dev/ttyS2 2>&1
+    i=$((i+1))
+    sleep 1
+  done
+) &
+
+# 2 号：printk 通道
+(
+  i=0
+  while [ $i -lt 400 ]; do
+    echo "KMSG-P t=$(cut -d. -f1 /proc/uptime 2>/dev/null)" > /dev/kmsg 2>/dev/null
+    i=$((i+1))
+    sleep 1
+  done
+) &
+
+# 3 号：落盘通道（唯一能在机器哑掉之后留下证据的）
+(
+  i=0
+  while [ $i -lt 400 ]; do
+    echo "P t=$(cut -d. -f1 /proc/uptime 2>/dev/null) load=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null) run=$(cat /proc/loadavg 2>/dev/null | cut -d/ -f2 | cut -d' ' -f1)" >> /boot-ping.txt
+    if [ $((i % 5)) -eq 0 ]; then sync; fi
+    i=$((i+1))
+    sleep 1
+  done
+) &
+
+exec /sbin/init
+PING
+chmod +x /usr/local/sbin/preinit.sh
+
 cat > /etc/systemd/system/firstboot-password.service << 'SVC'
 [Unit]
 Description=First boot: reset root password
