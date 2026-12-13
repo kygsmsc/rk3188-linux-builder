@@ -1223,9 +1223,9 @@ jobs:
         grep -qF 'ms7210_input_path_test(ms);' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 157 轮结构判定没有被调用"; exit 1; }
         echo "  ✅ ms7210 157：开/停/改 HTOTAL 闭环判定（A/B/C/D/E 五组读数）"
-        grep -qF '第 167 轮 已装载' drivers/video/ms7210/ms7210.c \
+        grep -qF '第 168 轮 已装载' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 版本横幅没改成 160"; exit 1; }
-        echo "  ✅ 版本横幅：probe 会打印「第 167 轮 已装载」"
+        echo "  ✅ 版本横幅：probe 会打印「第 168 轮 已装载」"
         # 【第 159 轮 v2】从 3-boot.img 的 Image 里解出 kallsyms（44945 个符号，markers 校验零误差）后，
         # 逐条反汇编显示通路，得到三条硬事实：
         #   ① gpio_request 内部 c06a3fe4 是 `sub r3,r8,#0xa0; cmp r3,#0x7f; bhi err`
