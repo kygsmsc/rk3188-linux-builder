@@ -49,3 +49,13 @@ fbcon 关掉以后，电视上不会再有滚动日志（那是 fbcon 画的）�
 | 又卡住，但 `TTYTEST` 出现、printk 探针不出 | console_lock 仍被别的东西抱住（不是 fbcon） |
 | 又卡住，`TTYTEST` 也不出 | 8250 串口自己的 `port->lock` 被占死，问题在串口控制台 |
 | 又卡住，`H` 行也断 | 这次是真死机，同一行的 `D:` 名单直接点名 |
+
+## 五、v2 修的三个编译错误（就是你这次 CI 报的）
+
+| 报错 | 原因 | 修法 |
+|---|---|---|
+| `implicit declaration of ms7210_trace_line` + `static declaration follows non-static` | 心跳线程那段插在 `ms7210_fb_paint_all()` **之前**，而函数体定义在它之后，C 看到的是隐式声明 | 在 paint 函数之前加一行前置声明 `static void ms7210_trace_line(const char *s);` |
+| `unknown escape sequence: '\/'` | D 状态扫描那行的格式串写成了 `" D:%s\/%d"`（多了一个反斜杠） | 改成 `" D:%s/%d"` |
+| `unused variable 'ms'` | 心跳线程只写文件 + 裸 UART，用不到设备指针 | 保留参数、声明区补 `(void)ms;`（放在所有声明之后，避开 `-Wdeclaration-after-statement`） |
+
+另外你日志里那 233 个"被丢弃"的符号是 defconfig 里历史遗留的无效项（`SND_SOC_WM8994` 这类老名字、`FB_CFB_FILLRECT` 这类已随 fbcon 一起没了的选择项），历来只告警不拦构建；这轮 `CONFIG_FRAMEBUFFER_CONSOLE 已关闭` 那条新守卫是绿的，说明 defconfig 这边没问题。
