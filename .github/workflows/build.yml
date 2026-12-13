@@ -407,7 +407,8 @@ jobs:
         for sym in CONFIG_PARTITION_ADVANCED CONFIG_CMDLINE_PARTITION \
                    CONFIG_MMC_DW_ROCKCHIP CONFIG_EXT4_FS CONFIG_DEVTMPFS \
                    CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER \
-                   CONFIG_MDIO_BITBANG CONFIG_MDIO_GPIO; do
+                   CONFIG_MDIO_BITBANG CONFIG_MDIO_GPIO \
+                   CONFIG_VT_CONSOLE CONFIG_FRAMEBUFFER_CONSOLE; do
           grep -q "^${sym}=y" .config || { echo "❌ ${sym} 未启用"; exit 1; }
           echo "  ✅ ${sym}=y"
         done
@@ -1215,9 +1216,9 @@ jobs:
         grep -qF 'ms7210_input_path_test(ms);' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 157 轮结构判定没有被调用"; exit 1; }
         echo "  ✅ ms7210 157：开/停/改 HTOTAL 闭环判定（A/B/C/D/E 五组读数）"
-        grep -qF '第 160 轮 已装载' drivers/video/ms7210/ms7210.c \
+        grep -qF '第 160 轮 v3 已装载' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 版本横幅没改成 160"; exit 1; }
-        echo "  ✅ 版本横幅：probe 会打印「第 160 轮 已装载」"
+        echo "  ✅ 版本横幅：probe 会打印「第 160 轮 v3 已装载」"
         # 【第 159 轮 v2】从 3-boot.img 的 Image 里解出 kallsyms（44945 个符号，markers 校验零误差）后，
         # 逐条反汇编显示通路，得到三条硬事实：
         #   ① gpio_request 内部 c06a3fe4 是 `sub r3,r8,#0xa0; cmp r3,#0x7f; bhi err`
@@ -1257,10 +1258,22 @@ jobs:
           || { echo "❌ 160 轮没有 fb 彩条函数"; exit 1; }
         grep -qF '160 %s: VOP0 SYS=%08x 扫描地址=%08x stride=%lu 宽=%u 高=%u out_mode=%u' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 160 轮没有 VOP 扫描地址打印"; exit 1; }
-        grep -qF '160 %s: 已画 8 条彩条 sum前=%08x sum后=%08x' drivers/video/ms7210/ms7210.c \
+        grep -qF '160 %s: 已画 %u 行彩条 sum前=%08x sum后=%08x' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 160 轮没有彩条画完的校验打印"; exit 1; }
-        grep -qF 'memremap(mst, len, MEMREMAP_WC)' drivers/video/ms7210/ms7210.c \
-          || { echo "❌ 160 轮没有 memremap 扫描内存"; exit 1; }
+        grep -qF 'memremap((phys_addr_t)mst, len, MEMREMAP_WB)' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 160v3 没有用 WB 映射 RAM（ioremap_wc 对 RAM 必然失败）"; exit 1; }
+        grep -qF '__cpuc_flush_dcache_area(mem, len);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 160v3 没有清 D-cache，VOP 读到的还是 0"; exit 1; }
+        grep -qF 'outer_clean_range((phys_addr_t)mst, (phys_addr_t)mst + len);' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 160v3 没有清 L2（PL310）"; exit 1; }
+        grep -qF '#include <asm/cacheflush.h>' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 160v3 缺 asm/cacheflush.h"; exit 1; }
+        grep -qF '160 TX点名: DVI(503)=%02x(0=HDMI) MODE(508)=%02x(bit7:6 色彩 bit5:4 倍率) AVMUTE(507)=%02x(bit1 视频静音) CTRL(50e)=%02x CFG(50f)=%02x RGBEN(513)=%02x INFO_STATUS(517)=%02x LR_FREQ(521)=%02x(0 表示没测到 lane 时钟)' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 160v3 没有 TX 侧寄存器点名"; exit 1; }
+        grep -qF '160 还原: RGBEN=%02x AVMUTE 已写 00' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 160v3 红场测试后没有还原（会把芯片留在常量色）"; exit 1; }
+        grep -qF 'ms7210_fb_paint_all(ms, "尾");' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 160v3 没有末尾定格彩条"; exit 1; }
         grep -qF 'static void ms7210_fb_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 160 轮没有 fb_work"; exit 1; }
         grep -qF 'ms7210_fb_paint_all(ms, "30s");' drivers/video/ms7210/ms7210.c \
@@ -1731,6 +1744,15 @@ jobs:
         print('  ✅ blkdevparts rootfs 起点 = %d MiB（mtdparts %d MiB + 工具 4MiB）'
               % (bp >> 20, mtb >> 20))
         PYCHK
+        # 【第 160 轮 v3】把 tty0 挂上：fbcon 会往注册好的 fb0 上画内核文本。
+        # 这是与「彩条」互相独立的第二条证据链——彩条测的是我手写内存能不能上屏，
+        # fbcon 测的是官方 DRM/fbdev 通路。两条各出一条就够定位了。
+        case "${CMDLINE_BOOT}" in
+          *console=tty0*)
+            echo "  ✅ CMDLINE 含 console=tty0（fbcon 会画到 fb0，电视上应能看到内核文本）" ;;
+          *)
+            echo "❌ parameter.txt 的 CMDLINE 缺 console=tty0"; exit 1 ;;
+        esac
         case "${CMDLINE_BOOT}" in
           *root=/dev/mmcblk1p1*)
             echo "  ✅ CMDLINE root=/dev/mmcblk1p1（与 blkdevparts 建出的 rootfs=p1 对应）" ;;
