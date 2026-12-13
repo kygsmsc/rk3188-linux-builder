@@ -408,10 +408,17 @@ jobs:
                    CONFIG_MMC_DW_ROCKCHIP CONFIG_EXT4_FS CONFIG_DEVTMPFS \
                    CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER \
                    CONFIG_MDIO_BITBANG CONFIG_MDIO_GPIO \
-                   CONFIG_VT_CONSOLE CONFIG_FRAMEBUFFER_CONSOLE; do
+                   CONFIG_VT_CONSOLE; do
           grep -q "^${sym}=y" .config || { echo "❌ ${sym} 未启用"; exit 1; }
           echo "  ✅ ${sym}=y"
         done
+        # 【第 167 轮】fbcon 必须关（硬校验）。
+        # 卡死时网口灯仍在 3 秒循环 ⇒ 用户态活着，死的只有 printk；
+        # printk 会送所有控制台，一个控制台回调不返回就全哑。
+        grep -q "^# CONFIG_FRAMEBUFFER_CONSOLE is not set" .config \
+          || { echo "❌ 第 167 轮要求关掉 CONFIG_FRAMEBUFFER_CONSOLE（fbcon 是 printk 哑掉的嫌疑对象）"; exit 1; }
+        echo "  ✅ CONFIG_FRAMEBUFFER_CONSOLE 已关闭（printk 只送 8250）"
+
         # ========================================================
         # 【第八十六轮】RK808 电源管理链路（硬校验）
         # ttL-78 实机证据：/sys/bus/i2c/drivers 下没有 rk8xx-i2c；/sys/class/regulator
@@ -1216,9 +1223,9 @@ jobs:
         grep -qF 'ms7210_input_path_test(ms);' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 157 轮结构判定没有被调用"; exit 1; }
         echo "  ✅ ms7210 157：开/停/改 HTOTAL 闭环判定（A/B/C/D/E 五组读数）"
-        grep -qF '第 163 轮 已装载' drivers/video/ms7210/ms7210.c \
+        grep -qF '第 167 轮 已装载' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 版本横幅没改成 160"; exit 1; }
-        echo "  ✅ 版本横幅：probe 会打印「第 163 轮 已装载」"
+        echo "  ✅ 版本横幅：probe 会打印「第 167 轮 已装载」"
         # 【第 159 轮 v2】从 3-boot.img 的 Image 里解出 kallsyms（44945 个符号，markers 校验零误差）后，
         # 逐条反汇编显示通路，得到三条硬事实：
         #   ① gpio_request 内部 c06a3fe4 是 `sub r3,r8,#0xa0; cmp r3,#0x7f; bhi err`
@@ -1286,8 +1293,20 @@ jobs:
           || { echo "❌ 163 轮没有心跳打印"; exit 1; }
         grep -qF 'ms7210_sysrq_t();' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 163 轮没有 sysrq 取证"; exit 1; }
+        grep -qF '[BU START]' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 164 轮 bringup 没有首尾打点"; exit 1; }
+        grep -qF 'msecs_to_jiffies(30000));' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 164 轮 bringup 没挪到 30s"; exit 1; }
         grep -qF 'INIT_DELAYED_WORK(&ms->beat_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 163 轮没有排心跳 work"; exit 1; }
+        grep -qF 'ms7210_hb_thread' drivers/video/ms7210/ms7210.c \
+        grep -qF 'kthread_run(ms7210_hb_thread' drivers/video/ms7210/ms7210.c \
+        grep -qF 'ms7210_prb_work' drivers/video/ms7210/ms7210.c \
+        grep -qF 'vfs_fsync(f, 0)' drivers/video/ms7210/ms7210.c \
+        grep -qF 'ms7210_trace_line' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 164 轮没有落盘取证通道"; exit 1; }
+        grep -qF '/boot-trace.txt' drivers/video/ms7210/ms7210.c \
+          || { echo "❌ 164 轮落盘路径不是 /boot-trace.txt"; exit 1; }
         grep -qF 'static void ms7210_fb_work' drivers/video/ms7210/ms7210.c \
           || { echo "❌ 160 轮没有 fb_work"; exit 1; }
         grep -qF 'ms7210_fb_paint_all(ms, "30s");' drivers/video/ms7210/ms7210.c \
@@ -1758,17 +1777,16 @@ jobs:
         print('  ✅ blkdevparts rootfs 起点 = %d MiB（mtdparts %d MiB + 工具 4MiB）'
               % (bp >> 20, mtb >> 20))
         PYCHK
-        # 【第 161 轮】console=tty0 必须没有。
-        # 实测（160 v3 + console=tty0）：电视能看到启动日志，但 systemd 起不来，
-        # 日志停在 EXT4-fs re-mounted 之后；同一次开机改用 init=/bin/sh 进去
-        # `exec /sbin/init`（没有 tty0）systemd 4 秒就跑到 login:。
-        # 差异只有 tty0 这一个，所以这里硬性禁止它回来。
+        # 【第 167 轮】CMDLINE 里不能再有 console=tty0。
+        # fbcon 已关，tty0 只是一个没有显示驱动的 dummy 控制台：
+        # 留着它等于让 journald/systemd 把输出写进一个没人看的地方，
+        # 而且很容易再把人误导到"是不是 console 顺序的锅"上。
         case "${CMDLINE_BOOT}" in
           *console=tty0*)
-            echo "❌ parameter.txt 的 CMDLINE 里又出现 console=tty0（实测会让 systemd 卡住）"
+            echo "❌ 第 167 轮已关 fbcon，CMDLINE 不许再出现 console=tty0"
             exit 1 ;;
           *)
-            echo "  ✅ CMDLINE 无 console=tty0（控制台只在 ttyS2，fbcon 不参与）" ;;
+            echo "  ✅ CMDLINE 只有 console=ttyS2（printk 单控制台）" ;;
         esac
         case "${CMDLINE_BOOT}" in
           *root=/dev/mmcblk1p1*)
