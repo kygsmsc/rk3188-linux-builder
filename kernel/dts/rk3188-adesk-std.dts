@@ -101,7 +101,7 @@
 		// 去掉后内核对 initramfs 不再有期待，会正常执行挂根流程。
 		// 只有刷 boot-rescue.img（带救援 initramfs）时才需要它，那份走
 		// parameter-rescue.txt，不改这里（这里的 bootargs 是 loader 不传 ATAG 时的兜底）。
-		bootargs = "console=tty0 console=ttyS2,115200 earlyprintk root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/sbin/init maxcpus=1 blkdevparts=mmcblk1:-@24M(rootfs)";
+		bootargs = "console=ttyS2,115200 earlyprintk root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/sbin/init maxcpus=1 blkdevparts=mmcblk1:-@24M(rootfs)";
 	};
 
 	memory@60000000 {
