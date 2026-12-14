@@ -564,6 +564,13 @@ chmod +x /usr/local/sbin/stress.sh
 #      两条一起停 ⇒ CPU/总线真死了。这比任何猜测都硬。
 #   ③ 打完点就 exec /sbin/init，PID 1 仍然是 systemd，行为和原生启动一致。
 # 注意：这里不写任何文件、不 sync、不碰 eMMC —— 这条纪律是本轮的重点。
+#
+# 第一百七十三轮：172 的第一手结果已经把"两条通道一起停"验证出来了
+# （ttl-102.txt 死在 7.85s，tty 与 kmsg 同时断）。但这两条通道都走 tty/printk
+# 这一套内核设施，只要 8250 / console_lock 这条路被别的东西占死，两条照样
+# 一起停。所以这一轮再加第三条通道：LED 心跳。它写的是 sysfs -> GPIO，
+# 与串口、printk、console_lock、eMMC 全部无关 —— 这是唯一"完全不经过内核
+# 日志链"的判据，也是唯一肉眼就能看的一手证据。
 cat > /usr/local/sbin/preinit.sh << 'PING'
 #!/bin/sh
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -597,6 +604,35 @@ mkdir -p /run/udev
     i=$((i+1))
     sleep 10
   done
+) &
+
+# 3 号：LED 通道（第 173 轮）。这是唯一不经过 UART / printk / console_lock 的判据：
+#   /sys/class/leds/.../brightness 写下去就是一次 GPIO 电平翻转，中间只有 sysfs。
+#   卡住时用户看一眼盒子：
+#     红灯仍在 1 秒一闪  ⇒ 机器活着，死的只是串口/printk 那条路（下一轮直接换掉
+#                         console 路线，不再跟 8250 较劲）；
+#     红灯一动不动      ⇒ CPU/总线真死了（那就往 DDR/L2/电源/中断风暴那边查）。
+#   闪 60 次（约 60 秒）后把红灯点亮常亮（当电源灯）、蓝灯灭，不影响后续使用。
+(
+  if [ -w /sys/class/leds/adesk:red:power/brightness ]; then
+    n=0
+    while [ $n -lt 60 ]; do
+      if [ $((n % 2)) -eq 0 ]; then
+        echo 0 > /sys/class/leds/adesk:red:power/brightness 2>/dev/null
+        echo 1 > /sys/class/leds/adesk:blue:status/brightness 2>/dev/null
+      else
+        echo 1 > /sys/class/leds/adesk:red:power/brightness 2>/dev/null
+        echo 0 > /sys/class/leds/adesk:blue:status/brightness 2>/dev/null
+      fi
+      n=$((n + 1))
+      sleep 1
+    done
+    echo 1 > /sys/class/leds/adesk:red:power/brightness 2>/dev/null
+    echo 0 > /sys/class/leds/adesk:blue:status/brightness 2>/dev/null
+    echo "LED-RUN t=$(cut -d. -f1 /proc/uptime 2>/dev/null)（60 次闪完，红灯常亮）" > /dev/ttyS2 2>&1
+  else
+    echo "NOLED t=$(cut -d. -f1 /proc/uptime 2>/dev/null)（/sys/class/leds 没出现，心跳只能靠串口）" > /dev/ttyS2 2>&1
+  fi
 ) &
 
 exec /sbin/init
