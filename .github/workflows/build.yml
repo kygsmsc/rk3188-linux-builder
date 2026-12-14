@@ -1742,12 +1742,20 @@ jobs:
         # 这里对全部 parameter*.txt 做一次硬校验：任何一个变体里
         # 还剩 maxcpus，直接失败，避免"主刷删了、debug 版没删"这种事。
         # ========================================================
-        if grep -l "maxcpus" "$GITHUB_WORKSPACE"/flash/parameter*.txt 2>/dev/null | grep -q .; then
+        if grep -l "maxcpus" "$GITHUB_WORKSPACE"/flash/parameter*.txt 2>/dev/null | grep -v 'parameter-1cpu.txt' | grep -q .; then
           echo "❌ 以下 parameter 文件仍含 maxcpus，四核会被砍成一核："
-          grep -l "maxcpus" "$GITHUB_WORKSPACE"/flash/parameter*.txt
+          grep -l "maxcpus" "$GITHUB_WORKSPACE"/flash/parameter*.txt | grep -v 'parameter-1cpu.txt'
           exit 1
         fi
-        echo "  ✅ 7 个 parameter 变体均无 maxcpus（四核全启）"
+        # 第一百七十三轮：唯一豁免是 flash/parameter-1cpu.txt（故意只起 cpu0，
+        # 用来判定随机卡死是不是多核/SMP 侧的问题，也可当保底配置）。
+        # 除它以外任何一个变体里剩 maxcpus 仍然直接失败。
+        if [ -f "$GITHUB_WORKSPACE/flash/parameter-1cpu.txt" ]; then
+          grep -q 'maxcpus=1' "$GITHUB_WORKSPACE/flash/parameter-1cpu.txt" \
+            || { echo "❌ parameter-1cpu.txt 里没有 maxcpus=1"; exit 1; }
+          echo "  ✅ 唯一带 maxcpus=1 的是 parameter-1cpu.txt（多核判定 / 保底件）"
+        fi
+        echo "  ✅ 其余 parameter 变体均无 maxcpus（四核全启）"
         # 【第十轮·存储对齐】两轮实测（ttl-rz8/rz9）得到固定规律：
         #   工具写盘位置 = mtdparts 里 rootfs 的偏移 + boot 的偏移(0x2000 = 4MiB)
         #     声明 0xA000(20MiB) → 数据落 24MiB（ttl-rz8，且实机 mount 成功）
@@ -2133,6 +2141,18 @@ jobs:
         assert a.replace('init=/usr/local/sbin/preinit.sh', 'init=/sbin/init') == b, \
             'parameter.txt 与 parameter-normal.txt 的 CMDLINE 只允许差 init='
         print('  ✅ parameter-normal.txt 与主参数只差 init=（A/B 对照有效）')
+        PY
+        # 第一百七十三轮：1cpu 对照件必须与主参数只差一个 maxcpus=1。
+        # 差得多了 A/B 就不成立（曾经吃过"参数各改各的"的亏）。
+        python3 - "$FINAL_DIR/parameter.txt" "$FINAL_DIR/parameter-1cpu.txt" << 'PY'
+        import sys
+        def cm(p):
+            return [l.rstrip('\n') for l in open(p, encoding='utf-8')
+                    if l.startswith('CMDLINE:')][0]
+        a, b = cm(sys.argv[1]), cm(sys.argv[2])
+        assert b == a + ' maxcpus=1', \
+            'parameter-1cpu.txt 的 CMDLINE 必须是主参数 + " maxcpus=1"'
+        print('  ✅ parameter-1cpu.txt 与主参数只差 maxcpus=1（多核对照有效）')
         PY
         # 救援件配套参数（唯一差别：CMDLINE 保留 initrd=），只给 boot-rescue.img 用。
         # 仓库里有就用仓库的；没有就从 parameter.txt 现派生一份，保证 blkdevparts
