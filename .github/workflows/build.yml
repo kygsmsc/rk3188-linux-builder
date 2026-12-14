@@ -2114,6 +2114,26 @@ jobs:
         else
           echo "❌ 仓库缺 flash/parameter-ping.txt"; exit 1
         fi
+        # 第一百七十一轮：仓库 flash/ 下所有 parameter*.txt 都原样打包，
+        # 新加对照件（如 parameter-normal.txt）不必再往 YAML 里加一段。
+        for f in "$GITHUB_WORKSPACE"/flash/parameter*.txt; do
+          b=$(basename "$f")
+          if [ ! -f "$FINAL_DIR/$b" ]; then
+            cp "$f" "$FINAL_DIR/$b"
+            echo "  ✅ $b（仓库自带变体，原样打包）"
+          fi
+        done
+        # 主参数与对照件必须只差 init=，否则 A/B 就没意义
+        python3 - "$FINAL_DIR/parameter.txt" "$FINAL_DIR/parameter-normal.txt" << 'PY'
+        import sys
+        def cm(p):
+            return [l.rstrip('\n') for l in open(p, encoding='utf-8')
+                    if l.startswith('CMDLINE:')][0]
+        a, b = cm(sys.argv[1]), cm(sys.argv[2])
+        assert a.replace('init=/usr/local/sbin/preinit.sh', 'init=/sbin/init') == b, \
+            'parameter.txt 与 parameter-normal.txt 的 CMDLINE 只允许差 init='
+        print('  ✅ parameter-normal.txt 与主参数只差 init=（A/B 对照有效）')
+        PY
         # 救援件配套参数（唯一差别：CMDLINE 保留 initrd=），只给 boot-rescue.img 用。
         # 仓库里有就用仓库的；没有就从 parameter.txt 现派生一份，保证 blkdevparts
         # 与主参数永远一致（避免两份文件各改各的）。
@@ -2138,9 +2158,13 @@ jobs:
         for line in open(src, encoding='utf-8').read().splitlines():
             if line.startswith('CMDLINE:'):
                 out.extend(banner)
-                assert ' init=/sbin/init ' in line, 'parameter.txt 的 CMDLINE 里没有 init=/sbin/init'
-                line = line.replace(' init=/sbin/init ',
-                                    ' init=/sbin/init initrd=0x62000000,0x00800000 ', 1)
+                # 第一百七十一轮：主参数的 init 已经改成 /usr/local/sbin/preinit.sh，
+                # 这里不能再认死 init=/sbin/init。改成"认 blkdevparts 这个锚点"，
+                # 把 initrd= 插在它前面 —— 不论 init= 写成什么都能派生成功。
+                assert ' blkdevparts=mmcblk1:' in line, 'parameter.txt 的 CMDLINE 里没有 blkdevparts=mmcblk1:'
+                assert ' initrd=' not in line, 'parameter.txt 的 CMDLINE 里不该已经有 initrd='
+                line = line.replace(' blkdevparts=mmcblk1:',
+                                    ' initrd=0x62000000,0x00800000 blkdevparts=mmcblk1:', 1)
             out.append(line)
         open(dst, 'w', encoding='utf-8').write('\n'.join(out) + '\n')
         print('✅ parameter-rescue.txt（由 parameter.txt 自动派生）')
