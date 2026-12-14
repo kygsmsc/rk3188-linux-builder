@@ -96,9 +96,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,3469 @@
+@@ -0,0 +1,3476 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -3498,29 +3499,36 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +	/* 第 163 轮：8s 起每 5s 一次心跳，n=12（约 63s）时刷开机帧 */
 +	INIT_DELAYED_WORK(&ms->beat_work, ms7210_beat_work);
 +	INIT_DELAYED_WORK(&ms->prb_work, ms7210_prb_work);
-+	schedule_delayed_work(&ms->beat_work, msecs_to_jiffies(8000));
 +
 +	/*
-+	 * 第 166 轮：独立心跳线程，6s 起每 2s 一次，最多 100 次（约 3.5 分钟）。
-+	 * 第一次出现的位置（6s→8s）就压在"8.9~11s 卡住"那个点上，
-+	 * 所以哪怕卡死发生在它启动的同时，也能看到它到底有没有再往下走。
++	 * 第 172 轮：把"脚手架"（心跳线程 / 2s 心跳 / printk 探针）全部收进 diag。
++	 *
++	 * 为什么收：ms7210_hb_thread 每一拍都要
++	 *   filp_open("/proc/1/wchan") → kernel_read → kernel_write("/boot-trace.txt")
++	 *   → vfs_fsync()
++	 * 也就是在开机最敏感的 8~12 秒里，每秒往"刚做完 journal replay、
++	 * systemd 正在 remount"的 ext4 上打一次写 + 刷盘。
++	 * 而真机日志里"卡死前最后一条内核打印"反复就是它的位置：
++	 *   kernel read not supported for file /1/wchan (pid: .. comm: ms7210-hb)
++	 * 172 的 ttl-101.txt 更是死在这一行之后 0.2 秒内。
++	 * 它本来只是诊断工具，不该留在默认启动里跑。
++	 *
++	 * 功能性的 bringup（30s 重编程 MS7210）无条件保留：它只碰 i2c，不写文件。
 +	 */
-+	ms->hb_task = kthread_run(ms7210_hb_thread, ms, "ms7210-hb");
-+	if (IS_ERR(ms->hb_task)) {
-+		dev_err(dev, "166 心跳线程创建失败 (%ld)\n", PTR_ERR(ms->hb_task));
-+		ms->hb_task = NULL;
-+	}
-+
-+	/* printk 探针放在 14s：那时正常启动早过了 11s 的坎，探针能回来；
-+	 * 若卡死真发生在 11s 且是 console 抱死，探针就再也不回来。 */
-+	schedule_delayed_work(&ms->prb_work, msecs_to_jiffies(14000));
 +	if (diag) {
++		ms->hb_task = kthread_run(ms7210_hb_thread, ms, "ms7210-hb");
++		if (IS_ERR(ms->hb_task)) {
++			dev_err(dev, "166 心跳线程创建失败 (%ld)\n", PTR_ERR(ms->hb_task));
++			ms->hb_task = NULL;
++		}
++		schedule_delayed_work(&ms->beat_work, msecs_to_jiffies(8000));
++		schedule_delayed_work(&ms->prb_work, msecs_to_jiffies(14000));
 +		schedule_delayed_work(&ms->diag_work, msecs_to_jiffies(1200));
 +		schedule_delayed_work(&ms->vop1_work, msecs_to_jiffies(30000));
 +		schedule_delayed_work(&ms->fb_work, msecs_to_jiffies(1500));
 +		dev_info(dev, "161 自检: 已排队（1.2s / 1.5s / 30s，ms7210.diag=1）\n");
 +	} else {
-+		dev_info(dev, "161 自检: 已关闭（要看就在 CMDLINE 加 ms7210.diag=1）\n");
++		dev_info(dev, "161 自检: 已关闭；172 起心跳线程/心跳/探针也一起不排（要开就加 ms7210.diag=1）\n");
 +	}
 +
 +	dev_info(dev, "MS7210 configured (24bit RGB / HSVSDE / SDR)\n");

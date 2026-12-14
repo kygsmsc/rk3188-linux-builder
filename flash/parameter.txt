@@ -134,20 +134,24 @@ KERNEL_IMG:0x60408000
 # =====================================================================
 
 # =====================================================================
-# 【第一百七十一轮】init 改成 preinit.sh —— 这是把"启动卡死"挡掉的开关
+# 【第一百七十二轮】init = preinit.sh：只挂载 + 两条打点，一行文件 I/O 都不做
 # =====================================================================
-# 170 实测：boot.img、内核、rootfs 全不变，只把 init 从 /sbin/init 换成
-#   init=/usr/local/sbin/preinit.sh
-# 连刷带重启 4/4 全都没卡；12s 到 login、printk 心跳 60 拍、探针 6 次全在。
-# 同一份内核用 init=/sbin/init 直接起 systemd 时，161/162/165/167/168 反复卡在
-# 10.07s（正是 udev 冷插拔 → remount → journald flush → i2c0 幽灵 EEPROM
-# probe 挤在一起的那一秒）。
+# 171 实测：刷完第一次能进 login，第二次（长按重启）也能进，第三次起每次必卡，
+# 死在 7.99s ~ 12s 之间（ttl-101 / ttl-101-1）。也就是说 170 那套 4/4 是运气，
+# preinit 本身并没"治住"卡死。
 #
-# preinit.sh 干的活很少：挂 proc/sys/dev/run → mkdir /run/udev →
-# 起三条打点 loop → 立刻 exec /sbin/init（PID 1 仍然是 systemd，行为不变）。
+# 171 版 preinit 里我加过两件坏事：每 5 秒往 /boot-ping.txt 写一行、i=0 时立刻
+# sync 一次。开机 7.3~10 秒正是 ext4 刚做完 journal replay、systemd 要 remount
+# 的时刻，这时候再塞写+刷盘，是最不该干的。172 把它们全删了。
 #
-# 想验证它到底有没有用：刷 parameter-normal.txt（这份文件的 init=/sbin/init
-# 版本，其余字节完全相同）。要是它也稳定，就可以把 preinit 去掉。
+# 现在 preinit 只做：
+#   ① 提前挂 proc / sysfs / devtmpfs / tmpfs(/run)  —— 不改 systemd 的 unit 编排；
+#   ② 起两条打点：1 号走 /dev/ttyS2（绕开 printk/console_lock）、
+#      2 号走 /dev/kmsg（必过 printk）。卡住时 1 号还涨 2 号不涨 ⇒ 机器活着，
+#      死的只是 printk/控制台；两条一起停 ⇒ CPU/总线真死。这是我下一步要的答案；
+#   ③ exec /sbin/init，PID 1 仍是 systemd。
+#
+# 想验证 preinit 有没有用：刷 parameter-normal.txt（init=/sbin/init，其余相同）。
 # =====================================================================
 
 CMDLINE:earlyprintk console=ttyS2,115200 root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/usr/local/sbin/preinit.sh blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0

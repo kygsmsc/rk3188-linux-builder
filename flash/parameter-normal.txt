@@ -134,12 +134,12 @@ KERNEL_IMG:0x60408000
 # =====================================================================
 
 # =====================================================================
-# 【第一百七十一轮】对照组：init 仍是 /sbin/init（其余与 parameter.txt 完全相同）
+# 【第一百七十二轮】对照组：init 仍是 /sbin/init（其余与 parameter.txt 完全相同）
 # =====================================================================
-# 这是对照件，用来回答"preinit 到底有没有用"：
+# 用来回答"preinit 到底有没有用"：
 #   * 刷它，连重启 3 次都进 login → preinit 可以不要，卡死另有原因；
-#   * 刷它，某次又卡在 10s  → 说明 preinit 确实是那根救命稻草，保留。
-# 除了这一行 init=，字节与 parameter.txt 完全相同（boot.img 也用同一个）。
+#   * 刷它，又卡在 8~12s → 说明卡死与 init 无关，主线还在硬件/驱动那边。
+# 除了 init= 这一处，字节与 parameter.txt 完全相同（boot.img 也用同一个）。
 # =====================================================================
 
 CMDLINE:earlyprintk console=ttyS2,115200 root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/sbin/init blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0

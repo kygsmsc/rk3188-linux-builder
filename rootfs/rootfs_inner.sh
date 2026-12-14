@@ -546,24 +546,24 @@ STRESS
 chmod +x /usr/local/sbin/stress.sh
 
 # ============================================================
-# 第一百七十一轮：把 preinit 定为默认 init，并按长期运行瘦身
+# 第一百七十二轮：preinit 只留"挂载 + 两条打点"，一行文件 I/O 都不做
 # ============================================================
-# 170 实测：同一个 boot.img、同一份 rootfs，只把 init 从 /sbin/init 换成
-# preinit.sh（先挂 proc/sys/dev/run → 起后台打点 → 立刻 exec /sbin/init），
-# 连刷带重启 4 次一次没卡，12s 到 login，printk 心跳 60 拍、探针 6 次全在。
-# 反过来 161/162/165/167/168 用 /sbin/init 直接起 systemd 时是反复卡在 10s。
+# 171 的教训：171 版 preinit 里我加了
+#     echo "... " >> /boot-ping.txt    （每 5 秒写一次根文件系统）
+#     sync                             （i=0 时立刻来一次全局 sync）
+# 结果 170 那套 4/4 不卡的配置，到 171 变成"刷完第一次能进，之后每次必卡"。
+# 开机 7.3~10 秒这段，ext4 刚做完 journal replay、systemd 正准备 remount，
+# 这时候再往里塞写 + sync，是最不该干的事。
 #
-# 机理还没钉死（嫌疑集中在"systemd 头 10 秒那堆并发 mount/remount/冷插拔"与
-# i2c0 那颗幽灵 EEPROM 的 probe 时间窗重合），但"能稳定进 login"优先，
-# 所以先把它定为默认。真要验证它到底有没有用，刷 parameter-normal.txt
-# （CMDLINE 里仍是 init=/sbin/init，别的都一样）对比即可。
-#
-# 长期跑的三个要求：不刷屏、不磨损 eMMC、不改变 systemd 的行为。
-#   * tty 打点 5s 一次、只跑 120s；
-#   * printk 打点 15s 一次、只跑 120s（专门证明 printk 链还活着）；
-#   * /boot-ping.txt 每行带 loadavg（尸检用），30s sync 一次，超过 300 行自清；
-#   * 三条 loop 互不牵连：tty 只过 tty 层，kmsg 必过 console_lock，
-#     文件只碰文件系统 —— 哪条死了，另外两条还在。
+# 所以这一版 preinit 只干两件事：
+#   ① 把 proc / sysfs / devtmpfs / tmpfs(/run) 提前挂好（不改 systemd 的 unit 编排）；
+#   ② 起两条"打点"进程，专门回答那个悬了 40 多轮的问题：
+#        - 1 号走 /dev/ttyS2（只过 tty 层，绕开 printk / console_lock）
+#        - 2 号走 /dev/kmsg （必过 printk / console_lock）
+#      卡住时如果 1 号还在涨、2 号不涨 ⇒ 机器活着，死的是 printk/控制台；
+#      两条一起停 ⇒ CPU/总线真死了。这比任何猜测都硬。
+#   ③ 打完点就 exec /sbin/init，PID 1 仍然是 systemd，行为和原生启动一致。
+# 注意：这里不写任何文件、不 sync、不碰 eMMC —— 这条纪律是本轮的重点。
 cat > /usr/local/sbin/preinit.sh << 'PING'
 #!/bin/sh
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -574,39 +574,28 @@ mount -t devtmpfs devtmpfs /dev 2>/dev/null
 mount -t tmpfs tmpfs /run 2>/dev/null
 mkdir -p /run/udev
 
-if [ -f /boot-ping.txt ] && [ "$(wc -l < /boot-ping.txt 2>/dev/null)" -gt 300 ]; then
-  : > /boot-ping.txt
-fi
-echo "=== preinit: boot ===" >> /boot-ping.txt
-
-# 1 号：tty 通道（只过 tty 层，不碰 console_lock）
+# 1 号：tty 通道（只过 tty 层，绕开 printk / console_lock）
 (
   i=0
-  while [ $i -lt 24 ]; do
+  while [ $i -lt 30 ]; do
     echo "P t=$(cut -d. -f1 /proc/uptime 2>/dev/null)" > /dev/ttyS2 2>&1
     i=$((i+1))
-    sleep 5
+    sleep 2
   done
 ) &
 
-# 2 号：printk 通道（必过 printk/console_lock）
+# 2 号：printk 通道（带 <3> 电平前缀，必过 console_lock；写失败就把错误码回报给 tty 通道）
 (
   i=0
-  while [ $i -lt 8 ]; do
-    echo "KMSG-P alive t=$(cut -d. -f1 /proc/uptime 2>/dev/null)" > /dev/kmsg 2>/dev/null
+  while [ $i -lt 6 ]; do
+    msg="<3>KMSG-P t=$(cut -d. -f1 /proc/uptime 2>/dev/null)"
+    if echo "$msg" > /dev/kmsg 2>/dev/null; then
+      :
+    else
+      echo "KMSG-FAIL rc=$? t=$(cut -d. -f1 /proc/uptime 2>/dev/null)" > /dev/ttyS2 2>&1
+    fi
     i=$((i+1))
-    sleep 15
-  done
-) &
-
-# 3 号：落盘通道（机器哑了也留证据）
-(
-  i=0
-  while [ $i -lt 24 ]; do
-    echo "P t=$(cut -d. -f1 /proc/uptime 2>/dev/null) load=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)" >> /boot-ping.txt
-    if [ $((i % 6)) -eq 0 ]; then sync; fi
-    i=$((i+1))
-    sleep 5
+    sleep 10
   done
 ) &
 
