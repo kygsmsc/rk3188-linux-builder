@@ -273,15 +273,32 @@
 
 	gpio-leds {
 		compatible = "gpio-leds";
+		/* ============================================================
+		 * 第一百七十一轮：两只 LED 的引脚改成原厂值（原来两个都是错的）
+		 * ============================================================
+		 * 反汇编原厂 Android 内核（`req_sys_leds` / `enable_sys_leds` /
+		 * `disable_sys_leds`，字符串表里名字就叫 "red_led"/"blue_led"）：
+		 *   red_led   厂商号 0xcf=207 → 全局号 47 = GPIO1_B7；enable 写 1 → 高电平亮
+		 *   blue_led  厂商号 0xac=172 → 全局号 12 = GPIO0_B4；enable 写 0 → 低电平亮
+		 *   （厂商号 → mainline 号 = -160，这条已被 MS7210 的 256→96 / 266→106
+		 *     两次实物验证过）
+		 * 原厂顺序：先 request 红(207) 再 request 蓝(172)；0.765s 的
+		 * `enable_sys_leds` 把两只都点亮（红=1、蓝=0），之后 blue 当状态灯用。
+		 * 这里对应写成：红 ACTIVE_HIGH + default-state on（上电即亮的电源灯），
+		 * 蓝 ACTIVE_LOW + default-state off（留给用户态当心跳/状态灯）。
+		 *
+		 * 之前写的是 <&gpio0 RK_PB7>（=15）和 <&gpio0 RK_PB6>（=14）：
+		 * bank 挂错（两只都在 gpio0 上），引脚号也差着，两只灯其实从没被真正驱动过。
+		 * ============================================================ */
 		led-blue {
 			label = "adesk:blue:status";
-			gpios = <&gpio0 RK_PB6 GPIO_ACTIVE_LOW>;
+			gpios = <&gpio0 RK_PB4 GPIO_ACTIVE_LOW>;
 			default-state = "off";
 		};
 		led-red {
 			label = "adesk:red:power";
-			gpios = <&gpio0 RK_PB7 GPIO_ACTIVE_HIGH>;
-			default-state = "off";
+			gpios = <&gpio1 RK_PB7 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
 		};
 	};
 
@@ -573,8 +590,23 @@
 &i2s0 { status = "okay"; };
 
 &i2c0 {
+	/* ============================================================
+	 * 第一百七十一轮：删掉 0x50 那颗"幽灵 EEPROM"
+	 * ============================================================
+	 * 这里原来挂着一行（现删掉，保留备查）：
+	 *   vga_edid: eeprom@50 { compatible = "atmel,24c02"; reg = <0x50>; pagesize = <16>; };
+	 * 它是早期按"VGA 的 EDID 通常接在 i2c0"猜出来的，板上并没有这颗片子。
+	 *
+	 * 它带来的唯一后果是每次开机 10.6s 左右打一条：
+	 *   rk3x-i2c 2002d000.i2c: unexpected irq in STOP: 0x90
+	 * —— 控制器在 STOP 状态收到了一个不该来的中断，是总线事务被打断的痕迹。
+	 *
+	 * 为什么值得删：成功启动的日志里这条稳定出现在 10.6s；而 168 卡死那次
+	 * 死在 10.07~11.07 之间，这条一次都没打出来 —— 死亡正好落在这颗幽灵器件的
+	 * probe 时间窗里。udev 冷插拔一触发，它就去读一个不存在的地址。
+	 * 片子不存在，删掉不影响任何功能，只少一次无意义的总线事务和一次坏中断。
+	 * ============================================================ */
 	status = "okay";
-	vga_edid: eeprom@50 { compatible = "atmel,24c02"; reg = <0x50>; pagesize = <16>; };
 };
 
 &i2c2 {

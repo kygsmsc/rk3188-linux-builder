@@ -14,8 +14,9 @@
 | 换一块 RK3188 板 / 重新移植 | `docs/移植指南.md`（唯一需要读的文档） |
 | 查某个老问题的结论 | `docs/问题档案.md`（现象 → 证据 → 结论 → 修法） |
 | 对照原厂 Android 固件怎么跑的 | `docs/原厂固件对照.md`（本次上传的 ttl 跑马逐条解读） |
-| 直接刷机 | 把整个仓库推上去跑 Actions，产物里有 `boot.img` / `rootfs.img` / `parameter.txt` |
+| 直接刷机 | 把整个仓库推上去跑 Actions，产物里有 `boot.img` / `rootfs.img` / `parameter.txt`（第 171 轮起默认 `init=/usr/local/sbin/preinit.sh`） |
 | 救砖进 shell | 刷 `parameter-shell.txt`（`init=/bin/sh`） |
+| 验证 preinit 有没有用 | 刷 `parameter-normal.txt`（`init=/sbin/init`，其余与主参数逐字节相同） |
 
 ---
 
@@ -33,7 +34,8 @@
 │   ├── common.sh                 下载 Ubuntu Base → chroot → 审计
 │   └── rootfs_inner.sh           chroot 内脚本（用户、服务、网络、zram、瘦身）
 ├── flash/
-│   ├── parameter.txt             主刷 cmdline（唯一来源）
+│   ├── parameter.txt             主刷 cmdline（唯一来源，init=preinit.sh）
+│   ├── parameter-normal.txt      对照件（init=/sbin/init）
 │   └── parameter-shell.txt       救砖（init=/bin/sh）
 ├── tools/
 │   ├── mkinitramfs.py            造/校验 newc cpio+gzip（救援 initramfs）

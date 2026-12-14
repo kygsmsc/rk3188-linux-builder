@@ -133,4 +133,21 @@ KERNEL_IMG:0x60408000
 #   是因为 power_down 在 probe 时被 copy 进 hsotg->params，事后改 sysfs 无效。
 # =====================================================================
 
-CMDLINE:earlyprintk console=ttyS2,115200 root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/sbin/init blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0
+# =====================================================================
+# 【第一百七十一轮】init 改成 preinit.sh —— 这是把"启动卡死"挡掉的开关
+# =====================================================================
+# 170 实测：boot.img、内核、rootfs 全不变，只把 init 从 /sbin/init 换成
+#   init=/usr/local/sbin/preinit.sh
+# 连刷带重启 4/4 全都没卡；12s 到 login、printk 心跳 60 拍、探针 6 次全在。
+# 同一份内核用 init=/sbin/init 直接起 systemd 时，161/162/165/167/168 反复卡在
+# 10.07s（正是 udev 冷插拔 → remount → journald flush → i2c0 幽灵 EEPROM
+# probe 挤在一起的那一秒）。
+#
+# preinit.sh 干的活很少：挂 proc/sys/dev/run → mkdir /run/udev →
+# 起三条打点 loop → 立刻 exec /sbin/init（PID 1 仍然是 systemd，行为不变）。
+#
+# 想验证它到底有没有用：刷 parameter-normal.txt（这份文件的 init=/sbin/init
+# 版本，其余字节完全相同）。要是它也稳定，就可以把 preinit 去掉。
+# =====================================================================
+
+CMDLINE:earlyprintk console=ttyS2,115200 root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/usr/local/sbin/preinit.sh blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0
