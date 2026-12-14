@@ -171,4 +171,4 @@ KERNEL_IMG:0x60408000
 # 注意：这只是判定 / 保底件，不是长期方案 —— 单核跑 1GB 的 A9 会明显变慢。
 #       判定完请刷回 parameter.txt（四核全启），boot.img 不用重刷。
 # =====================================================================
-CMDLINE:earlyprintk console=ttyS2,115200 root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/usr/local/sbin/preinit.sh blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0 maxcpus=1
+CMDLINE:earlyprintk console=ttyS2,115200 root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/usr/local/sbin/preinit.sh blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0 clk_ignore_unused pd_ignore_unused maxcpus=1

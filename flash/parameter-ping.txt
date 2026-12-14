@@ -149,4 +149,4 @@ KERNEL_IMG:0x60408000
 #   是因为 power_down 在 probe 时被 copy 进 hsotg->params，事后改 sysfs 无效。
 # =====================================================================
 
-CMDLINE:earlyprintk console=ttyS2,115200 root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/usr/local/sbin/preinit.sh blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0
+CMDLINE:earlyprintk console=ttyS2,115200 root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/usr/local/sbin/preinit.sh blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0 clk_ignore_unused pd_ignore_unused

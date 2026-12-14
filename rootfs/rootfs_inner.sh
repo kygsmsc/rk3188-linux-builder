@@ -612,11 +612,19 @@ mkdir -p /run/udev
 #     红灯仍在 1 秒一闪  ⇒ 机器活着，死的只是串口/printk 那条路（下一轮直接换掉
 #                         console 路线，不再跟 8250 较劲）；
 #     红灯一动不动      ⇒ CPU/总线真死了（那就往 DDR/L2/电源/中断风暴那边查）。
-#   闪 60 次（约 60 秒）后把红灯点亮常亮（当电源灯）、蓝灯灭，不影响后续使用。
+#   闪 300 次（约 5 分钟）后把红灯点亮常亮（当电源灯）、蓝灯灭，不影响后续使用。
+#   为什么从 60 次加到 300 次：60 秒够盖住"开机头十几秒"的卡死窗口，但盖不住
+#   "进 shell 后空转 5 分钟"那个对照实验 —— 那个实验里 LED 就是唯一的判据。
+#   173 实测（用户回读）：看得见的那只灯其实挂在 red 这个节点上（GPIO1_B7，
+#   物理上看着是蓝白，不是红），所以"闪完转常亮"正好对上 red 末尾写 1；
+#   蓝节点（GPIO0_B4）在板上另有一只，不一定看得见。两只都翻，谁被看见都能用。
+#
+#   173 的第一手结论已经出来了：进 login 后这灯 1 秒一闪、60 次后转常亮；
+#   而卡住时它**一动不动** ⇒ 这次是"机器真死"，不是 console 哑。
 (
   if [ -w /sys/class/leds/adesk:red:power/brightness ]; then
     n=0
-    while [ $n -lt 60 ]; do
+    while [ $n -lt 300 ]; do
       if [ $((n % 2)) -eq 0 ]; then
         echo 0 > /sys/class/leds/adesk:red:power/brightness 2>/dev/null
         echo 1 > /sys/class/leds/adesk:blue:status/brightness 2>/dev/null
@@ -629,7 +637,7 @@ mkdir -p /run/udev
     done
     echo 1 > /sys/class/leds/adesk:red:power/brightness 2>/dev/null
     echo 0 > /sys/class/leds/adesk:blue:status/brightness 2>/dev/null
-    echo "LED-RUN t=$(cut -d. -f1 /proc/uptime 2>/dev/null)（60 次闪完，红灯常亮）" > /dev/ttyS2 2>&1
+    echo "LED-RUN t=$(cut -d. -f1 /proc/uptime 2>/dev/null)（300 次闪完，红灯常亮）" > /dev/ttyS2 2>&1
   else
     echo "NOLED t=$(cut -d. -f1 /proc/uptime 2>/dev/null)（/sys/class/leds 没出现，心跳只能靠串口）" > /dev/ttyS2 2>&1
   fi
