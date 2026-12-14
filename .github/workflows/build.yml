@@ -1797,6 +1797,19 @@ jobs:
           *)
             echo "  ✅ CMDLINE 只有 console=ttyS2（printk 单控制台）" ;;
         esac
+        # 【第一百七十四轮】卡死已经定性为"机器真死"（173 的 LED 心跳在卡住时
+        # 一动不动），而所有死点都落在
+        #     [7.25] clk: Disabling unused clocks
+        #     [7.26] PM: genpd: Disabling unused power domains
+        # 之后、7.8~13s 之间 —— 没有一次早于 7.25s。
+        # 这两条一旦被别人顺手删掉，这条线索就断了，所以在这里钉死。
+        case "${CMDLINE_BOOT}" in
+          *clk_ignore_unused*pd_ignore_unused*)
+            echo "  ✅ CMDLINE 含 clk_ignore_unused pd_ignore_unused（不关未用时钟/电源域）" ;;
+          *)
+            echo "❌ CMDLINE 缺 clk_ignore_unused / pd_ignore_unused（174 轮的关键项）"
+            exit 1 ;;
+        esac
         case "${CMDLINE_BOOT}" in
           *root=/dev/mmcblk1p1*)
             echo "  ✅ CMDLINE root=/dev/mmcblk1p1（与 blkdevparts 建出的 rootfs=p1 对应）" ;;
