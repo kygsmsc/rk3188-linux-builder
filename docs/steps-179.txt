@@ -1,0 +1,17 @@
+# 第179轮 起跑时刻标定  /  STEP LIST
+# 用 parameter-1cpu-sh.txt 起机。每次只贴一条，等结果，再断电重启。
+# 成功 = 60 秒内出现 rk3188 login:
+
+# ---- 第0步：只测"装载与解析"，不 fork 不 exec ----
+systemd --test --system 2>&1 | tail -5; echo T1
+
+# ---- 第1步：起跑 ≈ uptime 9.4 秒 ----
+sleep 2; exec /sbin/init
+
+# ---- 第2步：起跑 ≈ uptime 13.4 秒 ----
+sleep 6; exec /sbin/init
+
+# ---- 第3步：起跑 ≈ uptime 21.4 秒 ----
+sleep 14; exec /sbin/init
+
+# ---- 第4步：把"成功那次"的完整 TTL 存下来发我 ----

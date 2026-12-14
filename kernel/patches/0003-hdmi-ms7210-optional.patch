@@ -97,9 +97,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,3476 @@
+@@ -0,0 +1,3507 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -153,6 +154,28 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +static bool diag;
 +module_param(diag, bool, 0444);
 +MODULE_PARM_DESC(diag, "1 = run ms7210 bring-up diagnostics (default 0)");
++
++/*
++ * 第 180 轮：两个"隔离"开关，用来回答一个一直没答的问题 ——
++ * 这台盒子的卡死，跟本驱动到底有没有关系。
++ *
++ * 现状（diag=0）驱动开机只做三件事：power_on / board_pins_init / program，
++ * 都在 probe 里 6.3~6.8 秒之间完成，之后再没有动作（bringup_work 在 30 秒才排）。
++ * 所以只要把 probe 在这三步之前或之间掐断，就能干净地做 A/B：
++ *
++ *   ms7210.skip=1    读完 chip id 立刻 return 0，后续一律不做（驱动等于不存在）
++ *   ms7210.noprog=1  只跳过 program（MS7210 的 I2C 配置与 PHY 使能），
++ *                    power_on 与 board_pins_init 照旧
++ *
++ * 两个都默认 0，即默认行为与 179 完全一致，不影响已有出图那套。
++ */
++static bool ms_skip;
++module_param_named(skip, ms_skip, bool, 0644);
++MODULE_PARM_DESC(skip, "1 = 只认芯片，不做任何后续 I2C 配置/VOP 写（第 180 轮隔离实验）");
++
++static bool ms_noprog;
++module_param_named(noprog, ms_noprog, bool, 0644);
++MODULE_PARM_DESC(noprog, "1 = 跳过 ms7210_program（保留 power_on 与板级引脚初始化）");
 +
 +enum DVIN_CS_MODE {
 +	DVIN_CS_MODE_RGB,
@@ -3472,12 +3495,21 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +
 +	dev_info(dev, "MS7210 found, chip id %02x %02x %02x\n", id0, id1, id2);
 +
++	if (ms_skip) {
++		dev_err(dev, "180 skip=1：只认芯片，不做 power_on/board_pins_init/program（隔离实验）\n");
++		i2c_set_clientdata(i2c, ms);
++		return 0;
++	}
++
 +	ms7210_parse_dt(ms);
 +
 +	ms7210_power_on(ms);
 +	/* 第 159 轮 v2：照抄原厂——44(vga_ctl)输出低、96 输出低，都在配视频之前 */
 +	ms7210_board_pins_init(ms);
-+	ms7210_program(ms);
++	if (!ms_noprog)
++		ms7210_program(ms);
++	else
++		dev_err(dev, "180 noprog=1：跳过 program（MS7210 的 I2C 配置与 PHY 使能都不做）\n");
 +	ms->inited = true;
 +
 +	device_create_file(dev, &dev_attr_status);

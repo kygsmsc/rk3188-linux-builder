@@ -1,0 +1,15 @@
+# PROBE STEPS  /  第178轮 逐项排雷
+# 用 parameter-1cpu-sh.txt 启动，进 # 之后一行一行贴。看到 Mn 再贴下一行。
+# 哪一行贴下去 5 秒没出 Mn、回车也没反应，就是它。长按电源重启，告诉我编号。
+
+mount -t proc proc /proc; echo M1
+mount -t sysfs sys /sys; echo M2
+hostname rk3188; echo M3
+cat /etc/machine-id; head -5 /etc/os-release; echo M4
+mkdir -p /run/systemd/private /run/systemd/units /run/systemd/notify /run/systemd/inhibit /run/systemd/ask; echo M5
+cat /lib/systemd/system/*.service /lib/systemd/system/*.target > /dev/null; echo M6
+mkdir -p /sys/fs/cgroup; mount -t cgroup2 none /sys/fs/cgroup; echo M7; cat /sys/fs/cgroup/cgroup.controllers
+mkdir /sys/fs/cgroup/system.slice; echo M8
+echo "+cpu +memory +pids" > /sys/fs/cgroup/cgroup.subtree_control; echo M9; cat /sys/fs/cgroup/cgroup.subtree_control
+echo "PROBE-END" > /dev/kmsg; echo M10
+touch /root/m11.probe && sync && echo M11
