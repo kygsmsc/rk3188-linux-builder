@@ -98,9 +98,10 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 --- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
 +++ b/drivers/video/ms7210/ms7210.c	2026-12-10 17:06:00.000000000 +0800
-@@ -0,0 +1,3507 @@
+@@ -0,0 +1,3545 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
@@ -176,6 +177,24 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +static bool ms_noprog;
 +module_param_named(noprog, ms_noprog, bool, 0644);
 +MODULE_PARM_DESC(noprog, "1 = 跳过 ms7210_program（保留 power_on 与板级引脚初始化）");
++
++/*
++ * 第 182 轮：把驱动对硬件的第一下动作推迟到 30 秒。
++ *
++ * 为什么：开机头 8 秒是这台盒子唯一会死的地方（单核 7.717s、四核 8.65s，
++ * 死在 systemd 刚起步那一簇，连 console 都停）。而本驱动在 6.3~6.8 秒之间
++ * 会做 power_on（GPIO3_B2 复位 + 106/44/96 三只脚）、读芯片、写几十个 I2C 寄存器。
++ * 这几件事和卡死窗口首尾相接，一直没被干净地摘出去过。
++ *
++ * 默认 1 之后，probe 只认芯片（一次 chip id 读），真正动硬件的那三步
++ * 交给 30 秒的 bringup_work —— 也就是"进 login 之后，驱动才开始干活"，
++ * 这正是 ARM 板子常见的做法（DTB 描述硬件，驱动按需启动，而不是开机抢跑）。
++ *
++ * 想回到老行为（probe 时就配好）就在 CMDLINE 加 ms7210.boot_defer=0。
++ */
++static bool ms_boot_defer = true;
++module_param_named(boot_defer, ms_boot_defer, bool, 0444);
++MODULE_PARM_DESC(boot_defer, "1 = power_on/板级脚/program 推迟到 30s bringup（第 182 轮默认）");
 +
 +enum DVIN_CS_MODE {
 +	DVIN_CS_MODE_RGB,
@@ -1766,7 +1785,17 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +
 +	ms7210_uart_puts("[BU START]\n");
 +	dev_err(&ms->i2c->dev, "bringup: re-programming MS7210\n");
-+	ms7210_program(ms);
++	/*
++	 * 第 182 轮：boot_defer=1 时，probe 没做 power_on / 板级脚，
++	 * 这里补上——顺序仍是 power_on → 44/96 输出低 → program，与 159 v2 一致。
++	 */
++	if (ms_boot_defer) {
++		dev_err(&ms->i2c->dev, "182 bringup: boot_defer 生效，先补 power_on + 板级脚\n");
++		ms7210_power_on(ms);
++		ms7210_board_pins_init(ms);
++	}
++	if (!ms_noprog)
++		ms7210_program(ms);
 +	ms7210_uart_puts("[BU END]\n");
 +
 +	msleep(150);
@@ -3503,13 +3532,23 @@ diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
 +
 +	ms7210_parse_dt(ms);
 +
-+	ms7210_power_on(ms);
-+	/* 第 159 轮 v2：照抄原厂——44(vga_ctl)输出低、96 输出低，都在配视频之前 */
-+	ms7210_board_pins_init(ms);
-+	if (!ms_noprog)
-+		ms7210_program(ms);
-+	else
-+		dev_err(dev, "180 noprog=1：跳过 program（MS7210 的 I2C 配置与 PHY 使能都不做）\n");
++	/*
++	 * 第 182 轮：默认把"动硬件"的三步整段推迟到 30 秒的 bringup_work。
++	 * probe 只留下「认芯片」，开机头 30 秒本驱动不碰任何 GPIO/I2C 写，
++	 * 这样"卡死"与"本驱动"就能干净地分开判。
++	 */
++	if (ms_boot_defer) {
++		dev_err(dev, "182 boot_defer=1：power_on / 板级脚 / program 推迟到 30s bringup，"
++			     "开机头 30 秒不碰硬件（回老行为加 ms7210.boot_defer=0）\n");
++	} else {
++		ms7210_power_on(ms);
++		/* 第 159 轮 v2：照抄原厂——44(vga_ctl)输出低、96 输出低，都在配视频之前 */
++		ms7210_board_pins_init(ms);
++		if (!ms_noprog)
++			ms7210_program(ms);
++		else
++			dev_err(dev, "180 noprog=1：跳过 program（MS7210 的 I2C 配置与 PHY 使能都不做）\n");
++	}
 +	ms->inited = true;
 +
 +	device_create_file(dev, &dev_attr_status);

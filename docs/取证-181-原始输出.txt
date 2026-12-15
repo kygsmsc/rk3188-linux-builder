@@ -1,0 +1,35 @@
+第181轮 原厂取证原始输出（可直接复核）
+镜像: work/orig/3-boot.img -> work/dis/boot_kernel.bin  va_base=0xc0408000
+
+[1] machine_rk30_board_init 里的 i2c_register_board_info 四表
+  i2c0_info @ c042d900 (1 条, struct=44B)
+     [0] type=vga_i2c        addr=0x50 flags=0x0000 irq=0
+  i2c1_info @ c042d92c (2 条, struct=44B)
+     [0] type=rtc_hym8563    addr=0x51 flags=0x0000 irq=173
+     [1] type=rk808          addr=0x1b flags=0x0000 irq=0
+  i2c2_info @ c042d984 (2 条, struct=44B)
+     [0] type=ms7210         addr=0x2b flags=0x0000 irq=254
+     [1] type=it66121        addr=0x4c flags=0x0000 irq=254
+  i2c4_info @ c042d9dc (1 条, struct=44B)
+     [0] type=es8316         addr=0x10 flags=0x0000 irq=0
+
+[2] platform_add_devices(devices, 6) 的平台设备名
+     [0] struct@c0c109d0 name=ion-rockchip
+     [1] struct@c0c10b38 name=bcmdhd_wlan
+     [2] struct@c0c10ca0 name=rfkill_rk
+     [3] struct@c0c10e08 name=rkxx-remotectl
+     [4] struct@c0c10260 name=mt6229
+     [5] struct@c0c10f70 name=leds-gpio
+
+[3] HDMI 平台数据（ms7210/it66121 共用）中的两只脚
+     +00 = 0 (0x00000000)
+     +04 = 0 (0x00000000)
+     +08 = 256 (0x00000100)  -> 原厂GPIO 256 = mainline 96 = GPIO3_0 BANK3 0
+     +12 = 266 (0x0000010a)  -> 原厂GPIO 266 = mainline 106 = GPIO3_10 BANK3 10
+     +16 = 0 (0x00000000)
+
+[4] rk808 平台数据前 0x40 字节（仅存证）
+      0c 00 00 00 14 24 45 c0 c0 21 45 c0 54 00 c1 c0
+      ab 00 00 00 20 01 00 00 00 00 00 00 14 04 c1 c0
+      01 00 00 00 88 04 c1 c0 02 00 00 00 fc 04 c1 c0
+      03 00 00 00 70 05 c1 c0 04 00 00 00 e4 05 c1 c0

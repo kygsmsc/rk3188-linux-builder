@@ -1,6 +1,55 @@
 // SPDX-License-Identifier: (GPL-2.0+ OR MIT)
 /dts-v1/;
 
+/*
+ * ===================================================================
+ * 【第 181 轮】按原厂 Android 的"硬件加载顺序"重建本机 DT
+ * ===================================================================
+ *
+ * 反汇编来源：work/orig/3-boot.img（标准 ANDROID! 头，kernel_addr=0x60408000）
+ *   → 抽出 work/dis/boot_kernel.bin（内核重定位后 va=0xc0408000）
+ *   → work/dis/syms.txt（kallsyms 44,945 项）
+ *   → 工具 work/dis/fn.py / dis1.py / dump.py
+ *
+ * 原厂号 → mainline 号换算：全局号 = mainline + 160（由 gpio_request 里的
+ * "sub r3,r8,#0xa0; cmp r3,#0x7f" 定出，已被 MS7210 的 256→96 / 266→106 实物验证）。
+ *
+ * 原厂 board_init（machine_rk30_board_init @0xc040e768）的调用顺序，本轮重新核过：
+ *   c040e76c avs_init
+ *   c040e778 gpio_request / c040e784 c040e79c gpio_direction_output ×2  ← poweronpin、WATCHDOG_PIN
+ *   c040e800 req_sys_leds                       ← 先红 0xcf(207) 再蓝 0xac(172)
+ *   c040e810..e840 i2c_register_board_info ×4   ← i2c0..i2c4 上挂的器件
+ *   c040e84c platform_add_devices / e854 e8c4 e8d4 e8e0 platform_device_register
+ *   c040e9a8 iomux_set + e9bc..ea88 gpio_request/direction_output × 多  ← sdmmc 引脚
+ *   c040ea94 rk29_sdmmc_gpio_open
+ *   c040eb78 disable_vga_display
+ *
+ * 按 Android 开机日志排出来的完整时序（秒）与我们 DT 的对应关系：
+ *
+ *  0.351 poweronpin(197→37)          电源锁存    —— 不建模（由 PMIC/硬件保持；37 属黑名单脚）
+ *  0.370 WATCHDOG_PIN(198→38)        外部看门狗  —— 不建模（38 属黑名单脚，方向未验，见 docs）
+ *  0.378 req_sys_leds(红207→47, 蓝172→12)        —— gpio-leds（led-red / led-blue）
+ *  0.537 mdio 总线                    PHY 挂在 GPIO 模拟 MDIO —— mdio_gpio（GPIO0_B4..GPIO1_A2）
+ *  0.559 rtc_dect(gpio0_b5=13 输入)   RTC 中断    —— hym8563 interrupt（&i2c1）
+ *  0.569 vga_ctl(204→44)              出低=选 HDMI —— ms7210 驱动 board_pins_init
+ *  0.580 disable_vga_display          ——
+ *  0.650 i2c0..i2c4                   —— i2c0/i2c1/i2c2/i2c4 全部 okay
+ *  0.710 rk_fb_probe 读 MAC           —— emac nvmem（MAC 从 vendor 区读）
+ *  0.711 rk808 probe + set_init 12 路 —— &i2c1 rk808（vdd_cpu/coredcdc3/dcdc4/ldo1..8）
+ *  0.765 enable_vga_display + enable_sys_leds  —— led-red default-state="on"、led-blue "off"
+ *  0.785 free_sys_leds + start_watchdog(100ms 翻转) + enable rtl8201f(160→0 拉低+10 次 udelay)
+ *                                     —— gpio0 phy_en（hog 拉低）+ emac rmii
+ *  1.100 dclk 148.5M + hdmi_config_video        —— MS7210（I2C 0x2b）+ VOP0
+ *  5.519 set 1920x1080p60             —— 我们用 720p60（面板 timing，已验证出图）
+ * 15.720 set_swing                    —— ms7210 swing 寄存器
+ *
+ * 结论：原厂顺序里 11 步，我们能建模的 9 步已全部落到 DT/驱动上；
+ * 只剩 poweronpin(37)、WATCHDOG_PIN(38) 两个黑名单脚与 eMMC 48MHz 未接，
+ * 三项都单独写进 docs/第181轮-按原厂顺序重建.md 说明取舍理由。
+ * ===================================================================
+ */
+
+
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/input/input.h>
 #include <dt-bindings/interrupt-controller/irq.h>
