@@ -1,4 +1,4 @@
-# kygs-RK3188_V 4.1.0
+# kygs-RK3188_V 4.2.0
 
 给 **aDesk-STD-200H-s**（RK3188 瘦终端，板号 WI3310A_V20）移植的**主线 Linux** 系统。
 在 GitHub Actions 上在线编译，产出可直接刷进机器的 `boot.img` / `rootfs.img`。
@@ -39,7 +39,7 @@
    | CPU 运行策略 | performance | 只在勾了自动调频时生效 |
    | HDMI 兼容补丁 | 勾 | 老显示器/长线更稳，非排查问题不要关 |
 
-4. 跑完在 **Releases** 页拿包：`kygs-RK3188_V4.1.0-<系统>-<档位>-<策略>.zip`。
+4. 跑完在 **Releases** 页拿包：`kygs-RK3188_V4.2.0-<系统>-<档位>-<策略>.zip`。
    包里是 `boot.img`、`boot-720p.img`、`rootfs.img`、`dtb-*.dtb`、
    `parameter.txt`、`构建说明.txt`、`README.md`、`移植技术手册.md`。
 
@@ -78,7 +78,7 @@ ssh root@<板子IP> 'sh /root/syscheck.sh --save'
 `[PASS]` / `[FAIL]` / `[WARN]` / `[info]`，有 FAIL 时退出码 1。
 结果会存到 `/root/syscheck-<时间>.txt`。
 
-判读方法见手册第 10 章。**全新的 4.1.0 系统应当 0 FAIL。**
+判读方法见手册第 10 章。**全新的 4.2.0 系统应当 0 FAIL。**
 
 ---
 
@@ -105,13 +105,24 @@ ssh root@<板子IP> 'sh /root/syscheck.sh --save'
 
 ## 5. 常见问题
 
+**Q：想让它更快，要勾哪个？**
+eMMC 位宽/时钟和内存频率都已经到物理上限（手册 8.6 讲了为什么）。唯一还剩
+一条：**把「CPU 自动调频」勾上，运行策略选 `performance`、最高频率填 `1608`**，
+CPU 从 891MHz 升到 1.608GHz（约 +80%）。`performance` 只在开机时切一次电压，
+之后不再周期性写 PMIC；真正会让 I2C 频繁写的是 `ondemand`。默认没勾，是历史
+上排查死机时关的——v20 之后没再复现，但也没有根因证据，要不要开自行权衡。
+
+**Q：怎么量性能有没有提升？**
+手册 10.4 有现成命令（eMMC 顺序读写的 `dd`、CPU 的 `md5sum /dev/zero`），
+改前改后各跑三次取中间值。
+
 **Q：屏幕上什么都没有，但串口有日志？**
 `console=tty0` 在 cmdline 里，fbcon 也没有延迟接管。若屏黑但串口正常，
 先看 `dmesg | grep -i ms7210`，再确认刷的是 1080p 还是 720p 的 boot。
 
 **Q：开机时间停在 2013 年或某个 10 月？**
 `cat /sys/class/rtc/rtc0/name` 必须是 `rtc-hym8563`。若显示 `rk808-rtc`，
-说明跑的不是 4.1.0（内核里 `CONFIG_RTC_DRV_RK808` 没关掉）。见手册 7.3。
+说明跑的不是 4.2.0（内核里 `CONFIG_RTC_DRV_RK808` 没关掉）。见手册 7.3。
 
 **Q：U 盘插上没反应 / 只读？**
 `dmesg | grep rk3188-usb`。NTFS 卷带 dirty 标志（Windows 没安全弹出）时

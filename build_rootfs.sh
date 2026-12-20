@@ -438,6 +438,13 @@ audit_rootfs() {
   grep -q '^nameserver' "$MNT/etc/resolv.conf" 2>/dev/null || { echo "❌ /etc/resolv.conf 里没有 nameserver"; FAIL=1; }
   grep -q '^/dev/mmcblk1p1' "$MNT/etc/fstab" || { echo "❌ fstab 根分区不是 mmcblk1p1"; FAIL=1; }
   grep -q '^MALLOC_ARENA_MAX=' "$MNT/etc/environment" || { echo "❌ MALLOC_ARENA_MAX 没写进 /etc/environment"; FAIL=1; }
+  # TRIM：4.2.0 起靠每周 timer 保持 eMMC 写速，缺了不致命，但要报出来
+  if [ -f "$MNT/etc/systemd/system/rk3188-fstrim.timer" ]; then
+    [ -e "$MNT/etc/systemd/system/timers.target.wants/rk3188-fstrim.timer" ] \
+      || { echo "❌ rk3188-fstrim.timer 没被 enable"; FAIL=1; }
+  else
+    echo "❌ 缺 rk3188-fstrim.timer"; FAIL=1
+  fi
   # RTC：开机读、关机写两个单元必须都 enable，脚本必须按名字找 hym8563（不能写死 rtc1）
   for u in rtc-load.service rtc-save.service; do
     [ -L "$MNT/etc/systemd/system/multi-user.target.wants/$u" ] \
@@ -447,7 +454,7 @@ audit_rootfs() {
     || { echo "❌ rtc 脚本里没有按 hym8563 名字匹配"; FAIL=1; }
   # 版本文件：内容必须与 workflow 传进来的 SYSTEM_VERSION 一致
   if [ -f "$MNT/etc/rk3188-release" ]; then
-    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.1.0}\"" "$MNT/etc/rk3188-release" \
+    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.2.0}\"" "$MNT/etc/rk3188-release" \
       || { echo "❌ /etc/rk3188-release 里的版本号与构建传入的不一致"; FAIL=1; }
   else
     echo "❌ 缺 /etc/rk3188-release"; FAIL=1
@@ -1091,8 +1098,50 @@ echo "===== 8. 性能：IO 调度与预读 ====="
 # eMMC 是唯一持久存储，多队列排序在单卡无并发时只有开销：调度改 none。
 # 预读 512KB：小文件读不至于过度预取，顺序读也够。
 cat > "$R/etc/udev/rules.d/99-io-sched.rules" <<'EOF'
-ACTION=="add|change", KERNEL=="mmcblk*", ATTR{queue/scheduler}="none", ATTR{queue/read_ahead_kb}="512"
+# eMMC：none 调度器（单卡无并发，排序只有开销）+ 预读 1MB
+#   （512K 时拷大文件读吞吐上不去；1MB 在 1GB 内存上可以忽略占用）
+ACTION=="add|change", KERNEL=="mmcblk*", ATTR{queue/scheduler}="none", ATTR{queue/read_ahead_kb}="1024"
+# U 盘/SD：同样给 1MB 预读。U 盘是顺序读写为主（拷文件），预读收益比 eMMC 更明显
+ACTION=="add|change", KERNEL=="sd[a-z]", ATTR{queue/read_ahead_kb}="1024"
 EOF
+
+# TRIM：eMMC 长期反复写之后，没被回收的块会让写入变慢。
+# 不用 mount 的 discard（每个删除都同步发 TRIM，随机小删会明显拖慢），
+# 改用 systemd 的每周一次 fstrim：一次性把空闲块全标掉，开销只在那一刻。
+# 自己带一个 timer，不依赖发行版有没有预置 fstrim.timer（裁剪过的镜像里常被删掉）
+cat > "$S/rk3188-fstrim.service" <<'EOF'
+[Unit]
+Description=每周 TRIM（eMMC 空闲块回收，保持写入速度）
+Documentation=man:fstrim(8)
+
+[Service]
+Type=oneshot
+# -a 全部已挂载的文件系统；-v 结果写进 journal。
+# 前面的 "-" 表示"失败不算单元失败"：万一颗粒不支持 discard，不该每周亮一次红灯
+ExecStart=-/sbin/fstrim -av
+Nice=19
+IOSchedulingClass=idle
+EOF
+cat > "$S/rk3188-fstrim.timer" <<'EOF'
+[Unit]
+Description=每周执行一次 TRIM
+
+[Timer]
+OnCalendar=weekly
+# 开机 10 分钟后先补一次（关机久了的机器不用等一周）
+OnBootSec=10min
+Persistent=true
+AccuracySec=1h
+
+[Install]
+WantedBy=timers.target
+EOF
+if [ -x "$R/sbin/fstrim" ] || [ -x "$R/usr/sbin/fstrim" ]; then
+    run systemctl enable rk3188-fstrim.timer
+    echo "  → 已启用每周 TRIM（rk3188-fstrim.timer）"
+else
+    echo "  ⚠️ 镜像里没有 /sbin/fstrim（util-linux 被裁），TRIM 跳过"
+fi
 
 echo "===== 9. 性能：中断亲和 ====="
 # 四个核共用一条 GIC，内核默认把所有 SPI 都投 CPU0：网口/eMMC/USB 的中断
@@ -1933,9 +1982,9 @@ fi
 # ---- 版本信息：/etc/rk3188-release（机器可读）+ /etc/issue（登录横幅）----
 # 三处版本必须一致：workflow 的 SYSTEM_VERSION、仓库 VERSION 首行、这里的文件内容。
 # 构建第一步已经核对过前两处，这里把第三个写进去。
-SYSTEM_VERSION="${SYSTEM_VERSION:-kygs-RK3188_V 4.1.0}"
-SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.1.0  →  kygs-RK3188
-SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.1.0  →  4.1.0
+SYSTEM_VERSION="${SYSTEM_VERSION:-kygs-RK3188_V 4.2.0}"
+SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.2.0  →  kygs-RK3188
+SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.2.0  →  4.2.0
 case "${INSTALL_MESA}" in yes|YES|true|1) GPU_ONOFF=on ;; *) GPU_ONOFF=off ;; esac
 case "${CPU_AUTO_FREQ:-false}" in true|on|yes|1) FREQ_ONOFF=on ;; *) FREQ_ONOFF=off ;; esac
 $SUDO tee "$MNT/etc/rk3188-release" >/dev/null <<REL

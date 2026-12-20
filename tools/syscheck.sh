@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================================
-# syscheck.sh  --  kygs-RK3188_V 4.1.0 系统验收脚本
+# syscheck.sh  --  kygs-RK3188_V 4.2.0 系统验收脚本
 #
 # 用途：刷完系统后，在盒子上跑一遍，逐项确认"硬件都在、驱动都绑上了、
 #       用户态都起来了"。只读检查 + 一个 /root 下的临时写测试，不改任何配置。
@@ -61,22 +61,22 @@ MODEL=$(rdn /proc/device-tree/model)
 [ -n "$MODEL" ] && inf "model: $MODEL"
 
 # ---------------------------------------------------------------- 0b. 镜像身份
-sec "0b. image identity (is this really the 4.1.0 rootfs?)"
+sec "0b. image identity (is this a kygs-RK3188 rootfs?)"
 CE=$(cat /usr/lib/clock-epoch 2>/dev/null)
 [ -n "$CE" ] && inf "clock-epoch: $CE   (rootfs build reference date)"
 if [ -f /etc/rk3188-release ]; then
     VF=$(sed -n 's/^VERSION_FULL="\(.*\)"$/\1/p' /etc/rk3188-release)
     [ -n "$VF" ] && inf "VERSION_FULL: $VF"
     case "$VF" in
-        "kygs-RK3188_V 4.1.0") ok "system version is kygs-RK3188_V 4.1.0" ;;
+        "kygs-RK3188_V 4.2.0") ok "system version is kygs-RK3188_V 4.2.0" ;;
         "")                    bad "/etc/rk3188-release has no VERSION_FULL" ;;
-        *)                     warn "system version is <$VF>, expected <kygs-RK3188_V 4.1.0>" ;;
+        *)                     warn "system version is <$VF>, expected <kygs-RK3188_V 4.2.0>" ;;
     esac
     BT=$(sed -n 's/^BUILD_TIME="\(.*\)"$/\1/p' /etc/rk3188-release)
     [ -n "$BT" ] && inf "build time (UTC): $BT"
 else
-    bad "/etc/rk3188-release missing - this is not a 4.1.0 image"
-    inf "every 4.1.0 build writes that file; its absence means an older image"
+    bad "/etc/rk3188-release missing - this is not a kygs-RK3188 image"
+    inf "every 4.2.0 build writes that file; its absence means an older image"
 fi
 MISS=""
 [ -x /usr/local/sbin/rtc-hym8563.sh ]            || MISS="$MISS rtc-hym8563.sh"
@@ -86,10 +86,10 @@ MISS=""
 [ -f /etc/udev/rules.d/99-usb-automount.rules ]  || MISS="$MISS 99-usb-automount.rules"
 [ -x /usr/local/sbin/eth0-recover.sh ]           || MISS="$MISS eth0-recover.sh"
 if [ -z "$MISS" ]; then
-    ok "rootfs carries all six 4.1.0 user-space markers"
+    ok "rootfs carries all six user-space markers"
 else
-    bad "rootfs is NOT 4.1.0, missing:$MISS"
-    inf "a clean 4.1.0 image must contain every one of those six files"
+    bad "rootfs is NOT a kygs-RK3188 image, missing:$MISS"
+    inf "a clean image must contain every one of those six files"
     inf "if only some are missing, the image is older or was patched by hand"
 fi
 
@@ -192,6 +192,16 @@ else
     warn "eMMC bus speed = ${BS:-unknown} (expect 48000000)"
 fi
 
+# IO 队列：调度器应为 none，预读 1MB（4.2.0 起从 512K 提到 1M）
+SCHED=$(cat /sys/block/mmcblk1/queue/scheduler 2>/dev/null)
+RA=$(cat /sys/block/mmcblk1/queue/read_ahead_kb 2>/dev/null)
+case "$SCHED" in
+    *"[none]"*) ok "eMMC io scheduler none ($SCHED)" ;;
+    "")         warn "cannot read eMMC io scheduler" ;;
+    *)          warn "eMMC io scheduler is not none: $SCHED" ;;
+esac
+eq "$RA" "1024" "eMMC read_ahead_kb"
+
 if dmesg 2>/dev/null | grep -qE 'mmc1:.*(SD card|SDIO)'; then
     bad "SD/SDIO enumeration seen on the eMMC host (no-sd/no-sdio not effective)"
 else
@@ -266,7 +276,7 @@ else
 fi
 if [ -n "$RKD" ]; then
     bad "rk808 RTC registered as $RKD - it steals rtc0 and reports 2013"
-    inf "kernel was built with CONFIG_RTC_DRV_RK808 on; 4.1.0 turns it off"
+    inf "kernel was built with CONFIG_RTC_DRV_RK808 on; this build turns it off"
 else
     ok "rk808 internal RTC not registered (as designed)"
 fi
@@ -578,6 +588,12 @@ for u in $UNITS; do
         *)      warn "$u $AC / $EN" ;;
     esac
 done
+# 每周 TRIM：保证 4G eMMC 用久了写入不掉速
+if systemctl is-enabled --quiet rk3188-fstrim.timer 2>/dev/null; then
+    ok "rk3188-fstrim.timer enabled (weekly eMMC TRIM)"
+else
+    warn "rk3188-fstrim.timer not enabled - long-term write speed will degrade"
+fi
 FAILED=$(systemctl --failed --no-legend --no-pager 2>/dev/null | wc -l)
 if [ "$FAILED" -eq 0 ] 2>/dev/null; then ok "no failed units"; else warn "$FAILED failed unit(s):"; systemctl --failed --no-legend --no-pager 2>/dev/null | sed 's/^/         /'; fi
 
