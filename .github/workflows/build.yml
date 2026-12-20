@@ -1,7 +1,7 @@
 name: kygs-RK3188
 
 # =============================================================================
-# kygs-RK3188_V 4.3.6  —— aDesk-STD-200H-s（WI3310A_V20）主线 Linux 在线编译
+# kygs-RK3188_V 4.3.7  —— aDesk-STD-200H-s（WI3310A_V20）主线 Linux 在线编译
 #   4×Cortex-A9 / 1GB DDR3 / 4GB eMMC / RTL8201F / MS7210 HDMI / ES8316 / Mali-400
 #
 # 一次构建产出（每个发行版各一份）：
@@ -124,8 +124,8 @@ env:
   # 系统版本：这三处必须一致 —— 本文件的 SYSTEM_VERSION、仓库里的 VERSION 首行、
   # 打进系统的 /etc/rk3188-release。改版本只改这两行 + VERSION，构建第一步会核对。
   # 文件名里不能带空格，所以另有 SYSTEM_SLUG（少一个空格，其它完全相同）。
-  SYSTEM_VERSION: "kygs-RK3188_V 4.3.6"
-  SYSTEM_SLUG: "kygs-RK3188_V4.3.6"
+  SYSTEM_VERSION: "kygs-RK3188_V 4.3.7"
+  SYSTEM_SLUG: "kygs-RK3188_V4.3.7"
 
 jobs:
   # ---------------------------------------------------------------- 构建矩阵
