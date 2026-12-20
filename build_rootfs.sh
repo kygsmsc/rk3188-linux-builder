@@ -351,7 +351,10 @@ audit_rootfs() {
            etc/systemd/system/rk3188-audio-restore.service \
            usr/local/sbin/rk3188-usb-mount.sh \
            etc/systemd/system/rk3188-usb-mount@.service \
+           etc/systemd/system/rk3188-usb-scan.service \
            etc/udev/rules.d/99-usb-automount.rules \
+           usr/local/sbin/rk3188-led-status.sh \
+           etc/systemd/system/rk3188-led-status.service \
            usr/local/sbin/rtc-hym8563.sh \
            etc/systemd/system/rtc-load.service \
            etc/systemd/system/rtc-save.service \
@@ -360,6 +363,17 @@ audit_rootfs() {
            etc/rk3188-release; do
     [ -e "$MNT/$f" ] || { echo "❌ 缺 /$f"; FAIL=1; }
   done
+  # 可执行位：unit 里 ExecStart 直接跑脚本，少了 x 位就是 203/EXEC，
+  # 而单元只报"Failed at step EXEC spawning ...: Permission denied"，
+  # 极容易被当成"没装上"或"udev 没触发"。这里一次性卡死这类问题。
+  for f in "$MNT"/usr/local/sbin/*.sh; do
+    [ -e "$f" ] || continue
+    if [ ! -x "$f" ]; then
+      echo "❌ /usr/local/sbin/$(basename "$f") 没有执行位（会 203/EXEC）"
+      FAIL=1
+    fi
+  done
+
   # 看门狗：键名必须是 Sec。写成 RuntimeWatchdogUSec 时 systemd 249 会
   # "Unknown key name ... ignoring" 静默丢掉，看门狗等于没开。
   local WCF="$MNT/etc/systemd/system.conf.d/50-watchdog.conf"
@@ -396,7 +410,20 @@ audit_rootfs() {
       echo "❌ usb-automount 规则里出现 RUN+=（mount 会被 udev 的 mount namespace 吞掉）"
       FAIL=1
     fi
+    # 分区规则不能再挂 ID_FS_USAGE：冷插时 udev 的 blkid 可能还没读出类型，
+    # 条件不命中就整条失效 —— 现象正是"热插能挂、开机就插着不挂"。
+    if grep -q 'KERNEL=="sd\[a-z\]\[0-9\]\*"' "$MNT/etc/udev/rules.d/99-usb-automount.rules" \
+       && grep 'KERNEL=="sd\[a-z\]\[0-9\]\*"' "$MNT/etc/udev/rules.d/99-usb-automount.rules" | grep -q 'ID_FS_USAGE'; then
+      echo "❌ 分区规则又加了 ID_FS_USAGE 门槛（冷插时会漏挂）"
+      FAIL=1
+    fi
   fi
+  # 蓝灯单元必须已 enable，否则灯会一直闪（用户看不到"启动完成"）
+  [ -L "$MNT/etc/systemd/system/multi-user.target.wants/rk3188-led-status.service" ] \
+    || { echo "❌ rk3188-led-status.service 没被 enable（蓝灯不会转常亮）"; FAIL=1; }
+  # 冷插补扫服务必须已 enable，否则"开机就插着"的盘没人管
+  [ -L "$MNT/etc/systemd/system/multi-user.target.wants/rk3188-usb-scan.service" ] \
+    || { echo "❌ rk3188-usb-scan.service 没被 enable（冷插 U 盘会不挂）"; FAIL=1; }
   # 首次启动自动扩盘：服务必须已 enable（multi-user.target.wants 下的软链），
   # 否则刷完还是 1G，用户还得手动跑一次
   [ -L "$MNT/etc/systemd/system/multi-user.target.wants/rk3188-growfs.service" ] \
@@ -420,7 +447,7 @@ audit_rootfs() {
     || { echo "❌ rtc 脚本里没有按 hym8563 名字匹配"; FAIL=1; }
   # 版本文件：内容必须与 workflow 传进来的 SYSTEM_VERSION 一致
   if [ -f "$MNT/etc/rk3188-release" ]; then
-    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.0.0}\"" "$MNT/etc/rk3188-release" \
+    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.1.0}\"" "$MNT/etc/rk3188-release" \
       || { echo "❌ /etc/rk3188-release 里的版本号与构建传入的不一致"; FAIL=1; }
   else
     echo "❌ 缺 /etc/rk3188-release"; FAIL=1
@@ -1533,13 +1560,21 @@ echo "===== 19. U 盘自动挂载 ====="
 # 拔盘由 BindsTo=dev-*.device 触发服务 stop，走 ExecStop 卸载，不留挂载点。
 # 注意：udev 规则不支持反斜杠续行，整条必须写在一行里。
 cat > "$R/etc/udev/rules.d/99-usb-automount.rules" <<'EOF'
-# 三条规则覆盖三种真实情况（udev 规则不支持反斜杠续行，每条必须一行写完）：
+# 两条规则覆盖两种"热插"情况（udev 规则不支持反斜杠续行，每条必须一行写完）：
 #   1) 常规 U 盘/移动硬盘：sda1 sdb2 这种有分区表的
 #   2) 无分区表的"整盘格式化"（dd 出来的、部分小厂 U 盘）：直接是 /dev/sda
-#   3) SD 卡：mmcblk0p1 这种
-# 不限定 ID_BUS=usb，是因为 SD 卡也走这条路；重复挂载/根分区由脚本里的
+#
+# 分区那条故意不写 ENV{ID_FS_USAGE}=="filesystem"：
+# 开机前就插好的盘（冷插）在 udev 冷启动扫描时，blkid 内置命令不一定已经
+# 读出文件系统类型，这个条件会整条不命中 —— 现象就是"热插能挂、开机就插着
+# 不挂"。有没有文件系统交给脚本自己判断，它本来就会等 blkid、也会安全跳过。
+#
+# 冷插还有第二道保险：rk3188-usb-scan.service 在 multi-user 阶段把当前
+# 已经存在的 sd* 再扫一遍（不管 udev 有没有发出事件）。
+# 不限定 ID_BUS=usb，是因为 SD 读卡器也走 sd*；重复挂载由脚本的
 # dev_mounted 判断挡掉（已在 /proc/mounts 里的设备一律跳过）。
-ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z][0-9]*", IMPORT{builtin}="blkid", ENV{ID_FS_USAGE}=="filesystem", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rk3188-usb-mount@%k.service"
+ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z][0-9]*", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rk3188-usb-mount@%k.service"
+# 整盘那条保留 blkid 条件：带分区表的盘，sda 本身没有文件系统，不筛就白跑一次
 ACTION=="add", SUBSYSTEM=="block", KERNEL=="sd[a-z]", ENV{DEVTYPE}=="disk", IMPORT{builtin}="blkid", ENV{ID_FS_USAGE}=="filesystem", TAG+="systemd", ENV{SYSTEMD_WANTS}+="rk3188-usb-mount@%k.service"
 #   mmcblk 不做：本板的 mmcblk 只有 eMMC（根分区），USB 读卡器在 Linux 下是 sd*，
 #   真机教训 —— 加 mmcblk 规则后根分区会被再挂一次到 /media/rootfs。
@@ -1556,6 +1591,7 @@ Before=multi-user.target
 Type=oneshot
 RemainAfterExit=yes
 TimeoutStartSec=40
+SyslogIdentifier=rk3188-usb
 ExecStart=/usr/local/sbin/rk3188-usb-mount.sh mount %I
 ExecStop=/usr/local/sbin/rk3188-usb-mount.sh umount %I
 
@@ -1575,7 +1611,14 @@ DEV="/dev/$NAME"
 STATEDIR=/run/rk3188-usb
 STATE="$STATEDIR/$NAME"
 
-log() { echo "rk3188-usb: $*" > /dev/kmsg 2>/dev/null || true; }
+# 三处都要留痕，缺一处就会"出事了查不到"：
+#   /dev/kmsg  -> dmesg 能看到（但 journald 把它记成 kernel，-t 抓不到）
+#   stderr     -> 进该次 unit 的 journal，配合 SyslogIdentifier=rk3188-usb，
+#                 journalctl -t rk3188-usb 才真能抓到
+log() {
+    echo "rk3188-usb: $*" > /dev/kmsg 2>/dev/null || true
+    echo "rk3188-usb: $*" >&2
+}
 
 # 卷标转目录名：只换真正危险的字符，中文/日文/emoji 原样保留。
 # 用 tr -c 按 ASCII 白名单过滤会把中文压成一片下划线，多个盘必然撞名。
@@ -1594,7 +1637,10 @@ dev_mounted() { awk -v d="$1" '$1==d {f=1} END{exit(f?0:1)}' /proc/mounts 2>/dev
 
 case "$ACTION" in
 mount)
-    [ -b "$DEV" ] || exit 0
+    if [ ! -b "$DEV" ]; then
+        log "$DEV 不存在（设备节点还没建好？）"
+        exit 0
+    fi
     dev_mounted "$DEV" && { log "$DEV 已经挂载过，跳过"; exit 0; }
 
     # 根分区必须挡掉。不能只比设备名：/proc/mounts 里根设备常常显示成
@@ -1607,10 +1653,11 @@ mount)
         [ -n "$_u" ] && [ "$_u" = "$ROOT_UUID" ] && { log "$DEV 是根分区（UUID 相同），跳过"; exit 0; }
     fi
 
-    # 分区表刚解析完时 blkid 可能还是空，给 5 秒窗口
+    # 分区表刚解析完时 blkid 可能还是空。开机阶段 USB 枚举慢、eMMC 又在
+    # 抢 IO，5 秒不够用（冷插不挂载的原因之一），放到 10 秒。
     i=0
     FSTYPE=""
-    while [ "$i" -lt 20 ]; do
+    while [ "$i" -lt 40 ]; do
         FSTYPE=$(blkid -o value -s TYPE "$DEV" 2>/dev/null || true)
         [ -n "$FSTYPE" ] && break
         i=$((i + 1)); sleep 0.25
@@ -1666,9 +1713,11 @@ mount)
     [ "$OK" = 0 ] && try -o ro "$DEV"
 
     if [ "$OK" = 0 ]; then
-        log "挂载 $DEV 失败（$FSTYPE）"
+        log "挂载 $DEV 失败（$FSTYPE）—— 见 dmesg 里紧邻的 mount 报错"
         rmdir "$MNT" 2>/dev/null || true
-        exit 0
+        # 故意非 0：单元进 failed，systemctl --failed 能直接看到，
+        # 否则"插了没反应"永远查无实据
+        exit 1
     fi
 
     mkdir -p "$STATEDIR" 2>/dev/null || true
@@ -1699,6 +1748,113 @@ umount)
 esac
 exit 0
 USB
+# 这一行漏过：脚本写出来了但没给执行位，systemd 执行时直接 203/EXEC，
+# 表现为"单元 failed、U 盘不挂、日志一个字都没有"。别删。
+chmod 0755 "$SH/rk3188-usb-mount.sh"
+
+# 冷插兜底：开机前就插着的盘，不能指望 udev 一定发得出可用的 add 事件。
+# 这里在 multi-user 阶段按 sysfs 现状补扫一遍，已经挂上的由脚本自己跳过。
+cat > "$S/rk3188-usb-scan.service" <<'EOF'
+[Unit]
+Description=开机补发 U 盘 add 事件（冷插兜底）
+After=local-fs.target
+
+[Service]
+Type=oneshot
+# 等 USB 枚举完再补发；枚举本身不慢，但根分区在 eMMC 上会拖几秒
+SyslogIdentifier=rk3188-usb
+ExecStartPre=/bin/sleep 3
+# 只是"补发一次 add 事件"，不自己挂载：
+# 自己挂的话，拔盘时没有对应的 mount@ 实例去执行 ExecStop，挂载点会一直留着。
+# 先 reset-failed：开机那一次如果失败，单元停在 failed，光补发事件不会重试。
+ExecStartPre=-/bin/sh -c 'systemctl reset-failed "rk3188-usb-mount@*" 2>/dev/null || true'
+ExecStart=/bin/sh -c 'udevadm trigger --action=add --subsystem-match=block --sysname-match="sd*"'
+# 补发事件是"请 udev 再说一遍"；这里再显式 start 一次实例，不赌 systemd 对
+# 重复 add 的重新应用逻辑。start 的仍是实例，所以拔盘照常走 ExecStop 卸载。
+ExecStartPost=/bin/sh -c 'for d in /sys/class/block/sd*; do [ -e "$d/partition" ] || continue; systemctl start "rk3188-usb-mount@$(basename "$d").service" 2>/dev/null || true; done'
+TimeoutStartSec=90
+
+[Install]
+WantedBy=multi-user.target
+EOF
+run systemctl enable rk3188-usb-scan.service
+echo "  → 热插走 udev（99-usb-automount.rules），冷插由 rk3188-usb-scan.service 兜底"
+
+echo "===== 19b. 蓝灯：登录界面出现后转常亮 ====="
+# 时序要求：
+#   内核起来 ~1s   → 蓝灯 1Hz 闪（由 DTS 的 linux,default-trigger="timer" 负责，
+#                    不依赖用户态，所以最早那段跑码也能看出来）
+#   login 提示出现 → 蓝灯常亮（这个单元负责）
+#
+# 为什么不用 "multi-user.target" 做触发点：multi-user 在 getty 起来之前就完成了，
+# 那些单元一跑，屏上还没有 login:，灯就先常亮了，比要求早 1~2 秒。
+# 所以这里 After=getty.target + 具体两个 getty，并在脚本里再确认一遍
+# agetty 进程真的在（防止 getty 卡住时灯永远不转）。
+cat > "$SH/rk3188-led-status.sh" <<'LED'
+#!/bin/sh
+# rk3188 蓝灯状态：login 提示出现后由 1Hz 闪烁转常亮
+set -u
+led=""
+find_led() {
+    for d in /sys/class/leds/*blue*; do
+        [ -d "$d" ] || continue
+        led="$d"
+        return 0
+    done
+    return 1
+}
+log() {
+    echo "led-status: $*" > /dev/kmsg 2>/dev/null || true
+    echo "led-status: $*" >&2
+}
+find_led || { log "找不到蓝灯（/sys/class/leds/*blue*）"; exit 0; }
+
+case "${1:-login}" in
+login)
+    # 等 agetty 真的跑起来。getty 起不来（比如串口被占用）时最多等 20 秒，
+    # 等不到也照样转常亮 —— 灯是给人看的，不能因为登录服务异常就一直闪。
+    i=0
+    while [ "$i" -lt 40 ]; do
+        if pgrep -x agetty >/dev/null 2>&1 || pgrep -x getty >/dev/null 2>&1; then
+            break
+        fi
+        i=$((i + 1)); sleep 0.5
+    done
+    # 先摘触发再定亮度：留着 timer 直接写 brightness，下一秒又被触发器改回去
+    echo none > "$led/trigger" 2>/dev/null || true
+    echo 1    > "$led/brightness" 2>/dev/null || true
+    log "登录界面已出现，蓝灯转常亮（$led）"
+    ;;
+blink)
+    # 手动用：rk3188-led-status.sh blink 让灯重新闪起来
+    echo timer > "$led/trigger" 2>/dev/null || true
+    log "蓝灯恢复 1Hz 闪烁"
+    ;;
+esac
+exit 0
+LED
+chmod 0755 "$SH/rk3188-led-status.sh"
+
+cat > "$S/rk3188-led-status.service" <<'EOF'
+[Unit]
+Description=登录界面出现后蓝灯转常亮
+# 等 getty 起来（login 提示已经打出来的位置），而不是 multi-user
+After=getty.target getty@tty1.service serial-getty@ttyS2.service
+Wants=getty@tty1.service
+ConditionPathExists=/sys/class/leds
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+SyslogIdentifier=led-status
+ExecStart=/usr/local/sbin/rk3188-led-status.sh login
+TimeoutStartSec=40
+
+[Install]
+WantedBy=multi-user.target
+EOF
+run systemctl enable rk3188-led-status.service
+echo "  → 开机 1Hz 闪（内核 timer）→ login 出现后常亮"
 
 echo "===== 20. 收尾 ====="
 # /etc/resolv.conf 定稿。前面为了 chroot 里能 apt，它是从构建机拷进来的，里面可能是
@@ -1777,9 +1933,9 @@ fi
 # ---- 版本信息：/etc/rk3188-release（机器可读）+ /etc/issue（登录横幅）----
 # 三处版本必须一致：workflow 的 SYSTEM_VERSION、仓库 VERSION 首行、这里的文件内容。
 # 构建第一步已经核对过前两处，这里把第三个写进去。
-SYSTEM_VERSION="${SYSTEM_VERSION:-kygs-RK3188_V 4.0.0}"
-SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.0.0  →  kygs-RK3188
-SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.0.0  →  4.0.0
+SYSTEM_VERSION="${SYSTEM_VERSION:-kygs-RK3188_V 4.1.0}"
+SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.1.0  →  kygs-RK3188
+SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.1.0  →  4.1.0
 case "${INSTALL_MESA}" in yes|YES|true|1) GPU_ONOFF=on ;; *) GPU_ONOFF=off ;; esac
 case "${CPU_AUTO_FREQ:-false}" in true|on|yes|1) FREQ_ONOFF=on ;; *) FREQ_ONOFF=off ;; esac
 $SUDO tee "$MNT/etc/rk3188-release" >/dev/null <<REL

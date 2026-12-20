@@ -44,7 +44,7 @@
  *  0.351 poweronpin(37)      电源锁存    不建模：37 拉高整机断电
  *  0.370 WATCHDOG_PIN(38)    外部看门狗  不建模：38 拉高重启
  *  0.378 双色灯(红47/蓝12)    gpio-leds   红=上电即亮；蓝=内核 timer 触发（1Hz），
- *                              进 multi-user 由 led-status.sh 切 default-on 常亮
+ *                              屏上出现 login: 后由 rk3188-led-status.service 转常亮
  *  0.537 MDIO                mdio_gpio   GPIO3_D1=MDC / GPIO3_D0=MDIO
  *  0.559 rtc_dect(GPIO0_B5)  hym8563 中断（&i2c1）
  *  0.569 vga_ctl(44) 出低     ms7210 驱动 board_pins_init（低 = 选 HDMI）
@@ -365,11 +365,16 @@
 			label = "adesk:blue:status";
 			gpios = <&gpio0 RK_PB4 GPIO_ACTIVE_HIGH>;
 			/*
-			 * 蓝灯从"上电常亮、11s 起才闪"改成"内核一挂上就 1Hz 闪"。
-			 * 用户要的时序是：跑码 1~2s 蓝灯亮并闪 → 8~9s（就绪）转常亮。
-			 * 内核 gpio-leds 的 linux,default-trigger 在 probe 时就生效（≈1s），
-			 * 而用户态 led-status.sh 在 multi-user（≈8s）才跑，正好接上"转常亮"。
-			 * 这样闪烁段完全不依赖用户态，冷启动门禁那段也不会走样。
+			 * 目标时序（用户明确要求）：
+			 *   上电 ~1s（内核挂上 gpio-leds）→ 蓝灯 1Hz 闪
+			 *   屏上出现 login: 提示符        → 蓝灯转常亮
+			 *
+			 * 闪烁段由这里的 linux,default-trigger 负责，probe 即生效，
+			 * 完全不依赖用户态 —— 串口早期跑码、屏还没亮的那几秒也能看出来。
+			 * "转常亮"交给 rk3188-led-status.service：它 After=getty.target，
+			 * 并且在脚本里再确认 agetty 已经起来，然后 echo none > trigger 、
+			 * echo 1 > brightness。用 multi-user 当触发点会早 1~2 秒
+			 * （multi-user 在 getty 打印提示符之前就完成了）。
 			 */
 			linux,default-trigger = "timer";
 			/*
@@ -377,8 +382,8 @@
 			 * 原厂 0.765s 的 enable_sys_leds 是"两只一起点亮"（红=1、蓝=0，
 			 * 蓝在它那套里是低电平点亮）。我们这版极性按实测改成 ACTIVE_HIGH
 			 * 之后，"on" = 拉高 = 亮，于是开机 1~2 秒内蓝灯也会亮起来，
-			 * 直到 11 秒 led-status 接管改成 1Hz 闪烁 —— 与你描述的
-			 * "短按电源后红灯先亮、1~2 秒后蓝灯也亮、8~9 秒开始闪"完全对上。
+			 * 紧接着 default-trigger 的 timer 接手开始 1Hz 闪 —— 与你描述的
+			 * "短按电源后红灯先亮、1~2 秒后蓝灯也亮、随后开始闪"对上。
 			 */
 			default-state = "on";
 		};

@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================================
-# syscheck.sh  --  kygs-RK3188_V 4.0.0 系统验收脚本
+# syscheck.sh  --  kygs-RK3188_V 4.1.0 系统验收脚本
 #
 # 用途：刷完系统后，在盒子上跑一遍，逐项确认"硬件都在、驱动都绑上了、
 #       用户态都起来了"。只读检查 + 一个 /root 下的临时写测试，不改任何配置。
@@ -61,22 +61,22 @@ MODEL=$(rdn /proc/device-tree/model)
 [ -n "$MODEL" ] && inf "model: $MODEL"
 
 # ---------------------------------------------------------------- 0b. 镜像身份
-sec "0b. image identity (is this really the 4.0.0 rootfs?)"
+sec "0b. image identity (is this really the 4.1.0 rootfs?)"
 CE=$(cat /usr/lib/clock-epoch 2>/dev/null)
 [ -n "$CE" ] && inf "clock-epoch: $CE   (rootfs build reference date)"
 if [ -f /etc/rk3188-release ]; then
     VF=$(sed -n 's/^VERSION_FULL="\(.*\)"$/\1/p' /etc/rk3188-release)
     [ -n "$VF" ] && inf "VERSION_FULL: $VF"
     case "$VF" in
-        "kygs-RK3188_V 4.0.0") ok "system version is kygs-RK3188_V 4.0.0" ;;
+        "kygs-RK3188_V 4.1.0") ok "system version is kygs-RK3188_V 4.1.0" ;;
         "")                    bad "/etc/rk3188-release has no VERSION_FULL" ;;
-        *)                     warn "system version is <$VF>, expected <kygs-RK3188_V 4.0.0>" ;;
+        *)                     warn "system version is <$VF>, expected <kygs-RK3188_V 4.1.0>" ;;
     esac
     BT=$(sed -n 's/^BUILD_TIME="\(.*\)"$/\1/p' /etc/rk3188-release)
     [ -n "$BT" ] && inf "build time (UTC): $BT"
 else
-    bad "/etc/rk3188-release missing - this is not a 4.0.0 image"
-    inf "every 4.0.0 build writes that file; its absence means an older image"
+    bad "/etc/rk3188-release missing - this is not a 4.1.0 image"
+    inf "every 4.1.0 build writes that file; its absence means an older image"
 fi
 MISS=""
 [ -x /usr/local/sbin/rtc-hym8563.sh ]            || MISS="$MISS rtc-hym8563.sh"
@@ -86,10 +86,10 @@ MISS=""
 [ -f /etc/udev/rules.d/99-usb-automount.rules ]  || MISS="$MISS 99-usb-automount.rules"
 [ -x /usr/local/sbin/eth0-recover.sh ]           || MISS="$MISS eth0-recover.sh"
 if [ -z "$MISS" ]; then
-    ok "rootfs carries all six 4.0.0 user-space markers"
+    ok "rootfs carries all six 4.1.0 user-space markers"
 else
-    bad "rootfs is NOT 4.0.0, missing:$MISS"
-    inf "a clean 4.0.0 image must contain every one of those six files"
+    bad "rootfs is NOT 4.1.0, missing:$MISS"
+    inf "a clean 4.1.0 image must contain every one of those six files"
     inf "if only some are missing, the image is older or was patched by hand"
 fi
 
@@ -266,7 +266,7 @@ else
 fi
 if [ -n "$RKD" ]; then
     bad "rk808 RTC registered as $RKD - it steals rtc0 and reports 2013"
-    inf "kernel was built with CONFIG_RTC_DRV_RK808 on; 4.0.0 turns it off"
+    inf "kernel was built with CONFIG_RTC_DRV_RK808 on; 4.1.0 turns it off"
 else
     ok "rk808 internal RTC not registered (as designed)"
 fi
@@ -386,6 +386,25 @@ inf "dmesg dwc2: $(dmesg 2>/dev/null | grep -i dwc2 | tail -3 | tr '\n' '|')"
     || bad "99-usb-automount.rules missing"
 [ -f /etc/systemd/system/rk3188-usb-mount@.service ] && ok "rk3188-usb-mount@.service present" \
     || bad "rk3188-usb-mount@.service missing"
+# 冷插兜底：开机前就插着的盘靠这个一次性扫描，缺了就会出现"热插能挂、冷插不挂"
+if [ -f /etc/systemd/system/rk3188-usb-scan.service ]; then
+    if systemctl is-enabled rk3188-usb-scan.service >/dev/null 2>&1; then
+        ok "rk3188-usb-scan.service enabled (cold-plug fallback)"
+    else
+        bad "rk3188-usb-scan.service present but NOT enabled"
+    fi
+    inf "usb-scan last result: $(systemctl show -p Result --value rk3188-usb-scan.service 2>/dev/null)"
+else
+    bad "rk3188-usb-scan.service missing (plugged-before-boot sticks will not mount)"
+fi
+# 分区规则不能挂 ID_FS_USAGE：冷插时 blkid 还没就绪，条件不命中就整条失效
+RUL=/etc/udev/rules.d/99-usb-automount.rules
+if [ -f "$RUL" ] && grep -q 'KERNEL=="sd\[a-z\]\[0-9\]\*".*ID_FS_USAGE' "$RUL" 2>/dev/null; then
+    bad "usb rule gates on ID_FS_USAGE -> cold-plug will be missed"
+else
+    ok "usb rule does not gate partitions on blkid"
+fi
+inf "udisks-like helper: $(command -v udisksctl >/dev/null 2>&1 && echo present || echo absent)"
 
 if [ -f /etc/rk3188-usb-force-rw ]; then
     inf "/etc/rk3188-usb-force-rw EXISTS -> dirty NTFS volumes get forced rw mount"
@@ -502,6 +521,29 @@ for l in 'adesk:red:power' 'adesk:blue:status'; do
         bad "led $l missing"
     fi
 done
+# 蓝灯终态：login 出现后应该是"常亮"。
+# 判据不看 trigger 的具体字符串（内核在无触发器时可能打 "none" 也可能打 "[none]"），
+# 只看两件确定的事：还挂着会闪的触发器吗？亮度是不是 1？
+BL=/sys/class/leds/adesk:blue:status
+if [ -d "$BL" ]; then
+    BTRG=$(cat "$BL/trigger" 2>/dev/null)
+    BBR=$(cat "$BL/brightness" 2>/dev/null)
+    case "$BTRG" in
+        *"[timer]"*|*"[heartbeat]"*|*"[activity]"*)
+            bad "blue led still blinking: trigger=$(printf '%s' "$BTRG" | tr -d '\n' | cut -c1-50)" ;;
+        *)
+            if [ "$BBR" = "1" ]; then
+                ok "blue led steady on (brightness=1, no blinking trigger)"
+            else
+                bad "blue led brightness=${BBR:-?} (expected 1 = steady on)"
+            fi ;;
+    esac
+fi
+if systemctl is-enabled rk3188-led-status.service >/dev/null 2>&1; then
+    ok "rk3188-led-status.service enabled"
+else
+    bad "rk3188-led-status.service not enabled (blue led would keep blinking)"
+fi
 
 # ---------------------------------------------------------------- 14. 看门狗 / 取证
 sec "14. watchdog / pstore / forensics"
@@ -526,7 +568,7 @@ inf "pstore content: $(ls /sys/fs/pstore 2>/dev/null | tr '\n' ' ')"
 
 # ---------------------------------------------------------------- 15. 服务
 sec "15. systemd services"
-UNITS="systemd-networkd.service ssh.service rk3188-modorder.service rk3188-growfs.service rk3188-dns-sync.timer eth0-recover.timer irq-affinity.service rk3188-audio-restore.service systemd-timesyncd.service"
+UNITS="systemd-networkd.service ssh.service rk3188-modorder.service rk3188-growfs.service rk3188-usb-scan.service rk3188-dns-sync.timer eth0-recover.timer irq-affinity.service rk3188-audio-restore.service systemd-timesyncd.service"
 [ -d /sys/devices/system/cpu/cpu0/cpufreq ] && UNITS="$UNITS cpu-governor.service"
 for u in $UNITS; do
     if systemctl is-enabled --quiet "$u" 2>/dev/null; then EN="enabled"; else EN="disabled"; fi

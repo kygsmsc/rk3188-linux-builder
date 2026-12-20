@@ -1,8 +1,8 @@
-kygs-RK3188_V 4.0.0
+kygs-RK3188_V 4.1.0
 ===================
 
 系统名称 : kygs-RK3188
-版本号   : 4.0.0（正式版）
+版本号   : 4.1.0（正式版）
 发布日期 : 2026-12-20
 适用硬件 : aDesk-STD-200H-s（板号 WI3310A_V20，PCB 丝印 A6E051138A）
            RK3188 四核 Cortex-A9 / 1GB DDR3 / 4GB eMMC
@@ -26,11 +26,11 @@ kygs-RK3188_V 4.0.0
     2) .github/workflows/build.yml 的 SYSTEM_VERSION / SYSTEM_SLUG
     3) 系统内 /etc/rk3188-release 的 VERSION_FULL
 
-  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.0.0（少一个空格，
-  其余完全相同）。固件包名即 kygs-RK3188_V4.0.0-<系统>-<档位>-<策略>.zip。
+  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.1.0（少一个空格，
+  其余完全相同）。固件包名即 kygs-RK3188_V4.1.0-<系统>-<档位>-<策略>.zip。
 
 ------------------------------------------------------------------
-二、4.0.0 包含什么
+二、4.1.0 包含什么
 ------------------------------------------------------------------
 内核与设备树
   · 完整板级设备树，逐节点对齐原厂 Android 3.0.36 的驱动加载顺序
@@ -84,6 +84,73 @@ kygs-RK3188_V 4.0.0
 ------------------------------------------------------------------
 五、变更记录
 ------------------------------------------------------------------
+4.1.0  蓝灯状态改为"login 出现即常亮"（用户要求）。
+
+       · 新行为：上电 ~1s 由内核 timer 触发 1Hz 闪（不依赖用户态）；
+         屏上打出 login: 后转常亮。
+       · 新增 rk3188-led-status.service（After=getty.target + 两个 getty），
+         脚本里再确认 agetty 进程在，然后 trigger=none、brightness=1。
+       · 为什么不用 multi-user.target 当触发点：multi-user 在 getty 打印
+         提示符之前就完成了，拿它做触发会早亮 1~2 秒。
+       · getty 异常起不来时最多等 20 秒，等不到也转常亮 —— 灯是给人看的，
+         不能因为登录服务出问题就一直闪。
+       · 顺带落地一条教训：本单元的脚本从写出来那一刻就带 chmod 0755，
+         并且纳入"所有 /usr/local/sbin/*.sh 必须可执行"的构建期审计。
+       · 验收脚本新增蓝灯终态判定（有闪烁触发器 = FAIL，brightness≠1 = FAIL）。
+
+4.0.3  真正的原因：挂载脚本没有执行位（203/EXEC）。
+
+       · 现场证据：systemctl status 显示
+         status=203/EXEC、Failed at step EXEC spawning
+         /usr/local/sbin/rk3188-usb-mount.sh: Permission denied,
+         手动执行同样报 Permission denied（退出码 126）。
+       · 根因：构建脚本写了这个文件，却漏了 chmod 0755。其余九个脚本
+         都有 chmod，唯独这一个从加入起就没给执行位。
+       · 影响范围：U 盘挂载从引入那天起就一直没真正跑过；热插那次"成功"
+         是手工用 sh 执行脚本的结果，不是服务链跑通的。
+       · 这也解释了 4.0.1 之前的所有现象：udev 规则命中、SYSTEMD_WANTS
+         正常、单元被拉起，然后卡在 exec 上；脚本一行日志都来不及写，
+         所以 dmesg 里空空如也。
+       · 修法：补 chmod 0755。
+       · 防复发：构建期审计新增一条 —— /usr/local/sbin/*.sh 必须全部
+         可执行，缺 x 位直接 FAIL，包出不来（这类问题一次都不该再出现）。
+       · 验收脚本本来就查 -x，所以跑过 syscheck 的镜像会直接红在这一项。
+
+4.0.2  让 U 盘问题"看得见、能重试"（4.0.1 之后的现场反馈）。
+
+       · 现场反馈：设备属性里 SYSTEMD_WANTS=rk3188-usb-mount@sda1.service
+         是有的，但 journalctl -t rk3188-usb 查不到任何东西 —— 说明
+         udev 那一步没问题，问题在"单元跑了没、跑成什么样"看不见。
+       · 日志三处落地：kmsg（dmesg 可见）+ stderr（进 unit journal），
+         单元加 SyslogIdentifier=rk3188-usb，journalctl -t 才真抓得到。
+         之前只写 /dev/kmsg，journald 把它记成 kernel，-t 永远空。
+       · mount 失败从 exit 0 改成 exit 1：单元进 failed，
+         systemctl --failed 一眼看到，不再"插了没反应还查无实据"。
+       · 设备节点不存在时也落一条日志（原来静默 exit 0）。
+       · 冷插兜底服务加强：先 reset-failed（上一次失败会把重试挡掉），
+         补发 udev add 事件之后再显式 systemctl start 一次实例，
+         不赌 systemd 对重复 add 的重新应用逻辑。start 的仍是实例，
+         所以拔盘照常走 ExecStop 卸载，不会留悬空挂载点。
+
+4.0.1  修 U 盘冷插不挂载（4.0.0 的用户反馈）。
+
+       · 现象：U 盘在开机前就插着，系统起来后 /media 下什么都没有；
+         同一颗盘开机后再插（热插）却能自动挂上。
+       · 原因：udev 的分区规则里带了 ENV{ID_FS_USAGE}=="filesystem"。
+         热插时 blkid 已经能读出类型，条件成立；冷插（udev 冷启动扫描）
+         那一刻 blkid 还没就绪，条件不成立，整条规则不命中，于是没有任何
+         事件转给 systemd。
+       · 修法一：分区规则去掉 ID_FS_USAGE 条件，有没有文件系统交给挂载
+         脚本判断（它本来就会等 blkid，也会安全跳过非文件系统）。
+       · 修法二：新增 rk3188-usb-scan.service（oneshot，After=local-fs，
+         先 sleep 3），开机后补发一次 udev add 事件
+         （udevadm trigger --action=add --subsystem-match=block）。
+         它只补发事件、不自己 mount，这样挂载仍走同一条路径，
+         拔盘时 BindsTo/ExecStop 照常卸载，不会留下悬空挂载点。
+       · 顺带：脚本里等 blkid 的窗口从 5 秒放宽到 10 秒（开机阶段 USB
+         枚举 + eMMC 抢 IO，5 秒确实不够）。
+       · 验收脚本与构建期审计都加了对应断言，改了会直接报错。
+
 4.0.0  首个正式版。
 
        相对上一轮内部开发版（v20g）的实际变化：
@@ -105,7 +172,7 @@ kygs-RK3188_V 4.0.0
          删掉 hdmi_stable 这类看不出用途的术语式命名。
        · 去掉为排查服务的残留：/root/probe 日志、诊断用 parameter 变体、
          逐轮开发记录、指向已删文件的注释。
-       · 验收脚本改为按 4.0.0 标志物判定。
+       · 验收脚本改为按 4.1.0 标志物判定。
 
        跟平台
        · 跟进 GitHub Actions 的 Node 20 弃用：actions/checkout v4→v5、
