@@ -1,1 +1,1082 @@
+name: kygs-RK3188
 
+# =============================================================================
+# kygs-RK3188_V 4.0.0  —— aDesk-STD-200H-s（WI3310A_V20）主线 Linux 在线编译
+#   4×Cortex-A9 / 1GB DDR3 / 4GB eMMC / RTL8201F / MS7210 HDMI / ES8316 / Mali-400
+#
+# 一次构建产出（每个发行版各一份）：
+#   boot.img       1080p60 启动镜像（内核 + 板级 dtb，无 ramdisk）
+#   boot-720p.img  720p60 同款
+#   rootfs.img     系统盘（ext4，label=rootfs，首次开机会自动扩到整盘）
+#   dtb-1080p.dtb / dtb-720p.dtb   便于单换设备树或反编译核对
+#
+# 流程：kernel.org 源码 → 3188_defconfig → zImage + dtb → mkbootimg → boot.img
+#       rootfs 基础包 → mkfs → chroot 配置 → modules_install → rootfs.img
+#
+# 四条与网上教程不同、也不能照教程改的地方：
+#   1) root=/dev/mmcblk1p1（不是 mmcblk0p1）。本机 eMMC 挂在 dw-mci 上，
+#      主线枚举成 mmcblk1；写成 mmcblk0p1 会 unknown-block 起不来。
+#   2) 必须显式打开 CONFIG_PARTITION_ADVANCED + CONFIG_CMDLINE_PARTITION。
+#      教程那版 config 用的是老符号 BLK_CMDLINE_PARSER，6.12 改名了，
+#      漏了就没有 blkdevparts 分区表，rootfs 分区不存在。
+#   3) 硬解只能是 =m：VIDEO_HANTRO 依赖 VIDEO_DEV，而本 config 是 MEDIA_SUPPORT=m，
+#      写 =y 会被 olddefconfig 降回 m；模块由 rootfs 里的 modorder 开机加载。
+#   4) boot.img 不带 ramdisk（ramdisk_size=0），cmdline 全部由 parameter.txt 给。
+#
+# 页面上能改的 17 项见 workflow_dispatch.inputs，每一项都在下面写了"改了会怎样"。
+# =============================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      # ---------------- 出什么系统 ----------------
+      system_type:
+        description: "要出哪个系统（both=Ubuntu 和 Debian 各出一个包）"
+        type: choice
+        default: "both"
+        options: ["both", "ubuntu", "debian"]
+      ubuntu_version:
+        description: "Ubuntu 版本（22.04.5 / 24.04.5；只写 22.04 取该系列最新）"
+        type: string
+        default: "22.04.5"
+      debian_version:
+        description: "Debian 大版本（12=bookworm / 13=trixie）"
+        type: choice
+        default: "12"
+        options: ["12", "13"]
+      debian_image_date:
+        description: "Debian 基础镜像日期（留空=取最新；也可填 20261217_05:34 固定）"
+        type: string
+        default: ""
+      # ---------------- 内核与账号 ----------------
+      kernel_version:
+        description: "内核版本（kernel.org 正式版号，如 6.12.117）"
+        type: string
+        default: "6.12.117"
+      root_password:
+        description: "root 密码（串口与 SSH 登录用；4~32 位，不能含冒号/空格）"
+        type: string
+        default: "root123"
+      mac_address:
+        description: "网口 MAC 地址（写进设备树，形如 02:ad:3e:31:88:01）"
+        type: string
+        default: "02:ad:3e:31:88:01"
+      rootfs_size:
+        description: "系统盘大小（1G/2G/1536M；装太满构建会报错并提示调大）"
+        type: string
+        default: "1G"
+      # ---------------- 软件源 ----------------
+      ubuntu_source:
+        description: "Ubuntu 软件源（armhf 必须用 ports 类源）"
+        type: string
+        default: "http://repo.huaweicloud.com/ubuntu-ports"
+      ubuntu_source_backup:
+        description: "Ubuntu 备用源（主源连不上时自动换它）"
+        type: string
+        default: "http://ports.ubuntu.com/ubuntu-ports"
+      debian_source:
+        description: "Debian 软件源（debian-security 由它自动派生）"
+        type: string
+        default: "https://mirrors.aliyun.com/debian"
+      # ---------------- 硬件开关 ----------------
+      gpu:
+        description: "GPU 图形加速（Mali-400）：勾选=开；不勾=驱动与设备树一起关"
+        type: boolean
+        default: true
+      video_decode:
+        description: "视频硬解（H.264）：勾选=开；不勾=驱动与 /dev/video* 一起没有"
+        type: boolean
+        default: true
+      cpu_auto_freq:
+        description: "CPU 自动调频：勾选=按负载升降频；不勾=固定频率（更稳，推荐不勾）"
+        type: boolean
+        default: false
+      cpu_max_speed:
+        description: "CPU 最高频率（full=不限制）；只在自动调频勾选时生效"
+        type: choice
+        default: "full"
+        options: ["full", "1608", "1416", "1200", "1008"]
+      cpu_mode:
+        description: "CPU 运行策略（性能优先/按需/省电优先）；只在自动调频勾选时生效"
+        type: choice
+        default: "performance"
+        options: ["performance", "ondemand", "powersave"]
+      hdmi_compat:
+        description: "HDMI 显示兼容补丁（老显示器/长线更稳，建议保持勾选）"
+        type: boolean
+        default: true
+
+# 发布到 Releases 要写权限，默认 token 只给读
+permissions:
+  contents: write
+
+env:
+  ARCH: arm
+  CROSS_COMPILE: arm-linux-gnueabihf-
+  BOARD_DTS: rk3188-adesk-std-200h-s.dts
+  BOARD_DTB: rk3188-adesk-std-200h-s.dtb
+  KERNEL_VER: ${{ inputs.kernel_version }}
+
+  # 系统版本：这三处必须一致 —— 本文件的 SYSTEM_VERSION、仓库里的 VERSION 首行、
+  # 打进系统的 /etc/rk3188-release。改版本只改这两行 + VERSION，构建第一步会核对。
+  # 文件名里不能带空格，所以另有 SYSTEM_SLUG（少一个空格，其它完全相同）。
+  SYSTEM_VERSION: "kygs-RK3188_V 4.0.0"
+  SYSTEM_SLUG: "kygs-RK3188_V4.0.0"
+
+jobs:
+  # ---------------------------------------------------------------- 构建矩阵
+  meta:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - name: 生成构建矩阵
+        id: gen
+        env:
+          SYSTEM_TYPE: ${{ inputs.system_type }}
+          UBV: ${{ inputs.ubuntu_version }}
+          DBV: ${{ inputs.debian_version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          distros = os.environ["SYSTEM_TYPE"].strip()
+          ubv     = os.environ["UBV"].strip()
+          dbv     = os.environ["DBV"].strip()
+
+          # 内核版本号格式：主.次[.补丁]
+          kv = os.environ.get("KERNEL_VER", "").strip()
+          if not re.fullmatch(r"[0-9]+\.[0-9]+(\.[0-9]+)?", kv):
+              sys.exit("❌ kernel_version 格式不对：%r（要 6.12.117 这种）" % kv)
+
+          if distros not in ("both", "ubuntu", "debian"):
+              sys.exit("❌ system_type=%r 不认识（both / ubuntu / debian）" % distros)
+
+          entries = []
+          # 只校验本次真正要出的那个发行版，选 debian 时不因为 ubuntu_version 填错而失败
+          if distros in ("both", "ubuntu"):
+              if not re.fullmatch(r"[0-9]+\.[0-9]+(\.[0-9]+)?", ubv):
+                  sys.exit("❌ ubuntu_version 格式不对：%r（要 22.04 或 22.04.5）" % ubv)
+              majmin = ".".join(ubv.split(".")[:2])
+              codename = {"22.04": "jammy", "24.04": "noble"}.get(majmin)
+              if not codename:
+                  sys.exit("❌ 不支持的 Ubuntu 版本 %s（本树只认 22.04 / 24.04）" % ubv)
+              entries.append({
+                  "distro": "ubuntu",
+                  "version": ubv,
+                  "codename": codename,
+                  "tag": "ubuntu-%s" % ubv,
+              })
+          if distros in ("both", "debian"):
+              # 页面填的是大版本号（12/13），这里翻成 Debian 自己的代号
+              suite = {"12": "bookworm", "13": "trixie"}.get(dbv)
+              if not suite:
+                  sys.exit("❌ debian_version=%r 不认识（只有 12 / 13）" % dbv)
+              entries.append({
+                  "distro": "debian",
+                  "version": suite,
+                  "codename": suite,
+                  "tag": "debian-%s" % dbv,
+              })
+          if not entries:
+              sys.exit("❌ system_type=%r 不认识（both / ubuntu / debian）" % distros)
+
+          matrix = {"include": entries}
+          js = json.dumps(matrix, ensure_ascii=False)
+          print("本次要出的发行版：")
+          for e in entries:
+              print("  %-8s %-10s codename=%s tag=%s"
+                    % (e["distro"], e["version"], e["codename"], e["tag"]))
+          print(js)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("matrix=%s\n" % js)
+          PY
+
+  # ---------------------------------------------------------------- 主构建
+  build:
+    needs: meta
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.meta.outputs.matrix) }}
+
+    steps:
+      # 先 checkout：下面"校验输入"第一件事就是读 VERSION 核对版本号
+      - name: 取源码
+        uses: actions/checkout@v5
+
+      - name: 校验输入
+        run: |
+          set -euo pipefail
+          echo "system ver  = $SYSTEM_VERSION"
+          echo "kernel_version = $KERNEL_VER"
+          echo "distro      = ${{ matrix.distro }} ${{ matrix.version }} (codename=${{ matrix.codename }})"
+          echo "ubuntu src  = ${{ inputs.ubuntu_source }}"
+          echo "debian src  = ${{ inputs.debian_source }}"
+
+          # 版本三处必须一致：本文件 env / 仓库 VERSION 首行 / 打进系统的标记文件
+          VFILE="$(head -1 VERSION)"
+          if [ "$VFILE" != "$SYSTEM_VERSION" ]; then
+            echo "❌ 版本不一致：VERSION 首行=<$VFILE>  workflow env=<$SYSTEM_VERSION>"; exit 1
+          fi
+          if [ "$(printf '%s' "$SYSTEM_VERSION" | tr -d ' ')" != "$SYSTEM_SLUG" ]; then
+            echo "❌ SYSTEM_SLUG 与 SYSTEM_VERSION 对不上：<$SYSTEM_SLUG>"; exit 1
+          fi
+          echo "版本核对通过：$SYSTEM_VERSION（文件名用 $SYSTEM_SLUG）"
+
+          # 联动：自动调频关掉以后，最高频率与运行策略都不会生效，这里先说清楚
+          if [ "${{ inputs.cpu_auto_freq }}" != "true" ]; then
+            echo "提示：CPU 自动调频=关 → 频率由 loader 固定，cpu_max_speed / cpu_mode 本次不生效"
+          fi
+
+          # 内核号必须是 kernel.org 的正式版形态，否则后面拼 URL 必 404
+          echo "$KERNEL_VER" | grep -qE "^[0-9]+\.[0-9]+(\.[0-9]+)?$" \
+            || { echo "❌ kernel_version 不是合法版本号：<$KERNEL_VER>"; exit 1; }
+          # 主版本 → kernel.org 的下载目录（6.12.117 在 v6.x，5.15.x 在 v5.x）
+          SERIES="v$(echo "$KERNEL_VER" | cut -d. -f1).x"
+          echo "kernel src  = https://cdn.kernel.org/pub/linux/kernel/${SERIES}/linux-${KERNEL_VER}.tar.xz"
+
+          # root 密码：chpasswd 走 "user:pass" 格式，密码里带冒号会被截断；空格在 SSH 上也容易出事
+          echo "${{ inputs.root_password }}" | grep -qE '^[^:[:space:]]{4,32}$' \
+            || { echo "❌ root_password 不合规：要 4~32 位，且不能含冒号与空格"; exit 1; }
+
+          # rootfs 大小：数字 + G/M。小于 512M 装不下，超过 8G 的 eMMC 也放不进
+          SZ="${{ inputs.rootfs_size }}"
+          echo "$SZ" | grep -qE '^[0-9]+[MG]$' \
+            || { echo "❌ rootfs_size 要写成 1G / 2G / 1536M 这种：<$SZ>"; exit 1; }
+          case "$SZ" in
+            *G) MB=$(( ${SZ%G} * 1024 )) ;;
+            *M) MB=${SZ%M} ;;
+          esac
+          if [ "$MB" -lt 512 ]; then
+            echo "❌ rootfs_size=${SZ} 太小（${MB}MB），至少 512M，建议 1G 起"; exit 1
+          fi
+          if [ "$MB" -gt 8192 ]; then
+            echo "❌ rootfs_size=${SZ} 超过 8G，本机 eMMC 只有 4G，装不下"; exit 1
+          fi
+          echo "rootfs size = ${SZ}（${MB}MB）"
+
+          # MAC：六组两位十六进制（更细的合法性检查在写 DTS 那一步的 python 里）
+          echo "${{ inputs.mac_address }}" | grep -qiE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' \
+            || { echo "❌ mac_address 格式不对：<${{ inputs.mac_address }}>（示例 02:ad:3e:31:88:01）"; exit 1; }
+          echo "eth0 mac    = ${{ inputs.mac_address }}"
+
+          # 只校验本 job 真要用的那个源
+          if [ "${{ matrix.distro }}" = "ubuntu" ]; then
+            [ -n "${{ inputs.ubuntu_source }}" ] || { echo "❌ ubuntu_source 是空的"; exit 1; }
+            [ -n "${{ inputs.ubuntu_source_backup }}" ] || { echo "❌ ubuntu_source_backup 是空的"; exit 1; }
+          else
+            [ -n "${{ inputs.debian_source }}" ] || { echo "❌ debian_source 是空的"; exit 1; }
+          fi
+
+          # Debian 快照：留空 = 自动取镜像源上最新日期；也可填 YYYYMMDD_HH:MM 钉死
+          if [ "${{ matrix.distro }}" = "debian" ]; then
+            SNAP="${{ inputs.debian_image_date }}"
+            if [ -z "$SNAP" ]; then
+              SNAP="latest"
+              echo "debian_image_date 留空 → 自动取最新快照"
+            fi
+            if ! echo "$SNAP" | grep -qE "^[0-9]{8}_[0-9]{2}:[0-9]{2}$"; then
+              [ "$SNAP" = "latest" ] || {
+                echo "❌ debian_image_date 格式不对：<$SNAP>（要 20261217_05:34，或留空/latest 取最新）"; exit 1;
+              }
+            fi
+            echo "snapshot    = $SNAP"
+          fi
+
+      - name: 记录本次开关
+        env:
+          PW_IN: ${{ inputs.root_password }}
+        run: |
+          # 密码不进公开日志：只打位数，完整值在包里的 构建说明.txt
+          PW_LEN=${#PW_IN}
+          # 自动调频关掉时，最高频率与运行策略都不会生效，日志里直接标出来，免得看包的人误会
+          if [ "${{ inputs.cpu_auto_freq }}" = "true" ]; then CPU_NOTE=""; else CPU_NOTE="（调频已关，不生效）"; fi
+          cat <<EOF
+          ===== 本次构建开关 =====
+          系统版本     = $SYSTEM_VERSION
+          distro       = ${{ matrix.distro }} ${{ matrix.version }} (codename=${{ matrix.codename }})
+          kernel       = $KERNEL_VER
+          root 密码    = ****（${PW_LEN} 位，完整值见包内 构建说明.txt）
+          eth0 MAC     = ${{ inputs.mac_address }}（写进设备树 local-mac-address）
+          rootfs 大小  = ${{ inputs.rootfs_size }}
+          ubuntu 源    = ${{ inputs.ubuntu_source }}
+          ubuntu 备用  = ${{ inputs.ubuntu_source_backup }}
+          debian 源    = ${{ inputs.debian_source }}
+          debian 镜像日 = ${{ inputs.debian_image_date || '自动(取最新)' }}
+          GPU 加速     = ${{ inputs.gpu }}
+          视频硬解     = ${{ inputs.video_decode }}
+          HDMI 兼容补丁 = ${{ inputs.hdmi_compat }}
+          CPU 自动调频 = ${{ inputs.cpu_auto_freq }}
+          CPU 最高频率 = ${{ inputs.cpu_max_speed }}${CPU_NOTE}
+          CPU 运行策略 = ${{ inputs.cpu_mode }}${CPU_NOTE}
+          ========================
+          EOF
+
+      - name: 装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential flex bison libssl-dev libncurses-dev bc kmod \
+            rsync wget xz-utils git python3 device-tree-compiler e2fsprogs \
+            gcc-arm-linux-gnueabihf
+          ${CROSS_COMPILE}gcc --version | head -1
+
+      - name: 校验 cmdline 两处一致（parameter.txt / DTS）
+        run: |
+          set -euo pipefail
+          # 同一个命令行摆在两个地方：flash/parameter.txt 的 CMDLINE，和板级 DTS 的
+          # /chosen/bootargs。到底哪一处生效取决于 loader 版本，只改一处等于赌运气，
+          # 所以这里逐字比对，不一致直接不出包（10 秒内失败，不用等内核编完）。
+          A=$(sed -n 's/^CMDLINE:\(.*\)$/\1/p' flash/parameter.txt | head -1 | sed 's/[[:space:]]*$//')
+          B=$(grep -o 'bootargs = "[^"]*"' kernel/dts/rk3188-adesk-std-200h-s.dts \
+                | sed 's/^bootargs = "//; s/"$//')
+          if [ -z "$A" ] || [ -z "$B" ]; then
+            echo "❌ 没抽到 cmdline（A='${A:0:20}...' B='${B:0:20}...'）"; exit 1
+          fi
+          if [ "$A" != "$B" ]; then
+            echo "❌ 两处 cmdline 不一致："
+            diff <(printf '%s\n' "$A" | tr ' ' '\n') <(printf '%s\n' "$B" | tr ' ' '\n') || true
+            exit 1
+          fi
+          if printf '%s' "$A" | grep -q 'keep_bootcon'; then
+            echo "❌ cmdline 里还留着 keep_bootcon（早期控制台与 ttyS2 会双写，串口掉字）"; exit 1
+          fi
+          if printf '%s' "$A" | grep -q 'loglevel='; then
+            echo "❌ cmdline 里又出现 loglevel=（v20 就是因为它把启动日志全压掉，看起来像卡死）"; exit 1
+          fi
+          echo "✅ cmdline 一致，${#A} 字节（mkbootimg cmdline 上限 512）"
+
+      - name: 校验源 DTS 与 defconfig 的形态（开关要靠它才生效）
+        run: |
+          set -euo pipefail
+          DTS=kernel/dts/rk3188-adesk-std-200h-s.dts
+          DEF=kernel/configs/3188_defconfig
+          fail=0
+          say() { echo "❌ $*"; fail=1; }
+          ok()  { echo "✅ $*"; }
+
+          # 注释里也写着这些词（"构建期追加 &gpu { status = disabled }"），
+          # 所以先去掉 /* */ 与 // 注释，只看真正的属性行，避免误判。
+          python3 - "$DTS" > /tmp/dts.clean <<'PY'
+          import re, sys
+          s = open(sys.argv[1], encoding='utf-8').read()
+          s = re.sub(r'/\*.*?\*/', '', s, flags=re.S)
+          s = re.sub(r'//[^\n]*', '', s)
+          print(s)
+          PY
+
+          # 1) 源 DTS 必须是"cpufreq 可用"的形态：四个核都绑 vdd_cpu。
+          #    关调频是构建期追加的事，不能写死在源文件里，否则 自动调频勾了也没用。
+          n=$(grep -c 'cpu-supply = <&vdd_cpu>' /tmp/dts.clean || true)
+          if [ "$n" != "4" ]; then say "源 DTS 里 cpu-supply = <&vdd_cpu> 出现 ${n} 次，应为 4（自动调频勾上时要能调频）"; else ok "四个核都绑着 vdd_cpu"; fi
+          n=$(grep -c '/delete-property/ operating-points-v2' /tmp/dts.clean || true)
+          if [ "$n" != "0" ]; then say "源 DTS 里已经有 ${n} 处删 OPP（应留给构建期追加，否则 自动调频开关失效）"; else ok "源 DTS 未删 OPP（开关留给构建期）"; fi
+
+          # 2) eMMC：必须 no-sd / no-sdio，且不许再持有 vmmc
+          grep -q '^[[:space:]]*no-sd;'  /tmp/dts.clean && grep -q '^[[:space:]]*no-sdio;' /tmp/dts.clean \
+            && ok "eMMC no-sd / no-sdio 在位" || say "eMMC 缺 no-sd 或 no-sdio"
+          if awk '/^&emmc \{/,/^\};/' /tmp/dts.clean | grep -q '^[[:space:]]*vmmc-supply'; then say "&emmc 里还有 vmmc-supply（dw_mmc 会去碰 PMIC）"; else ok "eMMC 不持有 vmmc"; fi
+
+          # 3) &gpu / &vpu 在源 DTS 里必须是 okay —— 开关在构建期追加，
+          #    源文件写死 disabled 就等于把 GPU/视频硬解勾选框废掉了。
+          awk '/^&gpu \{/,/^\};/' /tmp/dts.clean | grep -q 'status = "okay"' && ok "&gpu 默认 okay（勾选框可关）" || say "&gpu 在源 DTS 里不是 okay，GPU 勾选框会失效"
+          awk '/^&vpu \{/,/^\};/' /tmp/dts.clean | grep -q 'status = "okay"' && ok "&vpu 默认 okay（勾选框可关）" || say "&vpu 在源 DTS 里不是 okay，视频硬解勾选框会失效"
+
+          # 4) 构建期追加开关的代码必须在（否则勾选框只是改 config，节点不动）
+          W=.github/workflows/build.yml
+          grep -qF '&gpu { status = "disabled"; };' "$W" \
+            && ok "GPU 不勾时会在构建期把 &gpu 关掉" || say "构建期缺 GPU 的设备树处理"
+          grep -qF '&vpu { status = "disabled"; };' "$W" \
+            && ok "视频硬解不勾时会在构建期把 &vpu 关掉" || say "构建期缺视频硬解的设备树处理"
+          grep -qF '&cpu0 { /delete-property/ operating-points-v2; };' "$W" \
+            && ok "自动调频不勾时会在构建期删 OPP" || say "构建期缺 自动调频的处理"
+
+          # 5) ramoops 节点必须在；cmdline 必须**没有** oops=panic 和 loglevel=
+          #    实机结论：带 loglevel=4 的 parameter 刷上去"起不来"，把 loglevel=4 去掉、
+          #    其余不动，就能正常启动。loglevel 只控"往控制台打"，物理上不可能让机器停在
+          #    0.55 秒；真实情况是它把 0.554 秒之后的全部启动日志压掉了，屏幕上没有任何
+          #    东西可画 → 人看着就是"卡死"。所以这一项永久撤掉，启动日志全量可见。
+          grep -q 'compatible = "ramoops"' /tmp/dts.clean && ok "ramoops 节点在位" || say "DTS 里没有 ramoops 节点（pstore 后端没接线）"
+          A=$(sed -n 's/^CMDLINE:\(.*\)$/\1/p' flash/parameter.txt | head -1)
+          if printf '%s' "$A" | grep -q 'oops=panic'; then say "cmdline 里又有 oops=panic 了（上一版就是它导致起不来）"; else ok "cmdline 无 oops=panic"; fi
+          if printf '%s' "$A" | grep -q 'loglevel='; then say "cmdline 里又混进 loglevel= 了"; else ok "cmdline 无 loglevel（启动日志全量可见）"; fi
+
+          # 6) 取证相关的取舍：留"能救命"的，去掉"只喊不救"的
+          #    ramoops/pstore：占 1MB 内存，是唯一能拿到 panic 前画面和后一次启动依据的东西
+          #    watchdog：硬挂后唯一能自己复位的手段（由用户态 systemd 喂）
+          #    hung_task / softlockup：只打印告警、不会自动恢复；慢 IO 或 U 盘坏块时
+          #      还会误报刷屏，与"稳定运行"无关，已明确关闭
+          for k in CONFIG_STACKTRACE CONFIG_PSTORE CONFIG_PSTORE_RAM CONFIG_PSTORE_CONSOLE; do
+            grep -qx "${k}=y" "$DEF" && ok "$k=y" || say "$k 未打开"
+          done
+          grep -qx 'CONFIG_PANIC_TIMEOUT=10' "$DEF" && ok "PANIC_TIMEOUT=10" || say "CONFIG_PANIC_TIMEOUT 不是 10"
+          for k in CONFIG_DETECT_HUNG_TASK CONFIG_SOFTLOCKUP_DETECTOR; do
+            grep -qx "# ${k} is not set" "$DEF" && ok "$k 已关" || say "$k 应写成 not set"
+          done
+
+          [ "$fail" = "0" ] && echo "✅ 源 DTS / defconfig 形态校验通过" || exit 1
+
+      - name: 下载内核
+        run: |
+          set -euo pipefail
+          SERIES="v$(echo "$KERNEL_VER" | cut -d. -f1).x"
+          for i in 1 2 3; do
+            echo "第 ${i} 次下载 linux-${KERNEL_VER}.tar.xz（目录 ${SERIES}）"
+            if wget -q --timeout=60 --tries=3 \
+                 "https://cdn.kernel.org/pub/linux/kernel/${SERIES}/linux-${KERNEL_VER}.tar.xz"; then
+              break
+            fi
+            sleep 10
+          done
+          test -s "linux-${KERNEL_VER}.tar.xz" || {
+            echo "❌ 内核源码下载失败：linux-${KERNEL_VER}（先确认 ${SERIES} 里有这个版本）"
+            exit 1
+          }
+          tar -xf "linux-${KERNEL_VER}.tar.xz"
+          test -d "linux-${KERNEL_VER}" || { echo "❌ 解压失败"; exit 1; }
+          echo "✅ 内核源码就绪：$(du -sh linux-${KERNEL_VER} | cut -f1)"
+
+      - name: 打补丁（板级驱动）
+        run: |
+          set -euo pipefail
+          cd "linux-${KERNEL_VER}"
+          # 0001 是板级驱动主体（RTL8201F / ARC EMAC / RK8xx MFD / 电源键 / 音频 /
+          # ms7210 HDMI），四段原本分开，合成一个纯 diff 文件按序应用，少三个文件少三处出错点。
+          # 顺序固定：0001 板级主体 → 0002 ms7210 判稳（开关）→ 0003 EMAC 接收路径 → 0004 心跳降噪（跟 0002 走）
+          PATCHES=(../kernel/patches/0001-rk3188-board.patch)
+          if [ "${{ inputs.hdmi_compat }}" = "true" ]; then
+            PATCHES+=(../kernel/patches/0002-hdmi-tx-stability.patch)
+            echo "hdmi_compat=true → 追加 0002（ms7210 四轮重试 + CTS 判稳）"
+          else
+            echo "hdmi_compat=false → 跳过 0002（保留 ms7210 基本驱动，去掉重试/判稳）"
+          fi
+          PATCHES+=(../kernel/patches/0003-emac-rx-fix.patch)
+          if [ "${{ inputs.hdmi_compat }}" = "true" ]; then
+            PATCHES+=(../kernel/patches/0004-ms7210-quiet-heartbeat.patch)
+            echo "hdmi_compat=true → 追加 0004（心跳 dev_err 降为 dev_dbg）"
+          else
+            echo "hdmi_compat=false → 跳过 0004（基本驱动里没有心跳打印）"
+          fi
+          for p in "${PATCHES[@]}"; do
+            echo "----- 打 $(basename "$p") -----"
+            patch -p1 --forward --no-backup-if-mismatch < "$p"
+          done
+          grep -q "ms7210_hdmi_probe" drivers/video/ms7210/ms7210.c \
+            || { echo "❌ ms7210 驱动没落地"; exit 1; }
+          grep -q "adesk-pwrkey.o" drivers/input/misc/Makefile \
+            || { echo "❌ 电源键驱动没登记"; exit 1; }
+
+          # ---- v19 断言：这三处是死机/串口/刷屏的根因修复，缺一处宁可不出包 ----
+          grep -qE 'define RX_BD_NUM[[:space:]]+192' drivers/net/ethernet/arc/emac.h \
+            || { echo "❌ EMAC 接收环没扩到 192（128 太小，突发就溢出）"; exit 1; }
+          grep -q "oversized frame" drivers/net/ethernet/arc/emac_main.c \
+            || { echo "❌ EMAC 接收长度校验没落地（BD 坏长度会越界写）"; exit 1; }
+          test "$(grep -c 'arc_reg_set(priv, R_RX_RING' drivers/net/ethernet/arc/emac_main.c)" -ge 2 \
+            || { echo "❌ EMAC 重启后没重写描述符基址（软/硬游标会错位）"; exit 1; }
+          if [ "${{ inputs.hdmi_compat }}" = "true" ]; then
+            grep -q 'dev_dbg(dev, "ms7210: watch' drivers/video/ms7210/ms7210.c \
+              || { echo "❌ 心跳没降到 dev_dbg"; exit 1; }
+            if grep -q 'dev_err(dev, "ms7210: watch' drivers/video/ms7210/ms7210.c; then
+              echo "❌ 心跳还在用 dev_err(KERN_ERR=3)，loglevel 压不住，login 后必刷屏"; exit 1
+            fi
+          fi
+          echo "✅ 补丁全部就位"
+
+      - name: 生成 .config（教程流程 + 开关）
+        run: |
+          set -euo pipefail
+          cd "linux-${KERNEL_VER}"
+          cp ../kernel/configs/3188_defconfig arch/arm/configs/3188_defconfig
+          make ARCH="${ARCH}" 3188_defconfig
+
+          # 教程那版 config-5.10.27-rk3188 直接搬过来，olddefconfig 会丢掉新内核里
+          # 不存在的符号并补新符号默认值。下面这些是"丢了就开不了机"的，必须显式点开。
+          ENABLE=(
+            CONFIG_OF_EARLY_FLATTREE CONFIG_DEVTMPFS CONFIG_BLK_DEV_INITRD
+            CONFIG_ARM_APPENDED_DTB CONFIG_ARM_ATAG_DTB_COMPAT
+            CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER
+            CONFIG_SERIAL_EARLYCON
+            CONFIG_PARTITION_ADVANCED CONFIG_CMDLINE_PARTITION
+            CONFIG_MMC_DW CONFIG_MMC_DW_ROCKCHIP
+            CONFIG_EXT4_FS CONFIG_EXT4_FS_POSIX_ACL
+            CONFIG_DW_WATCHDOG CONFIG_WATCHDOG_SYSFS
+            CONFIG_MFD_RK8XX_I2C CONFIG_REGULATOR_RK808
+            CONFIG_DRM_ROCKCHIP CONFIG_DRM_PANEL_SIMPLE
+            CONFIG_SND_SOC_ES8316 CONFIG_SND_SIMPLE_CARD
+            CONFIG_RTC_DRV_HYM8563
+            CONFIG_NTFS3_FS CONFIG_NTFS3_LZX_XPRESS
+            CONFIG_NLS_UTF8 CONFIG_NLS_CODEPAGE_437
+            CONFIG_KEYBOARD_GPIO CONFIG_LEDS_GPIO
+            CONFIG_MDIO_GPIO CONFIG_I2C_GPIO CONFIG_ROCKCHIP_IODOMAIN
+            CONFIG_REALTEK_PHY
+            CONFIG_CPU_FREQ CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE
+            CONFIG_CPU_FREQ_GOV_PERFORMANCE CONFIG_CPU_FREQ_GOV_POWERSAVE
+            CONFIG_CPU_FREQ_GOV_ONDEMAND CONFIG_CPU_FREQ_GOV_SCHEDUTIL
+          )
+          for sym in "${ENABLE[@]}"; do
+            scripts/config --enable "$sym" || true
+          done
+          scripts/config --disable CONFIG_ARM_ATAG_DTB_COMPAT_CMDLINE_EXTEND || true
+          # 三颗本板用不上的东西，显式关掉（defconfig 里也已是 not set，这里防后人手滑打开）：
+          #   RK808 内建 RTC —— PMIC 里那颗 RTC 没接纽扣电池，掉电归零，会抢 rtc0 给系统塞 2013 年；
+          #   Marvell / SMSC PHY —— 本板唯一 PHY 是 RTL8201F，走 REALTEK_PHY，这两个编了也不绑设备。
+          scripts/config --disable CONFIG_RTC_DRV_RK808 || true
+          scripts/config --disable CONFIG_MARVELL_PHY || true
+          scripts/config --disable CONFIG_SMSC_PHY || true
+          scripts/config --set-str CONFIG_LOCALVERSION "-rk3188"
+          # 文件名编码：ntfs3 的 load_nls_default() 读的是 CONFIG_NLS_DEFAULT，
+          # 默认只有 iso8859-1，那样 U 盘上中文名会是乱码；FAT 的默认 iocharset 同理。
+          # 这两条配合 ENABLE 里的 CONFIG_NLS_UTF8=y 才完整。
+          scripts/config --set-str CONFIG_NLS_DEFAULT "utf8"
+          scripts/config --set-str CONFIG_FAT_DEFAULT_IOCHARSET "utf8"
+
+          # ---- 开关 GPU ----
+          if [ "${{ inputs.gpu }}" = "true" ]; then
+            scripts/config --enable CONFIG_DRM_LIMA
+          else
+            scripts/config --disable CONFIG_DRM_LIMA
+          fi
+
+          # ---- 开关 视频硬解 ----
+          # VIDEO_HANTRO depends on VIDEO_DEV，而本 config 是 MEDIA_SUPPORT=m / VIDEO_DEV=m，
+          # 所以 HANTRO 的合法上限是 m（写 y 会被 olddefconfig 降回 m）。
+          # ROCKCHIP 那个 bool 在父项为 m 时仍是 y，含义是"该片段编进 hantro-vpu.ko"。
+          if [ "${{ inputs.video_decode }}" = "true" ]; then
+            scripts/config --module CONFIG_VIDEO_HANTRO
+            scripts/config --enable CONFIG_VIDEO_HANTRO_ROCKCHIP
+          else
+            scripts/config --disable CONFIG_VIDEO_HANTRO
+            scripts/config --disable CONFIG_VIDEO_HANTRO_ROCKCHIP
+          fi
+
+          make ARCH="${ARCH}" olddefconfig
+
+          echo "===== 关键符号存活检查 ====="
+          fail=0
+          # 注意：6.12 没有 CONFIG_OF_PARTITION 这个符号（blkdevparts 由 CMDLINE_PARTITION 解析），
+          # 早期版本曾把它写进断言，CI 会直接判死。
+          for sym in CONFIG_PARTITION_ADVANCED CONFIG_CMDLINE_PARTITION \
+                     CONFIG_MMC_DW_ROCKCHIP CONFIG_EXT4_FS CONFIG_DW_WATCHDOG \
+                     CONFIG_WATCHDOG_SYSFS CONFIG_NTFS3_FS \
+                     CONFIG_MFD_RK8XX_I2C CONFIG_REGULATOR_RK808 CONFIG_DRM_ROCKCHIP; do
+            if ! grep -q "^${sym}=y" .config; then
+              echo "❌ ${sym} 没进 .config"
+              fail=1
+            fi
+          done
+          # RK808 内建 RTC 必须不存在：它在 i2c1 上先 probe，会抢走 rtc0，
+          # 而 CONFIG_RTC_HCTOSYS_DEVICE="rtc0" —— 开机就会被塞一个 2013 年。
+          # 本板真正带电池的是 AT8563S（hym8563），必须由它当 rtc0。
+          if grep -qE '^CONFIG_RTC_DRV_RK808=' .config; then
+            echo "❌ CONFIG_RTC_DRV_RK808 又被打开了（它会抢 rtc0，让系统时间是 2013 年）"
+            fail=1
+          fi
+          grep -q '^# CONFIG_RTC_DRV_RK808 is not set' .config || {
+            echo "❌ .config 里没有 'CONFIG_RTC_DRV_RK808 is not set' 这一行（状态不明）"; fail=1; }
+          # 文件名编码三件套，缺一个中文名就乱码（ntfs3 会直接挂不上）
+          for sym in CONFIG_NLS_UTF8; do
+            grep -qE "^${sym}=[ym]" .config || { echo "❌ ${sym} 缺失，U 盘中文名会乱码"; fail=1; }
+          done
+          grep -q '^CONFIG_NLS_DEFAULT="utf8"' .config \
+            || { echo "❌ CONFIG_NLS_DEFAULT 不是 utf8（ntfs3 的 load_nls_default 读它）"; fail=1; }
+          grep -q '^CONFIG_FAT_DEFAULT_IOCHARSET="utf8"' .config \
+            || { echo "❌ CONFIG_FAT_DEFAULT_IOCHARSET 不是 utf8（vfat 中文名会乱码）"; fail=1; }
+          # 抢占模型必须是完全抢占。PREEMPT_VOLUNTARY 下驱动里的长循环
+          # （i2c 轮询、EMAC 重启时把上百个 BD 逐个交还硬件）会把整机冻住，用户看到的就是"死机"；
+          # 改成完全抢占后同类路径退化成"卡一两秒"，看门狗和 systemd 还能接管。
+          grep -q "^CONFIG_PREEMPT=y" .config \
+            || { echo "❌ 内核不是 CONFIG_PREEMPT=y（VOLUNTARY 会让驱动长循环冻住全机）"; fail=1; }
+          if [ "${{ inputs.gpu }}" = "true" ]; then
+            grep -q "^CONFIG_DRM_LIMA=y" .config || { echo "❌ CONFIG_DRM_LIMA 没进"; fail=1; }
+          fi
+          if [ "${{ inputs.video_decode }}" = "true" ]; then
+            grep -qE "^CONFIG_VIDEO_HANTRO=[ym]" .config      || { echo "❌ CONFIG_VIDEO_HANTRO 既不是 y 也不是 m"; fail=1; }
+            grep -q "^CONFIG_VIDEO_HANTRO_ROCKCHIP=y" .config || { echo "❌ CONFIG_VIDEO_HANTRO_ROCKCHIP 不是 y"; fail=1; }
+          fi
+          # 三个 governor 必须在（性能版/省电版靠运行时切，缺一个那档就白出）
+          for sym in CONFIG_CPU_FREQ_GOV_PERFORMANCE CONFIG_CPU_FREQ_GOV_POWERSAVE \
+                     CONFIG_CPU_FREQ_GOV_ONDEMAND; do
+            grep -qE "^${sym}=[ym]" .config || { echo "❌ ${sym} 缺失，CPU 策略切不了"; fail=1; }
+          done
+          [ "$fail" = "0" ] || { echo "❌ 配置检查失败，不出包"; exit 1; }
+          echo "✅ 配置检查通过"
+
+      - name: 装板级 DTS（含 MAC 与 cpu 档位）
+        run: |
+          set -euo pipefail
+          cd "linux-${KERNEL_VER}"
+          cp ../kernel/dts/${BOARD_DTS} arch/arm/boot/dts/rockchip/
+          P=arch/arm/boot/dts/rockchip/${BOARD_DTS}
+
+          # MAC 写进板级 DTS 的 local-mac-address：驱动 probe 时按 net/core/of_net.c 的
+          # 顺序会读到它，既不用改驱动也不用 udev 规则。校验与改写放在同一个 python 里，
+          # 格式/保留地址有问题立刻停，不会把一个坏 MAC 编进 dtb。
+          python3 - "$P" "${{ inputs.mac_address }}" <<'PY'
+          import re, sys
+          p, mac = sys.argv[1], sys.argv[2].strip().lower()
+          if not re.fullmatch(r'[0-9a-f]{2}(:[0-9a-f]{2}){5}', mac):
+              raise SystemExit("❌ mac_addr 格式应为 6 组两位十六进制、冒号分隔，收到 %r" % mac)
+          if mac in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
+              raise SystemExit("❌ %s 不能用作网卡 MAC" % mac)
+          if int(mac.split(':')[0], 16) & 1:
+              raise SystemExit("❌ %s 是组播地址（首字节 bit0=1），不能给网卡" % mac)
+          if not int(mac.split(':')[0], 16) & 2:
+              print("  ⚠️  %s 不是本地管理地址（首字节 bit1=0），可能与真实厂商 OUI 冲突" % mac)
+          arr = ' '.join(mac.split(':'))
+          s = open(p, encoding='utf-8').read()
+          new, n = re.subn(r'local-mac-address\s*=\s*\[[^\]]*\]\s*;',
+                           'local-mac-address = [%s];' % arr, s)
+          if n != 1:
+              raise SystemExit("❌ DTS 里 local-mac-address 出现 %d 次（应恰好 1 次）" % n)
+          open(p, 'w', encoding='utf-8').write(new)
+          print("  ✅ local-mac-address = [%s]" % arr)
+          PY
+
+          # CPU 最高档：6.12 的 rk3188.dtsi 里 CPU OPP 表带 label cpu0_opp_table
+          # （节点名 opp-table-0，条目 opp-312000000 .. opp-1608000000）。
+          # 用 /delete-node/ 在板级 DTS 里删掉高挡，比运行时写 scaling_max_freq 干净：
+          # 频率表里根本没有这档，cpufreq-dt 不会选它，vdd_arm 也就不会走到对应电压。
+          DST=arch/arm/boot/dts/rockchip/${BOARD_DTS}
+          case "${{ inputs.cpu_max_speed }}" in
+            full) echo "cpu_max_speed=full → 不删档（312..1608 全留）" ;;
+            1416) echo -e "\n&cpu0_opp_table { /delete-node/ opp-1608000000; };" >> "$DST" ;;
+            1200) echo -e "\n&cpu0_opp_table { /delete-node/ opp-1608000000; /delete-node/ opp-1416000000; };" >> "$DST" ;;
+            1008) echo -e "\n&cpu0_opp_table { /delete-node/ opp-1608000000; /delete-node/ opp-1416000000; /delete-node/ opp-1200000000; };" >> "$DST" ;;
+            1608) echo "cpu_max_speed=1608 → 与 full 等价，不删档" ;;
+            *) echo "❌ 未知档位 ${{ inputs.cpu_max_speed }}"; exit 1 ;;
+          esac
+
+          # ---- 开关 CPU 自动调频 ----
+          # 不勾（默认）：把 OPP 表从四个核上删掉、vdd_arm 钉 1.35V。
+          # 做法是"在拷贝出来的这份 DTS 末尾追加覆盖节点"，不改仓库里那份源 DTS ——
+          # 源 DTS 永远保持 cpufreq 能用的形态，勾上自动调频就是调频可用的原样。
+          if [ "${{ inputs.cpu_auto_freq }}" != "true" ]; then
+            cat >> "$DST" <<'EOT'
+          
+          /* ---- 构建期追加：关闭 CPU 调频（页面“CPU 自动调频”未勾选） ---- */
+          &cpu0 { /delete-property/ operating-points-v2; };
+          &cpu1 { /delete-property/ operating-points-v2; };
+          &cpu2 { /delete-property/ operating-points-v2; };
+          &cpu3 { /delete-property/ operating-points-v2; };
+          &vdd_cpu { regulator-min-microvolt = <1350000>; regulator-max-microvolt = <1350000>; };
+          EOT
+            echo "cpu_auto_freq=off → 已删四核 OPP 表、vdd_arm 钉 1.35V（armclk 开机后不再变化）"
+            if [ "${{ inputs.cpu_max_speed }}" != "full" ] && [ "${{ inputs.cpu_max_speed }}" != "1608" ]; then
+              echo "  ⚠️  cpu_max_speed=${{ inputs.cpu_max_speed }} 在 自动调频关闭时不生效（没有 cpufreq 了，频率由 loader 决定）"
+            fi
+          else
+            echo "cpu_auto_freq=on → 保留 cpufreq，最高频率与运行策略都正常生效"
+          fi
+
+          # ---- 开关 GPU / 视频硬解 ----
+          # 目的是让"设备树节点"和"内核配置"两处永远是同一个状态：
+          # 不勾 → 不再编 lima / hantro 驱动，同时把设备树节点 disable；
+          # 勾上 → 两边都开。不会出现"驱动编了但设备树关着"或反之。
+          if [ "${{ inputs.gpu }}" != "true" ]; then
+            printf '\n&gpu { status = "disabled"; };\n' >> "$DST"
+            echo "gpu=off → &gpu 已 disable（同时 CONFIG_DRM_LIMA 不会开）"
+          else
+            echo "gpu=on  → &gpu 保持 okay"
+          fi
+          if [ "${{ inputs.video_decode }}" != "true" ]; then
+            printf '\n&vpu { status = "disabled"; };\n' >> "$DST"
+            echo "video_decode=off  → &vpu 已 disable（同时 CONFIG_VIDEO_HANTRO 不会开）"
+          else
+            echo "video_decode=on   → &vpu 保持 okay"
+          fi
+
+          # 第二套显示时序：720p60。原厂 TTL 日志 1.03s 有 dclk_lcdc0 = 74250000 >> fps:60，
+          # 说明这块屏原生跑 720p60，1080p60（148.5MHz）是主线这边选的更清晰的一档。
+          # 两档都编出来放进同一个包（boot.img / boot-720p.img），刷哪个由用户决定。
+          # 做法是在板级 DTS 的副本上改数值，不改风向标那份，主 dtb 保持 1080p。
+          D720=arch/arm/boot/dts/rockchip/rk3188-adesk-720p.dts
+          cp "$DST" "$D720"
+          python3 - "$D720" <<'PY' || exit 1
+          import re, sys
+          p = sys.argv[1]
+          s = open(p, encoding='utf-8').read()
+          # 先改带 ms, 前缀的（名字更长、且 ms,hactive 里含 hactive，顺序不能反）
+          ms = [
+              ('ms,pixel-clock', '148500000', '74250000'),
+              ('ms,htotal',      '2200',      '1650'),
+              ('ms,vtotal',      '1125',      '750'),
+              ('ms,hactive',     '1920',      '1280'),
+              ('ms,vactive',     '1080',      '720'),
+              ('ms,hsync-start', '2008',      '1390'),
+              ('ms,hsync-end',   '2052',      '1430'),
+              ('ms,vsync-start', '1084',      '725'),
+              ('ms,vsync-end',   '1089',      '730'),
+          ]
+          for name, old, new in ms:
+              pat = re.compile(r'%s\s*=\s*<%s>\s*;' % (re.escape(name), old))
+              text, n = pat.subn('%s = <%s>;' % (name, new), s)
+              if n != 1:
+                  raise SystemExit('❌ 720p 改写 %s 命中 %d 次（期望 1）' % (name, n))
+              s = text
+          # 再改 panel-timing 里的裸属性名。前面加 (?<![\w,-]) 防止误吃 ms,xxx 的尾巴。
+          plain = [
+              ('clock-frequency', '148500000', '74250000'),
+              ('hactive',        '1920',      '1280'),
+              ('hfront-porch',   '88',        '110'),
+              ('hsync-len',      '44',        '40'),
+              ('hback-porch',    '148',       '220'),
+              ('vactive',        '1080',      '720'),
+              ('vfront-porch',   '4',         '5'),
+              ('vsync-len',      '5',         '5'),
+              ('vback-porch',    '36',        '20'),
+          ]
+          for name, old, new in plain:
+              pat = re.compile(r'(?<![\w,-])%s\s*=\s*<%s>\s*;' % (re.escape(name), old))
+              text, n = pat.subn('%s = <%s>;' % (name, new), s)
+              if n != 1:
+                  raise SystemExit('❌ 720p 改写 %s 命中 %d 次（期望 1）' % (name, n))
+              s = text
+          # CEA-861 VIC 也要跟着换（16=1080p60 → 4=720p60），连注释一起改，
+          # 免得后人在反编译的 dtb 里看到 "VIC 16" 还以为改漏了
+          s, n = re.subn(r'ms,vic\s*=\s*<16>;\s*/\*[^*]*\*/',
+                         'ms,vic = <4>;\t/* CEA-861 VIC 4 = 1280x720p60 */', s)
+          if n != 1:
+              raise SystemExit('❌ 720p 改写 ms,vic 命中 %d 次（期望 1）' % n)
+          open(p, 'w', encoding='utf-8').write(s)
+          print('  ✅ 720p 变体已生成：1280x720@60，dclk=74.25MHz，htotal=1650 vtotal=750')
+          PY
+
+      - name: 编内核与板级 dtb
+        run: |
+          set -euo pipefail
+          cd "linux-${KERNEL_VER}"
+          make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" -j"$(nproc)" zImage modules
+          # 关键：dtb 目标要写「相对 arch/arm/boot/dts 的短路径」。
+          # 顶层 Makefile 的规则是 $(MAKE) $(build)=arch/arm/boot/dts arch/arm/boot/dts/$@，
+          # 传全路径会被再拼一次前缀，报 No rule to make target
+          # 'arch/arm/boot/dts/arch/arm/boot/dts/rockchip/xxx.dtb'。
+          make ARCH="${ARCH}" CROSS_COMPILE="${CROSS_COMPILE}" \
+               rockchip/${BOARD_DTB} rockchip/rk3188-adesk-720p.dtb
+
+          ls -l arch/arm/boot/zImage
+          ls -l arch/arm/boot/dts/rockchip/${BOARD_DTB}
+          ls -l arch/arm/boot/dts/rockchip/rk3188-adesk-720p.dtb
+          # 硬解是 =m，必须确认模块真的编出来了（否则板上 /dev/video* 不会出现）
+          if [ "${{ inputs.video_decode }}" = "true" ]; then
+            ls -l drivers/media/platform/verisilicon/hantro-vpu.ko
+          fi
+
+      - name: 校验 dtb（节点与档位）
+        run: |
+          set -euo pipefail
+          cd "linux-${KERNEL_VER}"
+          DTC=scripts/dtc/dtc
+          DTB=arch/arm/boot/dts/rockchip/${BOARD_DTB}
+          "$DTC" -I dtb -O dts "$DTB" > /tmp/board.dts 2>/dev/null
+
+          fail=0
+          for node in "rtc@51" "codec@10" "hdmi@2b" "pmic@1b" "gpu@10090000" "video-codec@10104000" "ethernet@10204000" "mdio-gpio"; do
+            if ! grep -q "$node" /tmp/board.dts; then
+              echo "❌ dtb 里缺节点 $node"; fail=1
+            fi
+          done
+          grep -q "panel-dpi\|panel-timing" /tmp/board.dts || { echo "❌ dtb 里没有显示时序"; fail=1; }
+
+          # MAC 必须真的落在 dtb 里（dtc 反编译出来是 local-mac-address = [02 ad 3e 31 88 01];）
+          ARR=$(echo "${{ inputs.mac_address }}" | tr 'A-Z' 'a-z' | tr ':' ' ')
+          grep -q "local-mac-address = \[$ARR\]" /tmp/board.dts \
+            || { echo "❌ dtb 里的 MAC 不是 ${{ inputs.mac_address }}"; fail=1; }
+
+          case "${{ inputs.cpu_max_speed }}" in
+            1416) grep -q "opp-1608000000" /tmp/board.dts && { echo "❌ 1416 档还留着 1608"; fail=1; } ;;
+            1200) grep -q "opp-1416000000" /tmp/board.dts && { echo "❌ 1200 档还留着 1416"; fail=1; } ;;
+            1008) grep -q "opp-1200000000" /tmp/board.dts && { echo "❌ 1008 档还留着 1200"; fail=1; } ;;
+            full|1608) grep -q "opp-1608000000" /tmp/board.dts || { echo "❌ full 档 1608 不见了"; fail=1; } ;;
+          esac
+
+          # 开关必须真的落进 dtb：勾了就是 okay，没勾就是 disabled。
+          # 只看源 DTS 没用 —— 追加的覆盖节点要等 dtc 合并完才算数。
+          python3 - /tmp/board.dts "${{ inputs.gpu }}" "${{ inputs.video_decode }}" "${{ inputs.cpu_auto_freq }}" <<'PY' || fail=1
+          import re, sys
+          path, mali, hantro, dvfs = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+          s = open(path, encoding='utf-8', errors='replace').read()
+
+          def block(name):
+              m = re.search(r'\n\s*%s\s*\{(.*?)\n\s*\};' % re.escape(name), s, re.S)
+              return m.group(1) if m else None
+
+          good = True
+          for node, on in (("gpu@10090000", mali == "true"),
+                           ("video-codec@10104000", hantro == "true")):
+              b = block(node)
+              if b is None:
+                  print("  ❌ dtb 里找不到节点 %s" % node); good = False; continue
+              m = re.search(r'status\s*=\s*"([^"]*)"', b)
+              got = m.group(1) if m else "(无)"
+              want = "okay" if on else "disabled"
+              if got != want:
+                  print("  ❌ %s 的 status=%s，应与勾选一致（%s）" % (node, got, want)); good = False
+              else:
+                  print("  ✅ %s status=%s（与勾选一致）" % (node, got))
+
+          if dvfs != "true":
+              b = block("cpu@0") or ""
+              if "operating-points-v2" in b:
+                  print("  ❌ cpu_auto_freq=off，但 cpu@0 还挂着 operating-points-v2"); good = False
+              else:
+                  print("  ✅ cpu_auto_freq=off，cpu@0 已无 operating-points-v2（调频不会起来）")
+          else:
+              b = block("cpu@0") or ""
+              if "operating-points-v2" not in b:
+                  print("  ❌ cpu_auto_freq=on，但 cpu@0 没有 operating-points-v2（调频起不来）"); good = False
+              else:
+                  print("  ✅ cpu_auto_freq=on，cpu@0 带 operating-points-v2（调频可用）")
+          sys.exit(0 if good else 1)
+          PY
+
+          # 720p dtb：节点要一样齐，时序数值必须真的落到 720p60（74.25MHz / 1650x750）
+          "$DTC" -I dtb -O dts arch/arm/boot/dts/rockchip/rk3188-adesk-720p.dtb > /tmp/board720.dts 2>/dev/null
+          for node in "panel-timing" "hdmi@2b" "gpu@10090000"; do
+            grep -q "$node" /tmp/board720.dts || { echo "❌ 720p dtb 里缺节点 $node"; fail=1; }
+          done
+          python3 - /tmp/board720.dts <<'PY' || fail=1
+          import re, sys
+          s = open(sys.argv[1], encoding='utf-8', errors='replace').read()
+          # dtc 反编译把 cell 打成 0x...，统一换成十进制再比对
+          s = re.sub(r'0x([0-9a-fA-F]+)', lambda m: str(int(m.group(1), 16)), s)
+          need = [
+              ('ms,pixel-clock', '74250000'), ('ms,htotal', '1650'), ('ms,vtotal', '750'),
+              ('ms,hactive', '1280'), ('ms,vactive', '720'),
+              ('ms,hsync-start', '1390'), ('ms,hsync-end', '1430'),
+              ('ms,vsync-start', '725'), ('ms,vsync-end', '730'),
+              ('clock-frequency', '74250000'), ('hfront-porch', '110'),
+              ('hback-porch', '220'), ('vfront-porch', '5'), ('vback-porch', '20'),
+          ]
+          bad = ['%s=%s' % (k, v) for k, v in need
+                 if not re.search(r'%s\s*=\s*<%s>' % (re.escape(k), v), s)]
+          if '148500000' in s:
+              bad.append('残留 148500000')
+          if bad:
+              raise SystemExit('❌ 720p dtb 时序不对：' + ', '.join(bad))
+          print('  ✅ 720p dtb 时序校验通过（dclk=74.25MHz，1650x750）')
+          PY
+
+          [ "$fail" = "0" ] || exit 1
+          echo "✅ dtb 校验通过（节点齐全、档位与开关一致）"
+
+      - name: 打 boot.img（1080p60 与 720p60 各一份）
+        run: |
+          set -euo pipefail
+          cd "linux-${KERNEL_VER}"
+          # 内核只编一次，两个 dtb 分别拼在 zImage 后面 → 两个 boot.img。
+          # 这样两档显示共用一份内核，只换附加的设备树，刷机时按需选 boot.img。
+          cat arch/arm/boot/zImage arch/arm/boot/dts/rockchip/${BOARD_DTB}            > /tmp/zImage-dtb-1080p
+          cat arch/arm/boot/zImage arch/arm/boot/dts/rockchip/rk3188-adesk-720p.dtb  > /tmp/zImage-dtb-720p
+
+          cd "$GITHUB_WORKSPACE"
+          # GitHub 托管 runner 的出口偶尔瞬断（典型：Failed to connect to github.com
+          # port 443 after 48 ms: Connection refused）。checkout 动作自带重试，
+          # 这里这条裸 git clone 没有，所以自己补三次退避重试。
+          for i in 1 2 3; do
+            if git clone --depth 1 https://github.com/neo-technologies/rockchip-mkbootimg.git mkbootimg-src; then
+              break
+            fi
+            echo "⚠️ 拉取 rockchip-mkbootimg 第 $i 次失败，10 秒后重试"
+            rm -rf mkbootimg-src
+            sleep 10
+          done
+          [ -f mkbootimg-src/Makefile ] || { echo "❌ 三次都拉不到 rockchip-mkbootimg（GitHub 网络问题，重跑即可）"; exit 1; }
+          make -C mkbootimg-src
+          mkdir -p out
+          ./mkbootimg-src/mkbootimg --kernel /tmp/zImage-dtb-1080p -o out/boot.img
+          ./mkbootimg-src/mkbootimg --kernel /tmp/zImage-dtb-720p  -o out/boot-720p.img
+
+          for PAIR in "out/boot.img:/tmp/zImage-dtb-1080p" "out/boot-720p.img:/tmp/zImage-dtb-720p"; do
+            IMG="${PAIR%%:*}"; KSBLOB="${PAIR##*:}"
+            ls -l "$IMG"
+            # ANDROID! 魔数：前 8 字节是纯 ASCII，直接比字符串，不用 grep 去啃二进制
+            [ "$(head -c 8 "$IMG")" = "ANDROID!" ] || { echo "❌ $IMG 魔数不对"; exit 1; }
+            python3 - "$IMG" "$KSBLOB" <<'PY'
+          import struct, sys
+          img, kd = sys.argv[1], sys.argv[2]
+          b = open(img, "rb").read()
+          ksz = open(kd, "rb").read()
+          # 老式 Android boot image v0 头：magic[8] 之后是 8 个 32 位字段
+          # kernel_size, kernel_addr, ramdisk_size, ramdisk_addr,
+          # second_size, second_addr, tags_addr, page_size
+          (ksize,kaddr,rsize,raddr,ssize,saddr,tags,page)=struct.unpack("<8I", b[8:40])
+          print(f"{img}: {len(b)} 字节  kernel={ksize} ramdisk={rsize} second={ssize} page={page}")
+          assert b[0:8]==b"ANDROID!", "魔数不是 ANDROID!"
+          assert rsize==0, "boot.img 里不该有 ramdisk（本方案纯内核 + dtb）"
+          assert page in (2048,4096,8192,16384), f"page size 异常: {page}"
+          assert ksize==len(ksz), f"kernel 字段 {ksize} 与输入 {len(ksz)} 不一致"
+          print("✅ 结构校验通过")
+          PY
+          done
+
+      - name: 建 rootfs.img（build_rootfs.sh 单文件：公用层 + --inner chroot 配置）
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+
+          # 开关归一：Mesa 跟 GPU 开关走；cpu_max 为 full/1608 时不封顶
+          # （档位本身在 DTS 里靠删 OPP 实现，rootfs 这边只对齐 governor 的上限）
+          case "${{ inputs.gpu }}" in true) MESA=yes ;; *) MESA=no ;; esac
+          case "${{ inputs.cpu_max_speed }}" in
+            full|1608) CAP="" ;;
+            *)         CAP="${{ inputs.cpu_max_speed }}" ;;
+          esac
+
+          # Debian 快照：留空 = 自动取最新，具体值由 build_rootfs.sh 解析并打印
+          SNAP="${{ inputs.debian_image_date }}"
+          if [ -z "$SNAP" ]; then
+            SNAP="latest"
+          fi
+
+          ROOTFS_IMG=out/rootfs.img \
+          ROOTFS_SIZE="${{ inputs.rootfs_size }}" \
+          ROOT_PASSWORD="${{ inputs.root_password }}" \
+          ETH_MAC="${{ inputs.mac_address }}" \
+          CPU_AUTO_FREQ="${{ inputs.cpu_auto_freq }}" \
+          SYSTEM_VERSION="$SYSTEM_VERSION" \
+          DISTRO="${{ matrix.distro }}" \
+          DISTRO_VER="${{ matrix.version }}" \
+          CODENAME="${{ matrix.codename }}" \
+          UBUNTU_VERSION="${{ matrix.version }}" \
+          DEBIAN_SUITE="${{ matrix.codename }}" \
+          DEBIAN_SNAPSHOT="${SNAP}" \
+          DEBIAN_MIRROR="${{ inputs.debian_source }}" \
+          MIRROR="${{ inputs.ubuntu_source }}" \
+          MIRROR_FALLBACK="${{ inputs.ubuntu_source_backup }}" \
+          KERNEL_DIR="linux-${KERNEL_VER}" \
+          KERNEL_VER="${KERNEL_VER}" \
+          ARCH="${ARCH}" \
+          RUN_ID="${{ github.run_number }}" \
+          INSTALL_MESA="$MESA" \
+          INSTALL_SSH=yes \
+          CPU_MAX_MHZ="$CAP" \
+          GOVERNOR="${{ inputs.cpu_mode }}" \
+          HANTRO_MOD="$([ "${{ inputs.video_decode }}" = "true" ] && echo yes || echo no)" \
+            bash build_rootfs.sh
+
+          ls -l out/rootfs.img
+          # ---- 产物自检 ----
+          # 坑：dumpe2fs 打的是 "Filesystem volume name:   rootfs"，冒号后是多个空格。
+          # 早前拿 grep 拼 "volume name: rootfs"（一个空格）去匹配，label 明明写对了也会判失败。
+          # 现在直接用 e2label 取值做精确比对，并把实际值打出来，错了一眼能看见。
+          LBL=$(sudo e2label out/rootfs.img 2>/dev/null || true)
+          if [ "$LBL" != "rootfs" ]; then
+            echo "❌ rootfs.img 的 label 是 <${LBL}>，期望 <rootfs>"
+            exit 1
+          fi
+          echo "   label = ${LBL}"
+
+          # 关键文件在不在：不挂载，用 debugfs 直接查 inode（镜像此刻已 umount）
+          for f in /sbin/init /etc/fstab /etc/cpu-governor.conf \
+                   /usr/local/sbin/cpu-governor.sh /usr/local/sbin/rtc-hym8563.sh \
+                   /usr/local/sbin/rk3188-usb-mount.sh /etc/rk3188-release; do
+            if ! sudo debugfs -R "stat $f" out/rootfs.img 2>/dev/null | grep -q "Inode:"; then
+              echo "❌ rootfs.img 里缺 $f"
+              exit 1
+            fi
+            echo "   ✓ $f"
+          done
+          echo "✅ rootfs.img 就绪（label=rootfs，关键文件齐全）"
+
+      - name: 归档说明与产物
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          cp -r flash/* out/
+          cp README.md 移植技术手册.md out/
+          # 板级 dtb 也放进包里：手里有 dtb 才能单换设备树、或用 dtc 反编译核对节点。
+          # 两档显示各一份，命名直接对上 boot.img / boot-720p.img。
+          cp "linux-${KERNEL_VER}/arch/arm/boot/dts/rockchip/${BOARD_DTB}" out/dtb-1080p.dtb
+          cp "linux-${KERNEL_VER}/arch/arm/boot/dts/rockchip/rk3188-adesk-720p.dtb" out/dtb-720p.dtb
+
+          # 自动调频关掉时，最高频率与运行策略都不生效，包里写清楚，免得看包的人误会
+          if [ "${{ inputs.cpu_auto_freq }}" = "true" ]; then CPU_NOTE=""; else CPU_NOTE="（本次未生效：自动调频已关）"; fi
+
+          cat > out/构建说明.txt <<EOF
+          $SYSTEM_VERSION  —— RK3188 aDesk-STD-200H-s 刷机包
+          ==================================================
+          system   : ${{ matrix.distro }} ${{ matrix.version }}（codename=${{ matrix.codename }}）
+          kernel   : linux-${KERNEL_VER}（kernel.org 主线）
+          run      : #${{ github.run_number }}
+          rootfs   : ${{ inputs.rootfs_size }} ext4，label=rootfs
+          root 密码 : ${{ inputs.root_password }}（串口 / SSH 直登）
+          eth0 MAC : ${{ inputs.mac_address }}（写在 dtb 的 local-mac-address 里）
+          GPU 加速 : ${{ inputs.gpu }}（不勾 = lima 驱动与 &gpu 节点一起关）
+          视频硬解 : ${{ inputs.video_decode }}（不勾 = 没有 /dev/video*）
+          HDMI 补丁 : ${{ inputs.hdmi_compat }}（关掉只在排查显示问题时用）
+          CPU 自动调频 : ${{ inputs.cpu_auto_freq }}（不勾 = 固定频率、vdd_arm 1.35V，最稳）
+          CPU 最高频率 : ${{ inputs.cpu_max_speed }}${CPU_NOTE}
+          CPU 运行策略 : ${{ inputs.cpu_mode }}${CPU_NOTE}
+          软件源   : ubuntu=${{ inputs.ubuntu_source }} / debian=${{ inputs.debian_source }}
+          boot.img : 纯内核 + dtb（无 ramdisk），显示 1920x1080@60（dclk 148.5MHz）
+          boot-720p.img: 同上，显示 1280x720@60（dclk 74.25MHz，原厂 TTL 实测档）
+          rootfs.img: ${{ matrix.distro }} ${{ matrix.version }}，${{ inputs.rootfs_size }} ext4，label=rootfs
+          dtb      : dtb-1080p.dtb / dtb-720p.dtb（便于核对或单换设备树）
+          U 盘     : 插入自动挂到 /media/<卷标>，拔出自动卸载；NTFS 走 ntfs3，可读写
+          看门狗   : dw_wdt + systemd，30s 不喂狗整机复位（RebootWatchdogSec=5min 兜底）
+          网口     : ARC EMAC 接收环 192 + 收包长度校验 + 重启后重写 BD 基址
+          串口     : 不用 keep_bootcon、不加 loglevel，启动日志全量可见（dmesg -w）
+          抢占     : CONFIG_PREEMPT=y（驱动长循环不再冻住整机）
+          音频     : 首次开机设 90% 音量并落盘，之后按落盘值恢复（本板只有 3.5mm 耳机口）
+          刷写     : boot.img 或 boot-720p.img 二选一 → boot 分区；rootfs.img → rootfs 分区；
+                     parameter.txt → loader 参数区（三种方式见 移植技术手册.md 第 9 章）
+          版本查看 : 板上执行 cat /etc/rk3188-release
+          EOF
+          ls -l out/
+          # 包名带上系统版本、发行版、档位与策略，多套包一眼能分开
+          TAG="${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}"
+          cd out && zip -qr "../${SYSTEM_SLUG}-${TAG}.zip" . && cd ..
+          PKGFILE="${SYSTEM_SLUG}-${TAG}.zip"
+          echo "PKG=${PKGFILE}" >> "$GITHUB_ENV"
+          ls -l "${PKGFILE}"
+
+          # Releases 的说明正文：构建说明 + 包指纹（sha256/大小/commit），下载的人能自证是哪个包
+          {
+            cat out/构建说明.txt
+            echo
+            echo "包文件  : ${PKGFILE}"
+            echo "大小    : $(du -h "${PKGFILE}" | cut -f1)"
+            echo "sha256  : $(sha256sum "${PKGFILE}" | cut -d' ' -f1)"
+            echo "commit  : ${GITHUB_SHA}"
+          } > RELEASE_NOTES.md
+          cat RELEASE_NOTES.md
+
+      - name: 发布到 Releases
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          TAG="${SYSTEM_SLUG}-${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}-r${{ github.run_number }}"
+          ASSET="$PKG"
+
+          test -s "$ASSET" || { echo "❌ 找不到产物 $ASSET"; exit 1; }
+
+          # 重跑同一 run_number 时同名 release 已存在，先摘掉再建，避免资产重名报 422
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "同名 release 已存在，先删除：$TAG"
+            gh release delete "$TAG" --yes --cleanup-tag
+          fi
+
+          gh release create "$TAG" "$ASSET" \
+            --target "$GITHUB_SHA" \
+            --title "${SYSTEM_VERSION} · ${{ matrix.tag }} · ${{ inputs.cpu_max_speed }} / ${{ inputs.cpu_mode }} #${{ github.run_number }}" \
+            --notes-file RELEASE_NOTES.md
+
+          # 只取一个字段，别把带表情的 jq 拼接串塞进 -q（v8 就炸在这：
+          # 引号没闭合 → failed to parse jq expression / unterminated string literal）
+          URL=$(gh release view "$TAG" --json url -q '.url')
+          echo "✅ 已发布：$TAG"
+          echo "   $URL"
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v5
+        with:
+          name: ${{ env.SYSTEM_SLUG }}-${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}-r${{ github.run_number }}
+          path: ${{ env.SYSTEM_SLUG }}-${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}.zip
+          if-no-files-found: error
