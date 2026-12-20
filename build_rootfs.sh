@@ -468,7 +468,7 @@ audit_rootfs() {
     || { echo "❌ rtc 脚本里没有按 hym8563 名字匹配"; FAIL=1; }
   # 版本文件：内容必须与 workflow 传进来的 SYSTEM_VERSION 一致
   if [ -f "$MNT/etc/rk3188-release" ]; then
-    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.6}\"" "$MNT/etc/rk3188-release" \
+    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.7}\"" "$MNT/etc/rk3188-release" \
       || { echo "❌ /etc/rk3188-release 里的版本号与构建传入的不一致"; FAIL=1; }
   else
     echo "❌ 缺 /etc/rk3188-release"; FAIL=1
@@ -655,30 +655,61 @@ if [ "$WITH_WIFI" = "yes" ]; then
           || echo "  ⚠️ $p 没装上（无线会不可用）"
   done
 
-  # 固件：不装整个 linux-firmware（Debian 上 400MB+，1G 的 rootfs 会撑爆），
-  # 只从包里抽出本板用得上的目录：rtlwifi/rtw88（Realtek）、mt76（MediaTek）、
+  # 固件：不装整个 linux-firmware（bookworm 解包后 1.1GB 以上，1G 的 rootfs 必炸），
+  # 只从包里抽出本板用得上的几处：rtlwifi/rtw88（Realtek）、mt76（MediaTek）、
   # ath9k_htc 的两个 .fw、以及 regulatory.db（缺了它 cfg80211 没有法规域，
   # 很多信道会被判非法，看起来像"能连但没网"）。
+  #
+  # 关键点：**边解边筛**（dpkg-deb --fsys-tarfile | tar -x --wildcards），
+  # 不再先整包解到 /tmp 再挑。4.3.6 及以前用的是 dpkg-deb -x 全量解包，
+  # 1.1GB 的固件树解到 /tmp（就在 1G 的 rootfs 里）直接 ENOSPC，
+  # 报错长得像这样：tar: ./lib/firmware/brcm: Cannot mkdir: No space left on device
   if [ "$DRY" = "1" ]; then
-      echo "  [dry] apt-get download linux-firmware 后抽 rtlwifi/rtw88/mt76/regulatory.db"
+      echo "  [dry] apt-get download linux-firmware，再按成员名流式筛选 rtlwifi/rtw88/rtl_nic/mt76/regulatory.db"
   else
-      rm -f /tmp/linux-firmware_*.deb
-      ( cd /tmp && apt-get download linux-firmware >/dev/null 2>&1 ) || true
-      FWD=$(ls -1 /tmp/linux-firmware_*.deb 2>/dev/null | head -1)
-      if [ -n "$FWD" ]; then
-          rm -rf /tmp/fwx && mkdir -p /tmp/fwx
-          dpkg-deb -x "$FWD" /tmp/fwx
-          mkdir -p /lib/firmware
-          for k in rtlwifi rtw88 rtl_nic mt76 \
-                   regulatory.db regulatory.db.p7s \
-                   mt7601u.bin htc_7010.fw htc_9271.fw; do
-              [ -e "/tmp/fwx/lib/firmware/$k" ] && cp -a "/tmp/fwx/lib/firmware/$k" /lib/firmware/
-          done
-          rm -rf /tmp/fwx "$FWD"
-          echo "  → 固件已就位：$(du -sh /lib/firmware 2>/dev/null | cut -f1)"
+      # ① 先看磁盘：deb 本体（约 250~350MB）+ 筛选出的固件（约 30MB）都要落在 rootfs 里
+      AVAIL_MB=$(df -Pk / | awk 'NR==2 {print int($4/1024)}')
+      if [ "$AVAIL_MB" -lt 400 ]; then
+          echo "  ⚠️ rootfs 只剩 ${AVAIL_MB}MB，不够放 linux-firmware 的 deb（约 300MB）。"
+          echo "     跳过无线固件：驱动能加载，但插卡会卡在 'Direct firmware load failed'。"
+          echo "     要无线就把 rootfs_size 调到 2G 再编。"
       else
-          echo "  ⚠️ 没下到 linux-firmware：驱动能加载，但网卡会卡在"
-          echo "     'Direct firmware load failed'，插上也不出 wlan0"
+          rm -f /tmp/linux-firmware_*.deb
+          ( cd /tmp && apt-get download linux-firmware >/dev/null 2>&1 ) || true
+          FWD=$(ls -1 /tmp/linux-firmware_*.deb 2>/dev/null | head -1)
+          if [ -n "$FWD" ]; then
+              rm -rf /tmp/fwx && mkdir -p /tmp/fwx
+              # ② 只解需要的成员：通配符 * 能跨 '/'，所以 './lib/firmware/rtlwifi/xx' 这类
+              #    路径写成 '*/lib/firmware/rtlwifi/*' 都能命中；符号链接一并保留。
+              #    找不到成员时不报错（老版本包目录结构略有差异，缺哪个目录不影响其余）。
+              dpkg-deb --fsys-tarfile "$FWD" \
+                | tar -x -C /tmp/fwx --wildcards --warning=no-unknown-keyword \
+                    '*/lib/firmware/rtlwifi/*' \
+                    '*/lib/firmware/rtw88/*' \
+                    '*/lib/firmware/rtl_nic/*' \
+                    '*/lib/firmware/mt76/*' \
+                    '*/lib/firmware/mt7601u.bin' \
+                    '*/lib/firmware/regulatory.db' \
+                    '*/lib/firmware/regulatory.db.p7s' \
+                    '*/lib/firmware/htc_7010.fw' \
+                    '*/lib/firmware/htc_9271.fw' \
+                    2>/dev/null || true
+              mkdir -p /lib/firmware
+              for k in rtlwifi rtw88 rtl_nic mt76 \
+                       regulatory.db regulatory.db.p7s \
+                       mt7601u.bin htc_7010.fw htc_9271.fw; do
+                  [ -e "/tmp/fwx/lib/firmware/$k" ] && cp -a "/tmp/fwx/lib/firmware/$k" /lib/firmware/
+              done
+              rm -rf /tmp/fwx "$FWD"
+              if [ -d /lib/firmware/rtlwifi ] || [ -d /lib/firmware/rtw88 ] || [ -f /lib/firmware/regulatory.db ]; then
+                  echo "  → 固件已就位：$(du -sh /lib/firmware 2>/dev/null | cut -f1)（rootfs 剩余 $(df -Pk / | awk 'NR==2 {print int($4/1024)}')MB）"
+              else
+                  echo "  ⚠️ 包里没找到预期固件（这个发行版的 linux-firmware 目录结构可能不同）"
+              fi
+          else
+              echo "  ⚠️ 没下到 linux-firmware：驱动能加载，但网卡会卡在"
+              echo "     'Direct firmware load failed'，插上也不出 wlan0"
+          fi
       fi
   fi
 
@@ -2112,9 +2143,9 @@ fi
 # ---- 版本信息：/etc/rk3188-release（机器可读）+ /etc/issue（登录横幅）----
 # 三处版本必须一致：workflow 的 SYSTEM_VERSION、仓库 VERSION 首行、这里的文件内容。
 # 构建第一步已经核对过前两处，这里把第三个写进去。
-SYSTEM_VERSION="kygs-RK3188_V 4.3.6"
-SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.3.6  →  kygs-RK3188
-SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.3.6  →  4.2.0
+SYSTEM_VERSION="kygs-RK3188_V 4.3.7"
+SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.3.7  →  kygs-RK3188
+SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.3.7  →  4.2.0
 case "${INSTALL_MESA}" in yes|YES|true|1) GPU_ONOFF=on ;; *) GPU_ONOFF=off ;; esac
 case "${CPU_AUTO_FREQ:-false}" in true|on|yes|1) FREQ_ONOFF=on ;; *) FREQ_ONOFF=off ;; esac
 case "${WITH_WIFI:-no}" in yes) WIFI_ONOFF=on ;; *) WIFI_ONOFF=off ;; esac

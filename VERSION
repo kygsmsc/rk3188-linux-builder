@@ -1,8 +1,8 @@
-kygs-RK3188_V 4.3.6
+kygs-RK3188_V 4.3.7
 ===================
 
 系统名称 : kygs-RK3188
-版本号   : 4.3.6（正式版）
+版本号   : 4.3.7（正式版）
 发布日期 : 2026-12-20
 适用硬件 : aDesk-STD-200H-s（板号 WI3310A_V20，PCB 丝印 A6E051138A）
            RK3188 四核 Cortex-A9 / 1GB DDR3 / 4GB eMMC
@@ -26,11 +26,11 @@ kygs-RK3188_V 4.3.6
     2) .github/workflows/build.yml 的 SYSTEM_VERSION / SYSTEM_SLUG
     3) 系统内 /etc/rk3188-release 的 VERSION_FULL
 
-  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.3.6（少一个空格，
-  其余完全相同）。固件包名即 kygs-RK3188_V4.3.6-<系统>-<档位>-<策略>.zip。
+  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.3.7（少一个空格，
+  其余完全相同）。固件包名即 kygs-RK3188_V4.3.7-<系统>-<档位>-<策略>.zip。
 
 ------------------------------------------------------------------
-二、4.3.6 包含什么
+二、4.3.7 包含什么
 ------------------------------------------------------------------
 内核与设备树
   · 完整板级设备树，逐节点对齐原厂 Android 3.0.36 的驱动加载顺序
@@ -84,6 +84,21 @@ kygs-RK3188_V 4.3.6
 ------------------------------------------------------------------
 五、变更记录
 ------------------------------------------------------------------
+4.3.7  无线固件改为流式筛选，不再整包解包（修 ENOSPC）。
+
+       · 现场报错：tar: ./lib/firmware/brcm: Cannot mkdir: No space left
+         on device（后面一串 Cannot create symlink / Cannot open）。
+       · 根因：勾了「USB 无线网卡」时，2b 段用 dpkg-deb -x 把整个
+         linux-firmware 解到 /tmp —— 而 /tmp 就在 1G 的 rootfs 里，
+         bookworm 这个包解出来 1.1GB+，必炸。报错像权限问题，其实是磁盘满。
+       · 修法：改成 dpkg-deb --fsys-tarfile | tar -x --wildcards，
+         只解 rtlwifi/rtw88/rtl_nic/mt76/regulatory.db/mt7601u.bin/htc_*.fw，
+         落盘约 30MB，符号链接原样保留。tar 的 * 可跨 '/'，一条规则就能命中
+         './lib/firmware/xxx' 这种成员名。
+       · 另加两道保险：解之前 df 看剩余空间，不足 400MB 直接跳过固件并提示
+         调大 rootfs_size（不再等到解包中途炸）；解完打印占用与剩余空间。
+       · 手册新增 8.7b（这件事的来龙去脉 + 命令原文）与故障字典一条。
+
 4.3.6  修那句让 GitHub 报 "An expression was expected" 的注释。
 
        · 现场报错：Invalid workflow file (Line: 302, Col: 14):
@@ -167,7 +182,7 @@ kygs-RK3188_V 4.3.6
          有 run 编号能区分，极容易拿错。
        · 改法：包名、artifact 名、Release 标签一律追加
            cpufreq（勾了自动调频） / fixed891（没勾，固定 891MHz）
-         例：kygs-RK3188_V4.3.6-debian-12-full-performance-cpufreq.zip
+         例：kygs-RK3188_V4.3.7-debian-12-full-performance-cpufreq.zip
        · 构建说明.txt 里新增"CPU 实际频率"一行，直接写结论
          （"固定 891MHz" 或 "按负载 312~1608MHz"），不再只写 true/false。
 
