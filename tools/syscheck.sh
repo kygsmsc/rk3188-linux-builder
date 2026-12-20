@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================================
-# syscheck.sh  --  kygs-RK3188_V 4.3.2 系统验收脚本
+# syscheck.sh  --  kygs-RK3188_V 4.3.9 系统验收脚本
 #
 # 用途：刷完系统后，在盒子上跑一遍，逐项确认"硬件都在、驱动都绑上了、
 #       用户态都起来了"。只读检查 + 一个 /root 下的临时写测试，不改任何配置。
@@ -67,10 +67,20 @@ CE=$(cat /usr/lib/clock-epoch 2>/dev/null)
 if [ -f /etc/rk3188-release ]; then
     VF=$(sed -n 's/^VERSION_FULL="\(.*\)"$/\1/p' /etc/rk3188-release)
     [ -n "$VF" ] && inf "VERSION_FULL: $VF"
+    # 期望值来自构建时写入的 /etc/rk3188-syscheck-expect —— 不在这里写死版本号。
+    # 以前写死成 4.3.2，后来版本一路升到 4.3.8 没人改，每次验收都多一条假警报。
+    EXP=$(sed -n 's/^EXPECT_VERSION="\(.*\)"$/\1/p' /etc/rk3188-syscheck-expect 2>/dev/null)
     case "$VF" in
-        "kygs-RK3188_V 4.3.2") ok "system version is kygs-RK3188_V 4.3.2" ;;
-        "")                    bad "/etc/rk3188-release has no VERSION_FULL" ;;
-        *)                     warn "system version is <$VF>, expected <kygs-RK3188_V 4.3.2>" ;;
+        "") bad "/etc/rk3188-release has no VERSION_FULL" ;;
+        kygs-RK3188_V\ [0-9]*)
+            if [ -z "$EXP" ]; then
+                ok "system version is $VF（镜像里没有 syscheck-expect，无法比对期望值）"
+            elif [ "$VF" = "$EXP" ]; then
+                ok "system version is $VF（与本次构建一致）"
+            else
+                warn "system version is <$VF>, 镜像记录的期望值是 <$EXP> —— boot.img 与 rootfs 可能不是同一次构建"
+            fi ;;
+        *) bad "VERSION_FULL 格式不对：<$VF>" ;;
     esac
     BT=$(sed -n 's/^BUILD_TIME="\(.*\)"$/\1/p' /etc/rk3188-release)
     [ -n "$BT" ] && inf "build time (UTC): $BT"
@@ -445,7 +455,22 @@ if command -v wpa_supplicant >/dev/null 2>&1; then
     else
         inf "wpa_supplicant present but no wlan interface (dongle not plugged?)"
     fi
-    inf "firmware: rtw88=$([ -d /lib/firmware/rtw88 ] && echo yes || echo no) rtlwifi=$([ -d /lib/firmware/rtlwifi ] && echo yes || echo no) regdb=$([ -f /lib/firmware/regulatory.db ] && echo yes || echo no)"
+    NFW=0
+    for d in rtlwifi rtw88 mt76 rtl_nic; do
+        [ -d "/lib/firmware/$d" ] && NFW=$((NFW + $(find "/lib/firmware/$d" -type f 2>/dev/null | wc -l)))
+    done
+    for f in regulatory.db mt7601u.bin htc_7010.fw htc_9271.fw; do
+        [ -f "/lib/firmware/$f" ] && NFW=$((NFW + 1))
+    done
+    REL_WIFI=$(awk -F'"' '/^USB_WIFI=/{print $2}' /etc/rk3188-release 2>/dev/null)
+    if [ "$NFW" -gt 0 ]; then
+        ok "wireless firmware present: ${NFW} files（rtw88=$([ -d /lib/firmware/rtw88 ] && echo yes || echo no) rtlwifi=$([ -d /lib/firmware/rtlwifi ] && echo yes || echo no) regdb=$([ -f /lib/firmware/regulatory.db ] && echo yes || echo no)）"
+    elif [ "$REL_WIFI" = "on" ]; then
+        bad "USB_WIFI=on 但这台机器 /lib/firmware 里一个无线固件都没有 —— 插卡会卡在 'Direct firmware load failed'"
+        inf "   这是构建期没装进去（rootfs 空间不足或软件源取不到固件包），不是网卡坏了"
+    else
+        inf "firmware: 未安装（本次构建 USB_WIFI=off）"
+    fi
 fi
 
 # ---------------------------------------------------------------- 9. 显示
@@ -632,7 +657,22 @@ if [ -d /sys/kernel/debug/clk ]; then
     if [ "$DC" = "148500000" ]; then ok "dclk_lcdc0 = 148.5MHz (1080p60)"; else warn "dclk_lcdc0 = ${DC:-unreadable} (expect 148500000)"; fi
     inf "aclk_gpu = $(clk aclk_gpu)"
     inf "sclk_emmc = $(clk sclk_emmc)"
-    inf "armclk = $(clk armclk)"
+    # armclk 这条容易误读：clk_summary 里 armclk 可能是 mux/div，第一列精确匹配才对；
+    # 以前只 awk 出"第一个 >1MHz 的数字"，DVFS 开着时可能拿到父 PLL 的 891MHz，
+    # 看着像"调频没生效"。这里精确取值，并与 cpufreq 交叉核对，矛盾就报出来。
+    CF=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null)
+    AC=$(awk '$1=="armclk"{print $5; exit}' /sys/kernel/debug/clk/clk_summary 2>/dev/null)
+    inf "armclk = ${AC:-unreadable}（clk_summary 首列精确匹配 armclk）"
+    if [ -n "$CF" ]; then
+        inf "cpufreq cur_freq = ${CF} kHz"
+        if [ -n "$AC" ] && [ "$AC" -gt 0 ] 2>/dev/null; then
+            D=$(( AC > CF*1000 ? AC - CF*1000 : CF*1000 - AC ))
+            if [ "$D" -gt 50000000 ]; then
+                warn "armclk(${AC}) 与 cpufreq(${CF}kHz) 差 $((D/1000000))MHz —— 先看原始行再判断，别急着说调频没生效"
+                grep -E 'armclk' /sys/kernel/debug/clk/clk_summary 2>/dev/null | sed 's/^/         /' | head -6
+            fi
+        fi
+    fi
 else
     warn "/sys/kernel/debug/clk unreadable - is debugfs mounted?"
 fi

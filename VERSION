@@ -1,8 +1,8 @@
-kygs-RK3188_V 4.3.8
+kygs-RK3188_V 4.3.9
 ===================
 
 系统名称 : kygs-RK3188
-版本号   : 4.3.8（正式版）
+版本号   : 4.3.9（正式版）
 发布日期 : 2026-12-20
 适用硬件 : aDesk-STD-200H-s（板号 WI3310A_V20，PCB 丝印 A6E051138A）
            RK3188 四核 Cortex-A9 / 1GB DDR3 / 4GB eMMC
@@ -84,6 +84,34 @@ kygs-RK3188_V 4.3.8
 ------------------------------------------------------------------
 五、变更记录
 ------------------------------------------------------------------
+4.3.9  4.3.8 现场验收报回来的问题一次收口（无固件 / 假警报 / 误读 891MHz）。
+
+       · 现场：syscheck 96 PASS、0 FAIL、7 WARN，硬件全绿；但三条信息对不上：
+         ① 无线固件一个都没进镜像（rtw88=no rtlwifi=no regdb=no），
+            而 USB_WIFI 明明是 on；
+         ② 版本比对报 "expected <4.3.2>" —— syscheck 里写死的版本号；
+         ③ 第 2 段 cur_freq=1608000，第 16 段 armclk=891000000，自相矛盾。
+
+       · ① 固件：根因是只试了一个包名。Ubuntu 叫 linux-firmware，Debian 12 没有这个名字
+         （拆成 firmware-realtek / firmware-misc-nonfree 等），apt-get download 失败后
+         只 echo 一句警告就继续 —— 于是 wpasupplicant 在、固件全无。
+         现在：四个包名挨个试；解包模式改成 */firmware/xxx/*（lib 与 usr/lib 两种布局通吃）；
+         落地时按目录名 find，不假设路径前缀；统计落盘文件数。
+         装不上就：内层构建 exit 1 + build.yml 用 debugfs 断言 /lib/firmware，
+         两道闸都不会让"插卡没固件"的镜像出厂。
+
+       · ② 版本断言：期望值改为构建时写入 /etc/rk3188-syscheck-expect，
+         syscheck 读它比对；文件缺失时退化为"格式对不对"，不再凭空报假警报。
+
+       · ③ armclk：clk_summary 的 armclk 那一行可能是 mux/div/父 PLL，以前的 awk
+         取"第一个 >1MHz 的数"，DVFS 开着时就可能拿到 891MHz，看着像调频没生效。
+         改为首列精确匹配，并与 cpufreq cur_freq 交叉核对；相差 >50MHz 就打印原始行
+         并说明"先看原始行，别急着说调频没生效"。
+
+       · 顺手：parameter.txt 的 FIRMWARE_VER 从 4.2.2 改到 4.3.9（它会被 loader
+         追加成 cmdline 尾巴 firmware_ver=...，跟当前版本对不上容易误判）。
+         注意 bootver=2014-10-29#2.19 是 loader 自己的构建日期，改不了也不影响启动。
+
 4.3.8  发布步骤的 CPU_TAG 未定义（unbound variable），顺手把这类错变成自检项。
 
        · 现场报错：发布到 Releases 那步 exit 1，

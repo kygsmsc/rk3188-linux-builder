@@ -468,7 +468,7 @@ audit_rootfs() {
     || { echo "❌ rtc 脚本里没有按 hym8563 名字匹配"; FAIL=1; }
   # 版本文件：内容必须与 workflow 传进来的 SYSTEM_VERSION 一致
   if [ -f "$MNT/etc/rk3188-release" ]; then
-    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.8}\"" "$MNT/etc/rk3188-release" \
+    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.9}\"" "$MNT/etc/rk3188-release" \
       || { echo "❌ /etc/rk3188-release 里的版本号与构建传入的不一致"; FAIL=1; }
   else
     echo "❌ 缺 /etc/rk3188-release"; FAIL=1
@@ -667,49 +667,81 @@ if [ "$WITH_WIFI" = "yes" ]; then
   if [ "$DRY" = "1" ]; then
       echo "  [dry] apt-get download linux-firmware，再按成员名流式筛选 rtlwifi/rtw88/rtl_nic/mt76/regulatory.db"
   else
-      # ① 先看磁盘：deb 本体（约 250~350MB）+ 筛选出的固件（约 30MB）都要落在 rootfs 里
+      # ① 先看磁盘：deb 本体（约 250~350MB）+ 筛出的固件（约 30MB）都要落在 rootfs 里
       AVAIL_MB=$(df -Pk / | awk 'NR==2 {print int($4/1024)}')
+      FW_FAIL=""
       if [ "$AVAIL_MB" -lt 400 ]; then
-          echo "  ⚠️ rootfs 只剩 ${AVAIL_MB}MB，不够放 linux-firmware 的 deb（约 300MB）。"
-          echo "     跳过无线固件：驱动能加载，但插卡会卡在 'Direct firmware load failed'。"
-          echo "     要无线就把 rootfs_size 调到 2G 再编。"
+          FW_FAIL="rootfs 只剩 ${AVAIL_MB}MB，放不下固件 deb（约 300MB）"
       else
-          rm -f /tmp/linux-firmware_*.deb
-          ( cd /tmp && apt-get download linux-firmware >/dev/null 2>&1 ) || true
-          FWD=$(ls -1 /tmp/linux-firmware_*.deb 2>/dev/null | head -1)
-          if [ -n "$FWD" ]; then
-              rm -rf /tmp/fwx && mkdir -p /tmp/fwx
-              # ② 只解需要的成员：通配符 * 能跨 '/'，所以 './lib/firmware/rtlwifi/xx' 这类
-              #    路径写成 '*/lib/firmware/rtlwifi/*' 都能命中；符号链接一并保留。
-              #    找不到成员时不报错（老版本包目录结构略有差异，缺哪个目录不影响其余）。
-              dpkg-deb --fsys-tarfile "$FWD" \
-                | tar -x -C /tmp/fwx --wildcards --warning=no-unknown-keyword \
-                    '*/lib/firmware/rtlwifi/*' \
-                    '*/lib/firmware/rtw88/*' \
-                    '*/lib/firmware/rtl_nic/*' \
-                    '*/lib/firmware/mt76/*' \
-                    '*/lib/firmware/mt7601u.bin' \
-                    '*/lib/firmware/regulatory.db' \
-                    '*/lib/firmware/regulatory.db.p7s' \
-                    '*/lib/firmware/htc_7010.fw' \
-                    '*/lib/firmware/htc_9271.fw' \
-                    2>/dev/null || true
-              mkdir -p /lib/firmware
-              for k in rtlwifi rtw88 rtl_nic mt76 \
-                       regulatory.db regulatory.db.p7s \
-                       mt7601u.bin htc_7010.fw htc_9271.fw; do
-                  [ -e "/tmp/fwx/lib/firmware/$k" ] && cp -a "/tmp/fwx/lib/firmware/$k" /lib/firmware/
-              done
-              rm -rf /tmp/fwx "$FWD"
-              if [ -d /lib/firmware/rtlwifi ] || [ -d /lib/firmware/rtw88 ] || [ -f /lib/firmware/regulatory.db ]; then
-                  echo "  → 固件已就位：$(du -sh /lib/firmware 2>/dev/null | cut -f1)（rootfs 剩余 $(df -Pk / | awk 'NR==2 {print int($4/1024)}')MB）"
+          # ② 取包：不同发行版对固件的拆法完全不一样 —— Ubuntu 是整包 linux-firmware；
+          #    Debian 12 没有这个名字，拆成 firmware-realtek / firmware-misc-nonfree 等，
+          #    `apt-get download linux-firmware` 会直接失败。
+          #    4.3.8 及以前只试这一个名字，失败后只 echo 一句警告就往下走 ——
+          #    结果镜像里 wpasupplicant 在、固件全无（4.3.8 现场 syscheck 就是这么暴露的）。
+          #    现在把可能的名字都试一遍，取到哪个用哪个。
+          rm -f /tmp/*firmware*.deb /tmp/fwdl.log
+          for pkg in linux-firmware firmware-realtek firmware-misc-nonfree firmware-atheros; do
+              if ( cd /tmp && apt-get download "$pkg" ) >>/tmp/fwdl.log 2>&1; then
+                  echo "  → 已取到 ${pkg}"
               else
-                  echo "  ⚠️ 包里没找到预期固件（这个发行版的 linux-firmware 目录结构可能不同）"
+                  echo "  · ${pkg} 取不到（这个源里没有，正常）"
               fi
+          done
+          DEBS=$(ls -1 /tmp/*firmware*.deb 2>/dev/null || true)
+          if [ -z "$DEBS" ]; then
+              FW_FAIL="一个固件包都没下到"
           else
-              echo "  ⚠️ 没下到 linux-firmware：驱动能加载，但网卡会卡在"
-              echo "     'Direct firmware load failed'，插上也不出 wlan0"
+              rm -rf /tmp/fwx && mkdir -p /tmp/fwx
+              # ③ 边解边筛：通配符里的 * 能跨 '/'，写成 '*/firmware/rtlwifi/*' 既能命中
+              #    ./lib/firmware/...，也能命中 ./usr/lib/firmware/...（各版本打包路径不一）。
+              for d in $DEBS; do
+                  dpkg-deb --fsys-tarfile "$d" \
+                    | tar -x -C /tmp/fwx --wildcards --warning=no-unknown-keyword \
+                        '*/firmware/rtlwifi/*' \
+                        '*/firmware/rtw88/*' \
+                        '*/firmware/rtl_nic/*' \
+                        '*/firmware/mt76/*' \
+                        '*/firmware/mt7601u.bin' \
+                        '*/firmware/regulatory.db' \
+                        '*/firmware/regulatory.db.p7s' \
+                        '*/firmware/htc_7010.fw' \
+                        '*/firmware/htc_9271.fw' \
+                        2>/dev/null || true
+              done
+              # ④ 落地：不假设解出来是 lib/firmware 还是 usr/lib/firmware，按目录名找
+              mkdir -p /lib/firmware
+              N_FW=0
+              for k in rtlwifi rtw88 rtl_nic mt76; do
+                  SRC=$(find /tmp/fwx -type d -name "$k" 2>/dev/null | head -1)
+                  if [ -n "$SRC" ]; then
+                      cp -a "$SRC" /lib/firmware/
+                      N_FW=$((N_FW + $(find "/lib/firmware/$k" -type f 2>/dev/null | wc -l)))
+                  fi
+              done
+              for f in regulatory.db regulatory.db.p7s mt7601u.bin htc_7010.fw htc_9271.fw; do
+                  SRC=$(find /tmp/fwx -type f -name "$f" 2>/dev/null | head -1)
+                  if [ -n "$SRC" ]; then
+                      cp -a "$SRC" /lib/firmware/
+                      N_FW=$((N_FW + 1))
+                  fi
+              done
+              rm -rf /tmp/fwx /tmp/*firmware*.deb
+              if [ "$N_FW" -gt 0 ]; then
+                  echo "  → 固件已就位：${N_FW} 个文件，/lib/firmware 共 $(du -sh /lib/firmware 2>/dev/null | cut -f1)；rootfs 剩余 $(df -Pk / | awk 'NR==2 {print int($4/1024)}')MB"
+              else
+                  FW_FAIL="包下到了，但里面没有要找的成员（模板名对不上？）"
+              fi
           fi
+      fi
+
+      # 装不上就明确报错并留标记：build.yml 会在镜像里断言，缺固件直接构建失败，
+      # 不让"wpa_supplicant 在、固件全无"的镜像再流出去。
+      if [ -n "$FW_FAIL" ]; then
+          echo "  ❌ 无线固件没装上：$FW_FAIL"
+          echo "     后果：驱动能加载，插卡却卡在 'Direct firmware load failed'，永远不出 wlan0。"
+          echo "     处理：把 rootfs_size 调到 2G 重编；或换一个能取到固件包的软件源。"
+          [ -s /tmp/fwdl.log ] && echo "     apt 最后一句：$(tail -1 /tmp/fwdl.log)"
+          $SUDO touch /tmp/.rk3188-wifi-firmware-missing
       fi
   fi
 
@@ -2082,6 +2114,14 @@ echo "  → resolv.conf 先写公共 DNS 兜底，开机后由 dns-sync 换成 D
 run apt-get clean || true
 rm -rf "$R/var/lib/apt/lists"/* 2>/dev/null || true
 rm -f "$R/tmp/build_rootfs.sh" 2>/dev/null || true
+# 无线固件缺失时这里直接失败：镜像一旦出包，插卡就是 "Direct firmware load failed"，
+# 现场排查成本远高于让 CI 红一次。
+if [ -f /tmp/.rk3188-wifi-firmware-missing ]; then
+    echo "❌ 构建终止：勾了「USB 无线网卡」，但 /lib/firmware 里没有可用固件。"
+    echo "   → 把 rootfs_size 调到 2G 重编（deb 本体就要 300MB），或换源。"
+    exit 1
+fi
+
 echo "===== chroot 内配置完成 ====="
 }
 
@@ -2143,7 +2183,7 @@ fi
 # ---- 版本信息：/etc/rk3188-release（机器可读）+ /etc/issue（登录横幅）----
 # 三处版本必须一致：workflow 的 SYSTEM_VERSION、仓库 VERSION 首行、这里的文件内容。
 # 构建第一步已经核对过前两处，这里把第三个写进去。
-SYSTEM_VERSION="kygs-RK3188_V 4.3.8"
+SYSTEM_VERSION="kygs-RK3188_V 4.3.9"
 SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.3.7  →  kygs-RK3188
 SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.3.7  →  4.2.0
 case "${INSTALL_MESA}" in yes|YES|true|1) GPU_ONOFF=on ;; *) GPU_ONOFF=off ;; esac
@@ -2170,6 +2210,15 @@ CPU_MODE="${GOVERNOR}"
 USB_WIFI="${WIFI_ONOFF}"
 REL
 $SUDO chmod 644 "$MNT/etc/rk3188-release"
+# 验收脚本的“期望版本”：由构建时写入，syscheck 读它比对。
+# 以前 syscheck 里把版本号写死（4.3.2），之后一路升到 4.3.8 都没人想起来改，
+# 于是每次验收都报一条 "expected <4.3.2>" 的假警报。
+$SUDO tee "$MNT/etc/rk3188-syscheck-expect" >/dev/null <<EXP
+# 本镜像构建时的系统版本（由 build_rootfs.sh 写入，勿手改）。
+# syscheck.sh 用它核对 /etc/rk3188-release 的 VERSION_FULL。
+EXPECT_VERSION="${SYSTEM_VERSION}"
+EXP
+$SUDO chmod 644 "$MNT/etc/rk3188-syscheck-expect"
 $SUDO tee "$MNT/etc/issue" >/dev/null <<ISSUE
 ${SYSTEM_VERSION}  \\n \\l
 ISSUE
