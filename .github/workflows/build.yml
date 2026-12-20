@@ -1,7 +1,7 @@
 name: kygs-RK3188
 
 # =============================================================================
-# kygs-RK3188_V 4.3.4  —— aDesk-STD-200H-s（WI3310A_V20）主线 Linux 在线编译
+# kygs-RK3188_V 4.3.5  —— aDesk-STD-200H-s（WI3310A_V20）主线 Linux 在线编译
 #   4×Cortex-A9 / 1GB DDR3 / 4GB eMMC / RTL8201F / MS7210 HDMI / ES8316 / Mali-400
 #
 # 一次构建产出（每个发行版各一份）：
@@ -124,8 +124,8 @@ env:
   # 系统版本：这三处必须一致 —— 本文件的 SYSTEM_VERSION、仓库里的 VERSION 首行、
   # 打进系统的 /etc/rk3188-release。改版本只改这两行 + VERSION，构建第一步会核对。
   # 文件名里不能带空格，所以另有 SYSTEM_SLUG（少一个空格，其它完全相同）。
-  SYSTEM_VERSION: "kygs-RK3188_V 4.3.4"
-  SYSTEM_SLUG: "kygs-RK3188_V4.3.4"
+  SYSTEM_VERSION: "kygs-RK3188_V 4.3.5"
+  SYSTEM_SLUG: "kygs-RK3188_V4.3.5"
 
 jobs:
   # ---------------------------------------------------------------- 构建矩阵
@@ -1062,6 +1062,7 @@ jobs:
           echo "✅ rootfs.img 就绪（label=rootfs，关键文件齐全）"
 
       - name: 归档说明与产物
+        id: pack
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
@@ -1119,7 +1120,15 @@ jobs:
           TAG="${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}-${CPU_TAG}"
           cd out && zip -qr "../${SYSTEM_SLUG}-${TAG}.zip" . && cd ..
           PKGFILE="${SYSTEM_SLUG}-${TAG}.zip"
+          # 包名（不含 .zip）只在这里算一次，发布/上传两步都读它。
+          # 之前上传那步的 name/path 用 ${{ env.CPUFREQ == 'on' && 'cpufreq' || 'fixed891' }}
+          # 反推后缀：一旦 env 取到空值就会退回 fixed891，包名与实际开关不符 —— 正是
+          # 4.3.1 混包那类错误的温床。现在一律取这里的 PKGBASE，名字不可能算错。
           echo "PKG=${PKGFILE}" >> "$GITHUB_ENV"
+          echo "PKGBASE=${SYSTEM_SLUG}-${TAG}" >> "$GITHUB_ENV"
+          # 同时写给 step outputs：上传那步的 name/path 只认 outputs，不依赖 env 上下文
+          echo "pkg=${PKGFILE}" >> "$GITHUB_OUTPUT"
+          echo "base=${SYSTEM_SLUG}-${TAG}" >> "$GITHUB_OUTPUT"
           ls -l "${PKGFILE}"
 
           # Releases 的说明正文：构建说明 + 包指纹（sha256/大小/commit），下载的人能自证是哪个包
@@ -1140,8 +1149,8 @@ jobs:
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
-          if [ "$CPUFREQ" = "on" ]; then CPU_TAG="cpufreq"; else CPU_TAG="fixed891"; fi
-          TAG="${SYSTEM_SLUG}-${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}-${CPU_TAG}-r${{ github.run_number }}"
+          # 标签直接用归档步骤算好的 PKGBASE，不再自己拼一遍（少一处可能算错的地方）
+          TAG="${PKGBASE}-r${{ github.run_number }}"
           ASSET="$PKG"
 
           test -s "$ASSET" || { echo "❌ 找不到产物 $ASSET"; exit 1; }
@@ -1166,6 +1175,6 @@ jobs:
       - name: 上传产物
         uses: actions/upload-artifact@v5
         with:
-          name: ${{ env.SYSTEM_SLUG }}-${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}-${{ env.CPUFREQ == 'on' && 'cpufreq' || 'fixed891' }}-r${{ github.run_number }}
-          path: ${{ env.SYSTEM_SLUG }}-${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}-*.zip
+          name: ${{ steps.pack.outputs.base }}-r${{ github.run_number }}
+          path: ${{ steps.pack.outputs.pkg }}
           if-no-files-found: error
