@@ -1,7 +1,7 @@
 name: kygs-RK3188
 
 # =============================================================================
-# kygs-RK3188_V 4.3.8  —— aDesk-STD-200H-s（WI3310A_V20）主线 Linux 在线编译
+# kygs-RK3188_V 4.3.9  —— aDesk-STD-200H-s（WI3310A_V20）主线 Linux 在线编译
 #   4×Cortex-A9 / 1GB DDR3 / 4GB eMMC / RTL8201F / MS7210 HDMI / ES8316 / Mali-400
 #
 # 一次构建产出（每个发行版各一份）：
@@ -124,8 +124,8 @@ env:
   # 系统版本：这三处必须一致 —— 本文件的 SYSTEM_VERSION、仓库里的 VERSION 首行、
   # 打进系统的 /etc/rk3188-release。改版本只改这两行 + VERSION，构建第一步会核对。
   # 文件名里不能带空格，所以另有 SYSTEM_SLUG（少一个空格，其它完全相同）。
-  SYSTEM_VERSION: "kygs-RK3188_V 4.3.8"
-  SYSTEM_SLUG: "kygs-RK3188_V4.3.8"
+  SYSTEM_VERSION: "kygs-RK3188_V 4.3.9"
+  SYSTEM_SLUG: "kygs-RK3188_V4.3.9"
 
 jobs:
   # ---------------------------------------------------------------- 构建矩阵
@@ -1059,6 +1059,22 @@ jobs:
             fi
             echo "   ✓ $f"
           done
+          # 勾了无线就必须真有固件：4.3.8 现场就是 wpa_supplicant 在、/lib/firmware 全空，
+          # 插卡只报 "Direct firmware load failed"。把缺失变成构建失败，别让这种镜像出厂。
+          if [ "$WIFI_ON" = "on" ]; then
+            FWOK=0
+            sudo debugfs -R "stat /lib/firmware/regulatory.db" out/rootfs.img 2>/dev/null \
+              | grep -q "Inode:" && FWOK=1
+            sudo debugfs -R "ls /lib/firmware" out/rootfs.img 2>/dev/null \
+              | grep -qE 'rtw88|rtlwifi|mt76' && FWOK=1
+            if [ "$FWOK" = "1" ]; then
+              echo "   ✓ 无线固件在位（/lib/firmware 有 rtw88/rtlwifi/mt76 或 regulatory.db）"
+            else
+              echo "❌ WIFI_ON=on，但 rootfs 的 /lib/firmware 里没有无线固件"
+              echo "   看构建日志里「2b. USB 无线网卡」段的 ❌ 行，通常是 rootfs 空间不足或源里没有固件包"
+              exit 1
+            fi
+          fi
           echo "✅ rootfs.img 就绪（label=rootfs，关键文件齐全）"
 
       - name: 归档说明与产物
