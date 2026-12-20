@@ -260,6 +260,59 @@ setup_qemu() {
   log "qemu-arm-static 就位"
 }
 
+# ---------------------------------------------------------------- 无线固件（宿主机侧）
+# 为什么放在宿主机、而不是 chroot 里：linux-firmware 的 deb 在 Ubuntu 22.04 上约 430MB，
+# 塞进 1G 的 rootfs 里下载，十有八九中途 ENOSPC —— 而 apt 只回一行错，看着像"源里没这个包"。
+# 宿主机（runner）磁盘 14GB+，在这里取、筛、再拷进 $MNT/lib/firmware，rootfs 只花约 30MB。
+fetch_wifi_firmware() {
+  local d=/tmp/rk3188-fw
+  local dl="$d/deb" ex="$d/x"
+  local pkgs="linux-firmware firmware-realtek firmware-misc-nonfree firmware-atheros"
+  local p f n=0
+  $SUDO rm -rf "$d"; mkdir -p "$dl" "$ex"
+
+  log "取无线固件（宿主机上做，deb 不落 rootfs）"
+  for p in $pkgs; do
+    if ( cd "$dl" && $SUDO apt-get download "$p" ) >>/tmp/fw-host.log 2>&1; then
+      log "  取到 $p（$(du -h "$dl"/*.deb 2>/dev/null | tail -1 | cut -f1)）"
+    fi
+  done
+  if ! ls "$dl"/*.deb >/dev/null 2>&1; then
+    warn "宿主机一个固件包都没取到（host 源里没有 / 没 apt-get update），交给 chroot 内再试"
+    tail -3 /tmp/fw-host.log 2>/dev/null | sed 's/^/      /'
+    return 0
+  fi
+
+  for f in "$dl"/*.deb; do
+    dpkg-deb --fsys-tarfile "$f" \
+      | tar -x -C "$ex" --wildcards --warning=no-unknown-keyword \
+          '*/firmware/rtlwifi/*' '*/firmware/rtw88/*' '*/firmware/rtl_nic/*' \
+          '*/firmware/mt76/*' '*/firmware/mt7601u.bin' \
+          '*/firmware/regulatory.db' '*/firmware/regulatory.db.p7s' \
+          '*/firmware/htc_7010.fw' '*/firmware/htc_9271.fw' \
+          2>/dev/null || true
+  done
+
+  $SUDO mkdir -p "$MNT/lib/firmware"
+  for p in rtlwifi rtw88 rtl_nic mt76; do
+    local src
+    src=$(find "$ex" -type d -name "$p" 2>/dev/null | head -1)
+    [ -n "$src" ] && $SUDO cp -a "$src" "$MNT/lib/firmware/"
+  done
+  for p in regulatory.db regulatory.db.p7s mt7601u.bin htc_7010.fw htc_9271.fw; do
+    local src
+    src=$(find "$ex" -type f -name "$p" 2>/dev/null | head -1)
+    [ -n "$src" ] && $SUDO cp -a "$src" "$MNT/lib/firmware/"
+  done
+  n=$(find "$MNT/lib/firmware" -type f 2>/dev/null | wc -l)
+  if [ "$n" -gt 0 ]; then
+    log "  固件已拷进 rootfs：${n} 个文件，$(du -sh "$MNT/lib/firmware" 2>/dev/null | cut -f1)"
+  else
+    warn "  解出来是空的（deb 里没有预期成员），交给 chroot 内再试"
+  fi
+  $SUDO rm -rf "$d"
+}
+
 # ---------------------------------------------------------------- 镜像
 mk_fs_img() {
   log "创建 ${ROOTFS_SIZE} 的 ext4 镜像（label=${ROOTFS_LABEL}）"
@@ -468,7 +521,7 @@ audit_rootfs() {
     || { echo "❌ rtc 脚本里没有按 hym8563 名字匹配"; FAIL=1; }
   # 版本文件：内容必须与 workflow 传进来的 SYSTEM_VERSION 一致
   if [ -f "$MNT/etc/rk3188-release" ]; then
-    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.9}\"" "$MNT/etc/rk3188-release" \
+    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.12}\"" "$MNT/etc/rk3188-release" \
       || { echo "❌ /etc/rk3188-release 里的版本号与构建传入的不一致"; FAIL=1; }
   else
     echo "❌ 缺 /etc/rk3188-release"; FAIL=1
@@ -666,34 +719,86 @@ if [ "$WITH_WIFI" = "yes" ]; then
   # 报错长得像这样：tar: ./lib/firmware/brcm: Cannot mkdir: No space left on device
   if [ "$DRY" = "1" ]; then
       echo "  [dry] apt-get download linux-firmware，再按成员名流式筛选 rtlwifi/rtw88/rtl_nic/mt76/regulatory.db"
+  elif [ -d /lib/firmware/rtw88 ] || [ -d /lib/firmware/rtlwifi ] || [ -f /lib/firmware/regulatory.db ]; then
+      # 外层 fetch_wifi_firmware 已经把固件拷进来了（deb 没落 rootfs），这里不必再下一遍
+      echo "  → 固件已由外层预置：$(find /lib/firmware -maxdepth 1 -mindepth 1 2>/dev/null | wc -l) 项，跳过下载"
   else
-      # ① 先看磁盘：deb 本体（约 250~350MB）+ 筛出的固件（约 30MB）都要落在 rootfs 里
+      # ① 先腾地方：前面 apt 装包留下的 .deb 缓存就压在同一个分区里（几百 MB），
+      #    不清掉直接算可用空间，很容易把"空间不足"误判成"包取不到"。
+      run apt-get clean || true
       AVAIL_MB=$(df -Pk / | awk 'NR==2 {print int($4/1024)}')
+
+      # ② 下载落地位置：deb 本体是几百 MB —— Ubuntu 22.04 的 linux-firmware 约 430MB，
+      #    Debian 的 firmware-misc-nonfree 也有几百 MB。1G 的 rootfs 里放它，
+      #    十有八九是下载途中 ENOSPC，而 apt 的报错只给一行，看起来像"源里没有"。
+      #    所以优先用 /dev/shm（chroot 里通常能看到宿主机的内存盘，不占 rootfs）。
+      FWSZ=$(apt-cache show linux-firmware 2>/dev/null | awk '/^Size:/{print int($2/1048576); exit}')
+      [ -z "$FWSZ" ] && FWSZ=0
+      NEED_MB=$((FWSZ + 60))
+      [ "$NEED_MB" -lt 200 ] && NEED_MB=200
+      echo "  [固件] rootfs 可用 ${AVAIL_MB}MB；deb 约 ${FWSZ}MB，按 ${NEED_MB}MB 预留"
+
+      # (a) 首选：在 chroot 里自己挂一块 tmpfs（内存盘）放 deb。
+      #     GitHub runner 有 7GB 内存，挂 1G 出来绰绰有余；deb 放内存盘，
+      #     rootfs 一个字节都不动 —— 这是 1G 镜像能处理 430MB deb 的正解。
+      #     /dev/shm 不能指望：本机实测只有 64MB（systemd 默认值），正好放不下。
+      DL=""
+      MOUNTED_FW=""
+      if command -v mount >/dev/null 2>&1; then
+          mkdir -p /mnt/fwdl 2>/dev/null
+          TMPFS_MB=$((NEED_MB + 100))
+          [ "$TMPFS_MB" -gt 1024 ] && TMPFS_MB=1024
+          if mount -t tmpfs -o size=${TMPFS_MB}M tmpfs /mnt/fwdl 2>/dev/null; then
+              DL="/mnt/fwdl"; MOUNTED_FW=yes
+              echo "  [固件] 已挂 tmpfs 到 /mnt/fwdl（${TMPFS_MB}MB，内存盘，不占 rootfs）"
+          else
+              echo "  · 挂 tmpfs 失败（chroot 无 CAP_SYS_ADMIN？），改用现成目录"
+          fi
+      fi
+      # (b) 退路：/dev/shm（常见只有 64MB，够就好）；再不行才落到 rootfs 的 /tmp。
+      if [ -z "$DL" ]; then
+          for cand in /dev/shm /tmp; do
+              C_AVAIL=$(df -Pk "$cand" 2>/dev/null | awk 'NR==2 {print int($4/1024)}')
+              [ -z "$C_AVAIL" ] && continue
+              if [ "$C_AVAIL" -ge "$NEED_MB" ]; then
+                  DL="$cand/rk3188-fw"; mkdir -p "$DL"
+                  echo "  [固件] 下载目录 $DL（可用 ${C_AVAIL}MB）"
+                  break
+              fi
+              echo "  · $cand 只有 ${C_AVAIL}MB，放不下 ${NEED_MB}MB"
+          done
+      fi
+
       FW_FAIL=""
-      if [ "$AVAIL_MB" -lt 400 ]; then
-          FW_FAIL="rootfs 只剩 ${AVAIL_MB}MB，放不下固件 deb（约 300MB）"
+      PKGS_OK=""
+      if [ -z "$DL" ]; then
+          FW_FAIL="没有放得下 deb 的目录（/dev/shm 与 rootfs 都不足 ${NEED_MB}MB）"
       else
-          # ② 取包：不同发行版对固件的拆法完全不一样 —— Ubuntu 是整包 linux-firmware；
-          #    Debian 12 没有这个名字，拆成 firmware-realtek / firmware-misc-nonfree 等，
-          #    `apt-get download linux-firmware` 会直接失败。
-          #    4.3.8 及以前只试这一个名字，失败后只 echo 一句警告就往下走 ——
-          #    结果镜像里 wpasupplicant 在、固件全无（4.3.8 现场 syscheck 就是这么暴露的）。
-          #    现在把可能的名字都试一遍，取到哪个用哪个。
-          rm -f /tmp/*firmware*.deb /tmp/fwdl.log
+          # ③ 取包：不同发行版对固件的拆法完全不一样 —— Ubuntu 是整包 linux-firmware；
+          #    Debian 12 拆成 firmware-realtek / firmware-misc-nonfree 等，
+          #    `apt-get download linux-firmware` 直接失败。
+          rm -f "$DL"/*.deb /tmp/fwdl.log
           for pkg in linux-firmware firmware-realtek firmware-misc-nonfree firmware-atheros; do
-              if ( cd /tmp && apt-get download "$pkg" ) >>/tmp/fwdl.log 2>&1; then
-                  echo "  → 已取到 ${pkg}"
+              if ( cd "$DL" && apt-get download "$pkg" ) >>/tmp/fwdl.log 2>&1; then
+                  PKGS_OK="$PKGS_OK $pkg"
+                  echo "  → 取到 ${pkg}（$(du -h "$DL"/*.deb 2>/dev/null | tail -1 | cut -f1)）"
               else
-                  echo "  · ${pkg} 取不到（这个源里没有，正常）"
+                  echo "  · ${pkg} 拿不到：$(tail -1 /tmp/fwdl.log 2>/dev/null | cut -c1-90)"
               fi
           done
-          DEBS=$(ls -1 /tmp/*firmware*.deb 2>/dev/null || true)
+          DEBS=$(ls -1 "$DL"/*.deb 2>/dev/null || true)
           if [ -z "$DEBS" ]; then
-              FW_FAIL="一个固件包都没下到"
+              FW_FAIL="一个固件 deb 都没拿到（源里没有这几个包名 / 索引没更新 / 网络不通）"
+              echo "  [固件] 源里这几个名字的情况（none = 根本没有）："
+              for pkg in linux-firmware firmware-realtek firmware-misc-nonfree; do
+                  echo "         $pkg: $(apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/{print $2; exit}' || echo '?')"
+              done
+              echo "  [固件] 已启用组件：$(grep -h '^deb ' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null | awk '{print $3":"$4}' | sort -u | tr '\n' ' ')"
+              echo "  [固件] apt 最后 3 行：" ; tail -3 /tmp/fwdl.log 2>/dev/null | sed 's/^/         /'
           else
               rm -rf /tmp/fwx && mkdir -p /tmp/fwx
-              # ③ 边解边筛：通配符里的 * 能跨 '/'，写成 '*/firmware/rtlwifi/*' 既能命中
-              #    ./lib/firmware/...，也能命中 ./usr/lib/firmware/...（各版本打包路径不一）。
+              # ④ 边解边筛：* 能跨 '/'，'*/firmware/rtlwifi/*' 同时命中
+              #    ./lib/firmware/... 与 ./usr/lib/firmware/... 两种打包布局。
               for d in $DEBS; do
                   dpkg-deb --fsys-tarfile "$d" \
                     | tar -x -C /tmp/fwx --wildcards --warning=no-unknown-keyword \
@@ -708,39 +813,47 @@ if [ "$WITH_WIFI" = "yes" ]; then
                         '*/firmware/htc_9271.fw' \
                         2>/dev/null || true
               done
-              # ④ 落地：不假设解出来是 lib/firmware 还是 usr/lib/firmware，按目录名找
+              # ⑤ 落地：不假设解出来是 lib/firmware 还是 usr/lib/firmware，按目录名找
               mkdir -p /lib/firmware
               N_FW=0
               for k in rtlwifi rtw88 rtl_nic mt76; do
                   SRC=$(find /tmp/fwx -type d -name "$k" 2>/dev/null | head -1)
                   if [ -n "$SRC" ]; then
-                      cp -a "$SRC" /lib/firmware/
+                      cp -a "$SRC" /lib/firmware/ 2>/dev/null || true
                       N_FW=$((N_FW + $(find "/lib/firmware/$k" -type f 2>/dev/null | wc -l)))
                   fi
               done
               for f in regulatory.db regulatory.db.p7s mt7601u.bin htc_7010.fw htc_9271.fw; do
                   SRC=$(find /tmp/fwx -type f -name "$f" 2>/dev/null | head -1)
                   if [ -n "$SRC" ]; then
-                      cp -a "$SRC" /lib/firmware/
+                      cp -a "$SRC" /lib/firmware/ 2>/dev/null || true
                       N_FW=$((N_FW + 1))
                   fi
               done
-              rm -rf /tmp/fwx /tmp/*firmware*.deb
+              rm -rf /tmp/fwx "$DL"
+              if [ -n "$MOUNTED_FW" ]; then umount /mnt/fwdl 2>/dev/null || true; fi
               if [ "$N_FW" -gt 0 ]; then
                   echo "  → 固件已就位：${N_FW} 个文件，/lib/firmware 共 $(du -sh /lib/firmware 2>/dev/null | cut -f1)；rootfs 剩余 $(df -Pk / | awk 'NR==2 {print int($4/1024)}')MB"
+                  echo "     目录：$(ls -d /lib/firmware/*/ 2>/dev/null | xargs -n1 basename 2>/dev/null | tr '\n' ' ')"
               else
-                  FW_FAIL="包下到了，但里面没有要找的成员（模板名对不上？）"
+                  FW_FAIL="deb 下到了，但里面没有要找的成员（成员名不匹配）"
+                  echo "  [固件] 这个 deb 里的固件成员长这样（前 8 条）："
+                  dpkg-deb -c "$(printf '%s' "$DEBS" | head -1)" 2>/dev/null \
+                      | grep -E 'firmware/' | head -8 | sed 's/^/         /'
               fi
           fi
       fi
 
       # 装不上就明确报错并留标记：build.yml 会在镜像里断言，缺固件直接构建失败，
-      # 不让"wpa_supplicant 在、固件全无"的镜像再流出去。
+      # 不让"wpa_supplicant 在、固件全无"的镜像再流出去。原因写进文件，
+      # 最后那道闸会把原因原样打出来（不然日志尾部只剩一句"没有可用固件"）。
       if [ -n "$FW_FAIL" ]; then
+          [ -n "$MOUNTED_FW" ] && { umount /mnt/fwdl 2>/dev/null || true; }
           echo "  ❌ 无线固件没装上：$FW_FAIL"
+          echo "     可用空间 rootfs=${AVAIL_MB}MB deb≈${FWSZ}MB 下载目录=${DL:-无} 成功的包：${PKGS_OK:-无}"
+          echo "     内存：$(free -m 2>/dev/null | awk '/Mem:/{print "总"$2"MB 可用"$7"MB"}')；/dev/shm：$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2{print int($4/1024)"MB"}')"
           echo "     后果：驱动能加载，插卡却卡在 'Direct firmware load failed'，永远不出 wlan0。"
-          echo "     处理：把 rootfs_size 调到 2G 重编；或换一个能取到固件包的软件源。"
-          [ -s /tmp/fwdl.log ] && echo "     apt 最后一句：$(tail -1 /tmp/fwdl.log)"
+          printf '%s\n' "$FW_FAIL" > /tmp/.rk3188-fw-reason
           $SUDO touch /tmp/.rk3188-wifi-firmware-missing
       fi
   fi
@@ -2118,7 +2231,9 @@ rm -f "$R/tmp/build_rootfs.sh" 2>/dev/null || true
 # 现场排查成本远高于让 CI 红一次。
 if [ -f /tmp/.rk3188-wifi-firmware-missing ]; then
     echo "❌ 构建终止：勾了「USB 无线网卡」，但 /lib/firmware 里没有可用固件。"
-    echo "   → 把 rootfs_size 调到 2G 重编（deb 本体就要 300MB），或换源。"
+    [ -s /tmp/.rk3188-fw-reason ] && echo "   原因：$(cat /tmp/.rk3188-fw-reason)"
+    echo "   → 往上翻「2b. USB 无线网卡」段，那里有空间、包名、apt 原话三组数。"
+    echo "   → 若是空间不足：rootfs_size 调 2G 重编；若是包名/源问题：看那段的 apt-cache policy 输出。"
     exit 1
 fi
 
@@ -2147,6 +2262,9 @@ fetch_base
 mk_fs_img
 mount_fs_img
 trap 'umount_fs_img' EXIT INT TERM
+
+# 无线固件：在宿主机上取好塞进镜像（rootfs 只有 1G，装不下 430MB 的 deb）
+[ "$WITH_WIFI" = "yes" ] && [ "$DRY_RUN" != "1" ] && fetch_wifi_firmware
 
 # ---- 先确认 armhf 能真跑起来（binfmt/qemu 没生效就在这一步停住）----
 $SUDO chroot "$MNT" /bin/true || die "armhf chroot 起不来（qemu-arm / binfmt 未生效）"
@@ -2183,7 +2301,7 @@ fi
 # ---- 版本信息：/etc/rk3188-release（机器可读）+ /etc/issue（登录横幅）----
 # 三处版本必须一致：workflow 的 SYSTEM_VERSION、仓库 VERSION 首行、这里的文件内容。
 # 构建第一步已经核对过前两处，这里把第三个写进去。
-SYSTEM_VERSION="kygs-RK3188_V 4.3.9"
+SYSTEM_VERSION="kygs-RK3188_V 4.3.12"
 SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.3.7  →  kygs-RK3188
 SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.3.7  →  4.2.0
 case "${INSTALL_MESA}" in yes|YES|true|1) GPU_ONOFF=on ;; *) GPU_ONOFF=off ;; esac

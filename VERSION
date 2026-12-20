@@ -1,8 +1,8 @@
-kygs-RK3188_V 4.3.9
-===================
+kygs-RK3188_V 4.3.12
+====================
 
 系统名称 : kygs-RK3188
-版本号   : 4.3.9（正式版）
+版本号   : 4.3.12（正式版）
 发布日期 : 2026-12-20
 适用硬件 : aDesk-STD-200H-s（板号 WI3310A_V20，PCB 丝印 A6E051138A）
            RK3188 四核 Cortex-A9 / 1GB DDR3 / 4GB eMMC
@@ -84,6 +84,56 @@ kygs-RK3188_V 4.3.9
 ------------------------------------------------------------------
 五、变更记录
 ------------------------------------------------------------------
+4.3.12 固件改在宿主机上取（deb 根本不进 rootfs）。
+
+       · 现场数据：Ubuntu 22.04.5，源是 huaweicloud ubuntu-ports，jammy main 齐；
+         但 apt-cache policy 四个固件包全 Candidate=none。
+         这不是"源里没有"——构建收尾时清了 /var/lib/apt/lists（第 20 段），
+         板上自然查不到；构建期 2b 阶段列表是在的（wpasupplicant 就是那时装的）。
+         所以之前失败只可能是空间：430MB 的 deb 塞 1G 的 rootfs。
+       · 改法（治本）：新增 fetch_wifi_firmware()，在**宿主机 runner**上
+         apt-get download + 流式筛选 + 拷进已挂载的 $MNT/lib/firmware。
+         runner 磁盘 14GB+，deb 不落 rootfs，1G 镜像再也不用为它腾地方。
+       · 内层 2b 先看 /lib/firmware 有没有货：有就跳过下载（只装 wpasupplicant 等工具），
+         没有才走原来的 tmpfs/dev/shm//tmp 兜底逻辑。两道闸保留。
+       · 顺手修一个真 bug：`local d=/x dl="$d/y"` 在 set -u 下会炸
+         （bash 先展开后赋值 → "d: unbound variable"），拆成两行。
+         这个坑用假 apt 跑函数时当场复现，改后才通过。
+
+4.3.11 固件 deb 落到自挂的 tmpfs 上（/dev/shm 只有 64MB，指望不上）。
+
+       · 现场数据：/dev/shm 只有 64MB（systemd 默认），而 linux-firmware 的 deb
+         约 430MB —— 4.3.10 把 /dev/shm 排在第一位，实际永远选不中。
+       · 改法：先 `mount -t tmpfs -o size=<deb+100>M tmpfs /mnt/fwdl`，
+         deb 落内存盘，rootfs 一个字节不动；挂不上（chroot 无 CAP_SYS_ADMIN）
+         再按 /dev/shm → /tmp 退。用完 rm + umount，失败路径也 umount。
+       · 失败日志补 free -m、/dev/shm 大小、下载目录与成功的包。
+       · syscheck 在 "USB_WIFI=on 但没固件" 时自动把体检数据打出来：
+         df、free、三个固件包的 Candidate 与 Size、已启用组件 —— 以后不用手敲。
+
+4.3.10 固件下载改成"放到内存盘"，并把失败原因写进最后那道闸。
+
+       · 现场：4.3.9 第 12 次构建在收尾处红 ——
+         "构建终止：勾了「USB 无线网卡」，但 /lib/firmware 里没有可用固件"。
+         但那句只说"没固件"，不说为什么；原因在 2b 段的日志里，滚上去了。
+
+       · 最可能的根因（按量算出来的）：deb 本体太大。Ubuntu 22.04 的
+         linux-firmware 约 430MB，Debian 的 firmware-misc-nonfree 也是几百 MB。
+         以前固定下到 /tmp（就是那个 1G 的 rootfs），4.3.9 的门槛写死 400MB，
+         430MB 的包在 380MB 空闲上必然 ENOSPC —— 而 apt 只回一行错，
+         被记成"一个 deb 都没拿到"，看着像"源里没有这个包"。
+
+       · 改法一：下载目录不再写死 /tmp。先读 apt-cache show 的 Size 估出要多少，
+         再按 /dev/shm → /tmp 的顺序挑第一个放得下的目录。/dev/shm 是 chroot 里
+         看得见的宿主内存盘（GitHub runner 上通常几 GB），deb 落在那里不占 rootfs。
+         两个都不够才失败，且失败时把两边剩余空间和需要多少都打出来。
+
+       · 改法二：失败原因写进 /tmp/.rk3188-fw-reason，最后那道闸原样打印，
+         并补一句"往上翻 2b 段"。同时 2b 段会打印 apt-cache policy 的 Candidate
+         与已启用组件（main / non-free-firmware 有没有），包名/源的问题一眼可见。
+
+       · 没动的东西：解包筛选（*/firmware/xxx/*）、按目录名落地、两道闸的逻辑。
+
 4.3.9  4.3.8 现场验收报回来的问题一次收口（无固件 / 假警报 / 误读 891MHz）。
 
        · 现场：syscheck 96 PASS、0 FAIL、7 WARN，硬件全绿；但三条信息对不上：

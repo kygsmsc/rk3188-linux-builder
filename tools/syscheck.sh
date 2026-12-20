@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================================
-# syscheck.sh  --  kygs-RK3188_V 4.3.9 系统验收脚本
+# syscheck.sh  --  kygs-RK3188_V 4.3.12 系统验收脚本
 #
 # 用途：刷完系统后，在盒子上跑一遍，逐项确认"硬件都在、驱动都绑上了、
 #       用户态都起来了"。只读检查 + 一个 /root 下的临时写测试，不改任何配置。
@@ -468,6 +468,19 @@ if command -v wpa_supplicant >/dev/null 2>&1; then
     elif [ "$REL_WIFI" = "on" ]; then
         bad "USB_WIFI=on 但这台机器 /lib/firmware 里一个无线固件都没有 —— 插卡会卡在 'Direct firmware load failed'"
         inf "   这是构建期没装进去（rootfs 空间不足或软件源取不到固件包），不是网卡坏了"
+        # 顺手把"为什么装不进"的现场数据打出来：以后不用再手敲一堆命令去问
+        inf "   df: / $(df -h / | awk 'NR==2{print $2" 总 / "$4" 可用"}') ; /dev/shm $(df -h /dev/shm 2>/dev/null | awk 'NR==2{print $2}')"
+        inf "   mem: $(free -m 2>/dev/null | awk '/Mem:/{print "总"$2"MB 可用"$7"MB"}')"
+        for pkg in linux-firmware firmware-realtek firmware-misc-nonfree; do
+            if command -v apt-cache >/dev/null 2>&1; then
+                CAND=$(apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/{print $2; exit}')
+                SZ=$(apt-cache show "$pkg" 2>/dev/null | awk '/^Size:/{printf "%.0fMB", $2/1048576; exit}')
+                inf "   apt: $pkg -> ${CAND:-（无输出）}${SZ:+  ($SZ)}"
+            else
+                inf "   apt: apt-cache 不存在"
+            fi
+        done
+        inf "   组件: $(grep -h '^deb ' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null | awk '{print $4}' | sort -u | tr '\n' ' ' | cut -c1-100)"
     else
         inf "firmware: 未安装（本次构建 USB_WIFI=off）"
     fi
