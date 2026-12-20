@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================================
-# syscheck.sh  --  kygs-RK3188_V 4.3.0 系统验收脚本
+# syscheck.sh  --  kygs-RK3188_V 4.3.2 系统验收脚本
 #
 # 用途：刷完系统后，在盒子上跑一遍，逐项确认"硬件都在、驱动都绑上了、
 #       用户态都起来了"。只读检查 + 一个 /root 下的临时写测试，不改任何配置。
@@ -68,9 +68,9 @@ if [ -f /etc/rk3188-release ]; then
     VF=$(sed -n 's/^VERSION_FULL="\(.*\)"$/\1/p' /etc/rk3188-release)
     [ -n "$VF" ] && inf "VERSION_FULL: $VF"
     case "$VF" in
-        "kygs-RK3188_V 4.3.0") ok "system version is kygs-RK3188_V 4.3.0" ;;
+        "kygs-RK3188_V 4.3.2") ok "system version is kygs-RK3188_V 4.3.2" ;;
         "")                    bad "/etc/rk3188-release has no VERSION_FULL" ;;
-        *)                     warn "system version is <$VF>, expected <kygs-RK3188_V 4.3.0>" ;;
+        *)                     warn "system version is <$VF>, expected <kygs-RK3188_V 4.3.2>" ;;
     esac
     BT=$(sed -n 's/^BUILD_TIME="\(.*\)"$/\1/p' /etc/rk3188-release)
     [ -n "$BT" ] && inf "build time (UTC): $BT"
@@ -126,13 +126,22 @@ inf "model: $(awk -F: '/^model name|^Processor|^Hardware/{gsub(/^ +/,"",$2); pri
 ONLINE=$(cat /sys/devices/system/cpu/online 2>/dev/null)
 inf "cpu online list: $ONLINE"
 
+# 与镜像记录交叉核对：boot.img（dtb 里有没有 OPP 表）和 rootfs（记录构建开关）
+# 必须来自同一次构建。只换了 boot.img 就是"混刷"，功能正常但记录会打架 —— 报出来。
+REL_CPU=$(awk -F'"' '/^CPU_AUTO_FREQ=/{print $2}' /etc/rk3188-release 2>/dev/null)
 if [ -d /sys/devices/system/cpu/cpu0/cpufreq ]; then
-    warn "cpufreq registered -> DVFS is ON, but v20 default is OFF (cpu_dvfs unchecked)"
+    [ "$REL_CPU" = "off" ] && inf "note: cpufreq is registered but /etc/rk3188-release says off -> boot.img 与 rootfs 不是同一次构建（只换了 boot？）"
+else
+    [ "$REL_CPU" = "on" ] && inf "note: release says on but no cpufreq -> boot.img 与 rootfs 不是同一次构建"
+fi
+
+if [ -d /sys/devices/system/cpu/cpu0/cpufreq ]; then
+    warn "cpufreq registered -> DVFS is ON (cpu_auto_freq checked)"
     inf "governor=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)"
     inf "cur_freq=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null)"
     inf "avail=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_frequencies 2>/dev/null)"
 else
-    ok "cpufreq not registered -> DVFS off as designed (cpu_dvfs unchecked)"
+    ok "cpufreq not registered -> DVFS off as designed (cpu_auto_freq unchecked)"
     inf "armclk is fixed by loader; see clock section for the actual rate"
 fi
 

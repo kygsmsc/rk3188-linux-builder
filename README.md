@@ -1,4 +1,4 @@
-# kygs-RK3188_V 4.3.0
+# kygs-RK3188_V 4.3.4
 
 给 **aDesk-STD-200H-s**（RK3188 瘦终端，板号 WI3310A_V20）移植的**主线 Linux** 系统。
 在 GitHub Actions 上在线编译，产出可直接刷进机器的 `boot.img` / `rootfs.img`。
@@ -40,7 +40,13 @@
    | CPU 运行策略 | performance | 只在勾了自动调频时生效 |
    | HDMI 兼容补丁 | 勾 | 老显示器/长线更稳，非排查问题不要关 |
 
-4. 跑完在 **Releases** 页拿包：`kygs-RK3188_V4.3.0-<系统>-<档位>-<策略>.zip`。
+> ⚠️ **点「Re-run jobs」不会读你刚改的勾选**——它原样重跑最初那一次的输入。
+> 改了任何选项（尤其 CPU 自动调频），必须回 Actions 页面重新点 **Run workflow**。
+> 4.3.4 起，输入没传进来（空值）或认不出就**直接构建失败**并在日志里点明这一点；
+> 构建日志里还有一行醒目横幅 `===== CPU 调频：开 / 关 =====`，刷机前先核这一行。
+
+4. 跑完在 **Releases** 页拿包：`kygs-RK3188_V4.3.4-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip`。
+   最后那段是**调频状态**：`cpufreq` = 勾了自动调频、频率会变；`fixed891` = 没勾、固定 891MHz。***扔包前先看这一段***。
    包里是 `boot.img`、`boot-720p.img`、`rootfs.img`、`dtb-*.dtb`、
    `parameter.txt`、`构建说明.txt`、`README.md`、`移植技术手册.md`。
 
@@ -55,7 +61,10 @@
         分区表 parameter.txt → boot 分区写 boot.img → rootfs 分区写 rootfs.img
 
 方式 B  rkdeveloptool（Linux / macOS，命令行）
-        rkdeveloptool db <loader> → wl 0x2000 boot.img → wl 0x18000 rootfs.img
+        rkdeveloptool db <loader>
+        rkdeveloptool wl 0x2000 boot.img      # 扇区 0x2000 = 4MiB
+        rkdeveloptool wl 0xC000 rootfs.img    # 扇区 0xC000 = 24MiB（不是 0x18000！）
+        rkdeveloptool rd
 
 方式 C  已在跑本系统的机器上热更新
         dd if=rootfs.img of=/dev/mmcblk1p1 bs=4M
@@ -63,6 +72,12 @@
 
 `boot.img` 是 1080p60，`boot-720p.img` 是 720p60（原厂原生档）。两档共用同一份
 `rootfs.img`，只换 boot 文件即可。
+
+> **偏移别写错**：`rkdeveloptool wl` 的第三个参数是**扇区号**，不是字节。
+> rootfs 必须落在 **0xC000 扇区（24MiB）**——这是内核 cmdline 里
+> `blkdevparts=mmcblk1:-@24M(rootfs)` 写死的起点。写到 0x18000（48MiB）会
+> 出现"刷写成功、开机卡在 unknown-block(0,0)"，因为 root= 指向的地方没有文件系统。
+> 早期文档误写成 0x18000，已在这一版改正。
 
 ---
 

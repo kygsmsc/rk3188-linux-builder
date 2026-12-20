@@ -422,12 +422,12 @@
 };
 
 /* ===================================================================
- * CPU 调频（DVFS）—— 由页面上 cpu_dvfs 勾选框决定，DTS 本身保持"开着"
+ * CPU 调频（DVFS）—— 由页面上 cpu_auto_freq 勾选框决定，DTS 本身保持"开着"
  * ---------------------------------------------------------------
  * 这里写的是 cpufreq-dt 能正常工作的形态（cpu-supply 绑 vdd_cpu，
  * operating-points-v2 用 rk3188.dtsi 自带的那张表）。
  *
- * 当页面上 cpu_dvfs **不勾**（默认）时，构建脚本会在拷进内核树的那份
+ * 当页面上 cpu_auto_freq **不勾**（默认）时，构建脚本会在拷进内核树的那份
  * DTS 末尾追加四条 /delete-property/ operating-points-v2，并把 vdd_cpu
  * 钉成 1.35V —— 那时 cpufreq-dt 不注册、armclk 不再变化。做法抄自同芯片
  * 参考项目 rk3188-tvbox-debian（开博尔 KIUI-3188）。
@@ -436,7 +436,7 @@
  * 分钟就死、轻载能撑 21~34 分钟 —— 死亡间隔随负载变。参考项目关掉一切
  * 动态电源行为后长期稳定，两者形成直接对照，值得验证。
  *
- * 勾上 cpu_dvfs 就是 v18/v19 的老行为（cpu_max_mhz 与 性能/省电 策略才有意义）。
+ * 勾上 cpu_auto_freq 就是 v18/v19 的老行为（cpu_max_speed 与 性能/省电 策略才有意义）。
  *
  * 开机后确认到底是哪种形态：
  *   ls /sys/devices/system/cpu/cpu0/cpufreq        # 目录在 = 调频开着
@@ -511,7 +511,7 @@
 			 * 这里放成 850mV~1.4V，让 OPP 表全部频点可用，最高 1.608GHz。
 			 * 若换到供电能力不同的板子，改这两个值即可，不用动内核。
 			 *
-			 * 当页面 cpu_dvfs 不勾时，构建脚本会在 DTS 末尾追加
+			 * 当页面 cpu_auto_freq 不勾时，构建脚本会在 DTS 末尾追加
 			 *   &vdd_cpu { regulator-min-microvolt = <1350000>;
 			 *              regulator-max-microvolt = <1350000>; };
 			 * 把这一路钉死（那时已经没有调频，钉 1.35V 覆盖全部频点）。 */
