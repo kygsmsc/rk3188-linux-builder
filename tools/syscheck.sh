@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================================
-# syscheck.sh  --  kygs-RK3188_V 4.3.13 系统验收脚本
+# syscheck.sh  --  kygs-RK3188_V 4.3.14 系统验收脚本
 #
 # 用途：刷完系统后，在盒子上跑一遍，逐项确认"硬件都在、驱动都绑上了、
 #       用户态都起来了"。只读检查 + 一个 /root 下的临时写测试，不改任何配置。
@@ -464,7 +464,14 @@ if command -v wpa_supplicant >/dev/null 2>&1; then
     done
     REL_WIFI=$(awk -F'"' '/^USB_WIFI=/{print $2}' /etc/rk3188-release 2>/dev/null)
     if [ "$NFW" -gt 0 ]; then
-        ok "wireless firmware present: ${NFW} files（rtw88=$([ -d /lib/firmware/rtw88 ] && echo yes || echo no) rtlwifi=$([ -d /lib/firmware/rtlwifi ] && echo yes || echo no) regdb=$([ -f /lib/firmware/regulatory.db ] && echo yes || echo no)）"
+        ok "wireless firmware present: ${NFW} files（rtw88=$([ -d /lib/firmware/rtw88 ] && echo yes || echo no) rtlwifi=$([ -d /lib/firmware/rtlwifi ] && echo yes || echo no)）"
+        # regulatory.db 来自 wireless-regdb 包，和 linux-firmware 不是一回事；
+        # 缺了它 cfg80211 只用 00 世界域：2.4G 能连，5G 多数信道判非法。
+        if [ -f /lib/firmware/regulatory.db ]; then
+            ok "regulatory.db present（法规域正常，5G 信道可用）"
+        else
+            warn "缺 regulatory.db —— 只能用 00 世界域，5G 多数信道会被判非法（装上 wireless-regdb 即解决）"
+        fi
     elif [ "$REL_WIFI" = "on" ]; then
         bad "USB_WIFI=on 但这台机器 /lib/firmware 里一个无线固件都没有 —— 插卡会卡在 'Direct firmware load failed'"
         inf "   这是构建期没装进去（rootfs 空间不足或软件源取不到固件包），不是网卡坏了"

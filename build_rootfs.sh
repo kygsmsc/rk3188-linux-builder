@@ -267,7 +267,10 @@ setup_qemu() {
 fetch_wifi_firmware() {
   local d=/tmp/rk3188-fw
   local dl="$d/deb" ex="$d/x"
-  local pkgs="linux-firmware firmware-realtek firmware-misc-nonfree firmware-atheros"
+  # regulatory.db 不在 linux-firmware 里 —— 它是 wireless-regdb 包的东西。
+  # 少了它 cfg80211 只会用 00 世界域：2.4G 还能连，5G 大多数信道直接判非法，
+  # 现象是"能连上但搜不到/连不上 5G"。
+  local pkgs="linux-firmware wireless-regdb firmware-realtek firmware-misc-nonfree firmware-atheros"
   local p f n=0
   $SUDO rm -rf "$d"; mkdir -p "$dl" "$ex"
 
@@ -304,6 +307,9 @@ fetch_wifi_firmware() {
     src=$(find "$ex" -type f -name "$p" 2>/dev/null | head -1)
     [ -n "$src" ] && $SUDO cp -a "$src" "$MNT/lib/firmware/"
   done
+  if [ ! -f "$MNT/lib/firmware/regulatory.db" ]; then
+    warn "  缺 regulatory.db（wireless-regdb 没取到）：cfg80211 只能用 00 世界域，5G 多数信道不可用"
+  fi
   n=$(find "$MNT/lib/firmware" -type f 2>/dev/null | wc -l)
   if [ "$n" -gt 0 ]; then
     log "  固件已拷进 rootfs：${n} 个文件，$(du -sh "$MNT/lib/firmware" 2>/dev/null | cut -f1)"
@@ -521,7 +527,7 @@ audit_rootfs() {
     || { echo "❌ rtc 脚本里没有按 hym8563 名字匹配"; FAIL=1; }
   # 版本文件：内容必须与 workflow 传进来的 SYSTEM_VERSION 一致
   if [ -f "$MNT/etc/rk3188-release" ]; then
-    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.13}\"" "$MNT/etc/rk3188-release" \
+    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.14}\"" "$MNT/etc/rk3188-release" \
       || { echo "❌ /etc/rk3188-release 里的版本号与构建传入的不一致"; FAIL=1; }
   else
     echo "❌ 缺 /etc/rk3188-release"; FAIL=1
@@ -778,7 +784,7 @@ if [ "$WITH_WIFI" = "yes" ]; then
           #    Debian 12 拆成 firmware-realtek / firmware-misc-nonfree 等，
           #    `apt-get download linux-firmware` 直接失败。
           rm -f "$DL"/*.deb /tmp/fwdl.log
-          for pkg in linux-firmware firmware-realtek firmware-misc-nonfree firmware-atheros; do
+          for pkg in linux-firmware wireless-regdb firmware-realtek firmware-misc-nonfree firmware-atheros; do
               if ( cd "$DL" && apt-get download "$pkg" ) >>/tmp/fwdl.log 2>&1; then
                   PKGS_OK="$PKGS_OK $pkg"
                   echo "  → 取到 ${pkg}（$(du -h "$DL"/*.deb 2>/dev/null | tail -1 | cut -f1)）"
@@ -790,7 +796,7 @@ if [ "$WITH_WIFI" = "yes" ]; then
           if [ -z "$DEBS" ]; then
               FW_FAIL="一个固件 deb 都没拿到（源里没有这几个包名 / 索引没更新 / 网络不通）"
               echo "  [固件] 源里这几个名字的情况（none = 根本没有）："
-              for pkg in linux-firmware firmware-realtek firmware-misc-nonfree; do
+              for pkg in linux-firmware wireless-regdb firmware-realtek firmware-misc-nonfree; do
                   echo "         $pkg: $(apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/{print $2; exit}' || echo '?')"
               done
               echo "  [固件] 已启用组件：$(grep -h '^deb ' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null | awk '{print $3":"$4}' | sort -u | tr '\n' ' ')"
@@ -2301,7 +2307,7 @@ fi
 # ---- 版本信息：/etc/rk3188-release（机器可读）+ /etc/issue（登录横幅）----
 # 三处版本必须一致：workflow 的 SYSTEM_VERSION、仓库 VERSION 首行、这里的文件内容。
 # 构建第一步已经核对过前两处，这里把第三个写进去。
-SYSTEM_VERSION="kygs-RK3188_V 4.3.13"
+SYSTEM_VERSION="kygs-RK3188_V 4.3.14"
 SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.3.7  →  kygs-RK3188
 SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.3.7  →  4.2.0
 case "${INSTALL_MESA}" in yes|YES|true|1) GPU_ONOFF=on ;; *) GPU_ONOFF=off ;; esac

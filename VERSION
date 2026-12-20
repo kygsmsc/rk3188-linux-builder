@@ -1,8 +1,8 @@
-kygs-RK3188_V 4.3.13
+kygs-RK3188_V 4.3.14
 ====================
 
 系统名称 : kygs-RK3188
-版本号   : 4.3.13（正式版）
+版本号   : 4.3.14（正式版）
 发布日期 : 2026-12-20
 适用硬件 : aDesk-STD-200H-s（板号 WI3310A_V20，PCB 丝印 A6E051138A）
            RK3188 四核 Cortex-A9 / 1GB DDR3 / 4GB eMMC
@@ -26,12 +26,19 @@ kygs-RK3188_V 4.3.13
     2) .github/workflows/build.yml 的 SYSTEM_VERSION / SYSTEM_SLUG
     3) 系统内 /etc/rk3188-release 的 VERSION_FULL
 
-  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.3.13（少一个空格，
-  其余完全相同）。固件包名即 kygs-RK3188_V4.3.13-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip。
+  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.3.14（少一个空格，
+  其余完全相同）。固件包名即 kygs-RK3188_V4.3.14-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip。
 
 ------------------------------------------------------------------
-二、4.3.13 包含什么
+二、4.3.14 包含什么
 ------------------------------------------------------------------
+本版只做一件事：把 wireless-regdb 补进镜像（regulatory.db）。
+  4.3.12 现场：77 个固件文件在位，rtw88/rtlwifi 都有，唯独 regdb=no。
+  regulatory.db 是 wireless-regdb 包的，不在 linux-firmware 里，所以通配符命中不了。
+  缺它的后果是"只能 2.4G"：cfg80211 退回 00 世界域，5G 信道被判非法。
+  改了三处：取包清单加 wireless-regdb；build.yml 闸门要求"驱动固件 + regdb 都要"；
+  syscheck 把 regdb 单列一行（缺了给 WARN 并指明去处）。详见文末 4.3.14 条目。
+
 内核与设备树
   · 完整板级设备树，逐节点对齐原厂 Android 3.0.36 的驱动加载顺序
   · RK808 稳压器 12 路、eMMC（48MHz SDR；DDR 会读盘报错，禁用）、
@@ -84,6 +91,22 @@ kygs-RK3188_V 4.3.13
 ------------------------------------------------------------------
 五、变更记录
 ------------------------------------------------------------------
+4.3.14 补 regulatory.db：它不在 linux-firmware 里，是 wireless-regdb 的东西。
+
+       · 4.3.12 现场验收（98 PASS / 0 FAIL / 6 WARN）暴露出：
+         "wireless firmware present: 77 files（rtw88=yes rtlwifi=yes regdb=no）"
+         —— 驱动固件进了，法规库没进。
+       · 根因：regulatory.db 由 **wireless-regdb** 包提供，linux-firmware 里没有。
+         4.3.12 的取包清单里没这个包，我的通配符也就无从命中。
+       · 后果（不是"能不能连"那么简单）：没有 regulatory.db 时 cfg80211 只加载
+         00 世界域，2.4G 常用信道还能用，5G 绝大多数信道被判非法 —— 表现为
+         "5G 热点搜不到 / 连不上"，很容易误判成驱动问题。
+       · 改法：外层取包清单加 wireless-regdb；拷完单独检查；
+         build.yml 的闸门从"有驱动固件 or 有 regdb"改成"两样都要"，缺哪个报哪个；
+         syscheck 把 regdb 单列一行，缺了给 WARN 并说明去处（wireless-regdb）。
+       · 顺带：4.3.12 的 armclk 与 cpufreq 已经对上（都是 1608000000），
+         说明之前那个 891MHz 确实只是 clk_summary 取错了行。
+
 4.3.13 版本口径收口：发布页为什么还停在 4.3.8 + 一处漏改的 FIRMWARE_VER。
 
        · 现象：用 4.3.12 的文件构建，Releases 页最新仍显示 4.3.8。
@@ -295,7 +318,7 @@ kygs-RK3188_V 4.3.13
          有 run 编号能区分，极容易拿错。
        · 改法：包名、artifact 名、Release 标签一律追加
            cpufreq（勾了自动调频） / fixed891（没勾，固定 891MHz）
-         例：kygs-RK3188_V4.3.13-debian-12-full-performance-cpufreq.zip
+         例：kygs-RK3188_V4.3.14-debian-12-full-performance-cpufreq.zip
        · 构建说明.txt 里新增"CPU 实际频率"一行，直接写结论
          （"固定 891MHz" 或 "按负载 312~1608MHz"），不再只写 true/false。
 
