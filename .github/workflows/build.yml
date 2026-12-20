@@ -1,7 +1,7 @@
 name: kygs-RK3188
 
 # =============================================================================
-# kygs-RK3188_V 4.2.1  —— aDesk-STD-200H-s（WI3310A_V20）主线 Linux 在线编译
+# kygs-RK3188_V 4.3.0  —— aDesk-STD-200H-s（WI3310A_V20）主线 Linux 在线编译
 #   4×Cortex-A9 / 1GB DDR3 / 4GB eMMC / RTL8201F / MS7210 HDMI / ES8316 / Mali-400
 #
 # 一次构建产出（每个发行版各一份）：
@@ -87,6 +87,10 @@ on:
         description: "视频硬解（H.264）：勾选=开；不勾=驱动与 /dev/video* 一起没有"
         type: boolean
         default: true
+      usb_wifi:
+        description: "USB 无线网卡：勾选=编译常见无线驱动并装固件与联网工具；不勾=只有有线"
+        type: boolean
+        default: false
       cpu_auto_freq:
         description: "CPU 自动调频：勾选=按负载升降频；不勾=固定频率（更稳，推荐不勾）"
         type: boolean
@@ -120,8 +124,8 @@ env:
   # 系统版本：这三处必须一致 —— 本文件的 SYSTEM_VERSION、仓库里的 VERSION 首行、
   # 打进系统的 /etc/rk3188-release。改版本只改这两行 + VERSION，构建第一步会核对。
   # 文件名里不能带空格，所以另有 SYSTEM_SLUG（少一个空格，其它完全相同）。
-  SYSTEM_VERSION: "kygs-RK3188_V 4.2.1"
-  SYSTEM_SLUG: "kygs-RK3188_V4.2.1"
+  SYSTEM_VERSION: "kygs-RK3188_V 4.3.0"
+  SYSTEM_SLUG: "kygs-RK3188_V4.3.0"
 
 jobs:
   # ---------------------------------------------------------------- 构建矩阵
@@ -553,6 +557,25 @@ jobs:
             scripts/config --disable CONFIG_VIDEO_HANTRO_ROCKCHIP
           fi
 
+          # ---- 开关 USB 无线网卡 ----
+          # 只开"市面上真能买到的那几颗"，不把整个 WLAN 生态翻进来：
+          #   RTL8XXXU  8188CU/8192CU/8192EU/8723BU（rtl8xxxu 上游带）
+          #   R8188EU   8188EU 专用老 staging 驱动（rtl8xxxu 对它不稳）
+          #   RTW88     8821CU/8822BU/8723DU 这批较新的 USB 卡
+          #   MT76      7601(单文件)/7601u 之外，76x0u/76x2u 用 MT76_USB
+          #   ATH9K_HTC AR9271（defconfig 里本来就是 m，这里只是兜底）
+          if [ "${{ inputs.usb_wifi }}" = "true" ]; then
+            echo "USB 无线网卡 = 开：编入 rtl8xxxu / r8188eu / rtw88 / mt76"
+            for m in CONFIG_RTL8XXXU CONFIG_R8188EU \
+                     CONFIG_RTW88 CONFIG_RTW88_USB \
+                     CONFIG_RTW88_8821CU CONFIG_RTW88_8822BU CONFIG_RTW88_8822CU \
+                     CONFIG_RTW88_8723DU CONFIG_RTW88_8821CE CONFIG_RTW88_8822BE \
+                     CONFIG_MT76_CORE CONFIG_MT76_USB CONFIG_MT76x0U CONFIG_MT76x2U \
+                     CONFIG_MT7601U CONFIG_ATH9K_HTC; do
+              scripts/config --module "$m" || true
+            done
+          fi
+
           make ARCH="${ARCH}" olddefconfig
 
           echo "===== 关键符号存活检查 ====="
@@ -596,6 +619,18 @@ jobs:
           if [ "${{ inputs.video_decode }}" = "true" ]; then
             grep -qE "^CONFIG_VIDEO_HANTRO=[ym]" .config      || { echo "❌ CONFIG_VIDEO_HANTRO 既不是 y 也不是 m"; fail=1; }
             grep -q "^CONFIG_VIDEO_HANTRO_ROCKCHIP=y" .config || { echo "❌ CONFIG_VIDEO_HANTRO_ROCKCHIP 不是 y"; fail=1; }
+          fi
+          # 无线：RFKILL 是 mac80211 的前置，WLAN 栈断了驱动编了也是死的
+          if [ "${{ inputs.usb_wifi }}" = "true" ]; then
+            for sym in CONFIG_CFG80211 CONFIG_MAC80211 CONFIG_RFKILL; do
+              grep -qE "^${sym}=[ym]" .config || { echo "❌ ${sym} 没进 .config，WLAN 栈不完整"; fail=1; }
+            done
+            # 三个厂商驱动里至少要活一个，否则勾了等于白勾
+            for sym in CONFIG_RTL8XXXU CONFIG_RTW88 CONFIG_MT76_CORE CONFIG_MT7601U; do
+              grep -qE "^${sym}=[ym]" .config && HAVE_WIFI=1
+            done
+            [ "${HAVE_WIFI:-0}" = "1" ] || { echo "❌ 勾了 USB 无线但一个驱动都没进 .config"; fail=1; }
+            echo "✅ 无线驱动已编入（含 USB 子系统）"
           fi
           # 三个 governor 必须在（性能版/省电版靠运行时切，缺一个那档就白出）
           for sym in CONFIG_CPU_FREQ_GOV_PERFORMANCE CONFIG_CPU_FREQ_GOV_POWERSAVE \
@@ -956,6 +991,7 @@ jobs:
           CPU_MAX_MHZ="$CAP" \
           GOVERNOR="${{ inputs.cpu_mode }}" \
           HANTRO_MOD="$([ "${{ inputs.video_decode }}" = "true" ] && echo yes || echo no)" \
+          WITH_WIFI="$([ "${{ inputs.usb_wifi }}" = "true" ] && echo yes || echo no)" \
             bash build_rootfs.sh
 
           ls -l out/rootfs.img
@@ -1008,6 +1044,7 @@ jobs:
           GPU 加速 : ${{ inputs.gpu }}（不勾 = lima 驱动与 &gpu 节点一起关）
           视频硬解 : ${{ inputs.video_decode }}（不勾 = 没有 /dev/video*）
           HDMI 补丁 : ${{ inputs.hdmi_compat }}（关掉只在排查显示问题时用）
+          USB 无线 : ${{ inputs.usb_wifi }}（勾 = 编 rtl8xxxu/rtw88/mt76 并装固件与 wpa_supplicant）
           CPU 自动调频 : ${{ inputs.cpu_auto_freq }}（不勾 = 固定频率、vdd_arm 1.35V，最稳）
           CPU 最高频率 : ${{ inputs.cpu_max_speed }}${CPU_NOTE}
           CPU 运行策略 : ${{ inputs.cpu_mode }}${CPU_NOTE}
