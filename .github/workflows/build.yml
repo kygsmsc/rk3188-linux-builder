@@ -1,7 +1,7 @@
 name: kygs-RK3188
 
 # =============================================================================
-# kygs-RK3188_V 4.3.0  —— aDesk-STD-200H-s（WI3310A_V20）主线 Linux 在线编译
+# kygs-RK3188_V 4.3.4  —— aDesk-STD-200H-s（WI3310A_V20）主线 Linux 在线编译
 #   4×Cortex-A9 / 1GB DDR3 / 4GB eMMC / RTL8201F / MS7210 HDMI / ES8316 / Mali-400
 #
 # 一次构建产出（每个发行版各一份）：
@@ -124,8 +124,8 @@ env:
   # 系统版本：这三处必须一致 —— 本文件的 SYSTEM_VERSION、仓库里的 VERSION 首行、
   # 打进系统的 /etc/rk3188-release。改版本只改这两行 + VERSION，构建第一步会核对。
   # 文件名里不能带空格，所以另有 SYSTEM_SLUG（少一个空格，其它完全相同）。
-  SYSTEM_VERSION: "kygs-RK3188_V 4.3.0"
-  SYSTEM_SLUG: "kygs-RK3188_V4.3.0"
+  SYSTEM_VERSION: "kygs-RK3188_V 4.3.4"
+  SYSTEM_SLUG: "kygs-RK3188_V4.3.4"
 
 jobs:
   # ---------------------------------------------------------------- 构建矩阵
@@ -231,10 +231,11 @@ jobs:
           fi
           echo "版本核对通过：$SYSTEM_VERSION（文件名用 $SYSTEM_SLUG）"
 
-          # 联动：自动调频关掉以后，最高频率与运行策略都不会生效，这里先说清楚
-          if [ "${{ inputs.cpu_auto_freq }}" != "true" ]; then
-            echo "提示：CPU 自动调频=关 → 频率由 loader 固定，cpu_max_speed / cpu_mode 本次不生效"
-          fi
+          # 联动提示（此处 CPUFREQ 还没固化，只做提示；硬校验在下一步）
+          case "$(printf '%s' '${{ inputs.cpu_auto_freq }}' | tr 'A-Z' 'a-z')" in
+            true|on|yes|1) echo "提示：CPU 自动调频=开 → 频率按 cpu_max_speed / cpu_mode 走" ;;
+            *) echo "提示：CPU 自动调频=关 → 频率由 loader 固定，cpu_max_speed / cpu_mode 本次不生效" ;;
+          esac
 
           # 内核号必须是 kernel.org 的正式版形态，否则后面拼 URL 必 404
           echo "$KERNEL_VER" | grep -qE "^[0-9]+\.[0-9]+(\.[0-9]+)?$" \
@@ -291,6 +292,48 @@ jobs:
             echo "snapshot    = $SNAP"
           fi
 
+      # 页面勾选为什么要单独固化：boolean 输入在表达式里是 true/false，在 shell 里是字符串，
+      # 中间任何一环（旧版 workflow、Re-run 沿用旧参数、UI 没提交）都会让"勾了"变成"没勾"，
+      # 而构建本身不会报错 —— 只会安静地出一个 891MHz 的包。所以这里一次定死，后面全用 $CPUFREQ。
+      - name: 固化五个开关（严格校验）
+        run: |
+          set -euo pipefail
+          # 五个布尔输入统一在这里归一化成 on/off：后面所有判断只读这五个变量。
+          # 好处：① 不再散落 "true"/"${{ }}" 字符串比较；② 输入没传进来（空值）立刻失败，
+          # 而不是安静地按默认值出一个跟页面不符的包（4.3.1~4.3.3 踩过这个坑）。
+          norm() {
+            printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -d ' '
+          }
+          set_onoff() {  # $1=变量名 $2=原始值 $3=输入名
+            case "$(norm "$2")" in
+              true|on|yes|1)  eval "$1=on"  ;;
+              false|off|no|0) eval "$1=off" ;;
+              "")
+                echo "❌ $3 没被传进来（空值）。"
+                echo "   常见原因：这次 run 是「Re-run jobs」——它沿用最初那次的参数，不读页面新勾选。"
+                echo "   处理：回 Actions 页面重新点 Run workflow（新 run）。"
+                exit 1 ;;
+              *)
+                echo "❌ $3=[$2] 不是可识别的布尔值（仓库 build.yml 与页面输入不匹配？）"
+                exit 1 ;;
+            esac
+          }
+          set_onoff CPUFREQ '${{ inputs.cpu_auto_freq }}' cpu_auto_freq
+          set_onoff GPU_ON  '${{ inputs.gpu }}'           gpu
+          set_onoff VDEC_ON '${{ inputs.video_decode }}'  video_decode
+          set_onoff WIFI_ON '${{ inputs.usb_wifi }}'      usb_wifi
+          set_onoff HDMI_ON '${{ inputs.hdmi_compat }}'   hdmi_compat
+          for v in CPUFREQ GPU_ON VDEC_ON WIFI_ON HDMI_ON; do
+            eval "val=\$$v"
+            echo "$v=$val" >> "$GITHUB_ENV"
+          done
+          echo "===== 本次开关：CPU 调频=$CPUFREQ GPU=$GPU_ON 硬解=$VDEC_ON 无线=$WIFI_ON HDMI兼容=$HDMI_ON ====="
+          if [ "$CPUFREQ" = "on" ]; then
+            echo "===== CPU 调频：开（保留 OPP 表，最高 ${{ inputs.cpu_max_speed }}，策略 ${{ inputs.cpu_mode }}）====="
+          else
+            echo "===== CPU 调频：关（删 OPP 表 + vdd_arm 钉 1.35V，armclk 固定 891MHz）====="
+          fi
+
       - name: 记录本次开关
         env:
           PW_IN: ${{ inputs.root_password }}
@@ -298,7 +341,7 @@ jobs:
           # 密码不进公开日志：只打位数，完整值在包里的 构建说明.txt
           PW_LEN=${#PW_IN}
           # 自动调频关掉时，最高频率与运行策略都不会生效，日志里直接标出来，免得看包的人误会
-          if [ "${{ inputs.cpu_auto_freq }}" = "true" ]; then CPU_NOTE=""; else CPU_NOTE="（调频已关，不生效）"; fi
+          if [ "$CPUFREQ" = "on" ]; then CPU_NOTE=""; else CPU_NOTE="（调频已关，不生效）"; fi
           cat <<EOF
           ===== 本次构建开关 =====
           系统版本     = $SYSTEM_VERSION
@@ -311,10 +354,10 @@ jobs:
           ubuntu 备用  = ${{ inputs.ubuntu_source_backup }}
           debian 源    = ${{ inputs.debian_source }}
           debian 镜像日 = ${{ inputs.debian_image_date || '自动(取最新)' }}
-          GPU 加速     = ${{ inputs.gpu }}
-          视频硬解     = ${{ inputs.video_decode }}
-          HDMI 兼容补丁 = ${{ inputs.hdmi_compat }}
-          CPU 自动调频 = ${{ inputs.cpu_auto_freq }}
+          GPU 加速     = $GPU_ON
+          视频硬解     = $VDEC_ON
+          HDMI 兼容补丁 = $HDMI_ON
+          CPU 自动调频 = $CPUFREQ
           CPU 最高频率 = ${{ inputs.cpu_max_speed }}${CPU_NOTE}
           CPU 运行策略 = ${{ inputs.cpu_mode }}${CPU_NOTE}
           ========================
@@ -452,14 +495,14 @@ jobs:
           # ms7210 HDMI），四段原本分开，合成一个纯 diff 文件按序应用，少三个文件少三处出错点。
           # 顺序固定：0001 板级主体 → 0002 ms7210 判稳（开关）→ 0003 EMAC 接收路径 → 0004 心跳降噪（跟 0002 走）
           PATCHES=(../kernel/patches/0001-rk3188-board.patch)
-          if [ "${{ inputs.hdmi_compat }}" = "true" ]; then
+          if [ "$HDMI_ON" = "on" ]; then
             PATCHES+=(../kernel/patches/0002-hdmi-tx-stability.patch)
             echo "hdmi_compat=true → 追加 0002（ms7210 四轮重试 + CTS 判稳）"
           else
             echo "hdmi_compat=false → 跳过 0002（保留 ms7210 基本驱动，去掉重试/判稳）"
           fi
           PATCHES+=(../kernel/patches/0003-emac-rx-fix.patch)
-          if [ "${{ inputs.hdmi_compat }}" = "true" ]; then
+          if [ "$HDMI_ON" = "on" ]; then
             PATCHES+=(../kernel/patches/0004-ms7210-quiet-heartbeat.patch)
             echo "hdmi_compat=true → 追加 0004（心跳 dev_err 降为 dev_dbg）"
           else
@@ -481,7 +524,7 @@ jobs:
             || { echo "❌ EMAC 接收长度校验没落地（BD 坏长度会越界写）"; exit 1; }
           test "$(grep -c 'arc_reg_set(priv, R_RX_RING' drivers/net/ethernet/arc/emac_main.c)" -ge 2 \
             || { echo "❌ EMAC 重启后没重写描述符基址（软/硬游标会错位）"; exit 1; }
-          if [ "${{ inputs.hdmi_compat }}" = "true" ]; then
+          if [ "$HDMI_ON" = "on" ]; then
             grep -q 'dev_dbg(dev, "ms7210: watch' drivers/video/ms7210/ms7210.c \
               || { echo "❌ 心跳没降到 dev_dbg"; exit 1; }
             if grep -q 'dev_err(dev, "ms7210: watch' drivers/video/ms7210/ms7210.c; then
@@ -539,7 +582,7 @@ jobs:
           scripts/config --set-str CONFIG_FAT_DEFAULT_IOCHARSET "utf8"
 
           # ---- 开关 GPU ----
-          if [ "${{ inputs.gpu }}" = "true" ]; then
+          if [ "$GPU_ON" = "on" ]; then
             scripts/config --enable CONFIG_DRM_LIMA
           else
             scripts/config --disable CONFIG_DRM_LIMA
@@ -549,7 +592,7 @@ jobs:
           # VIDEO_HANTRO depends on VIDEO_DEV，而本 config 是 MEDIA_SUPPORT=m / VIDEO_DEV=m，
           # 所以 HANTRO 的合法上限是 m（写 y 会被 olddefconfig 降回 m）。
           # ROCKCHIP 那个 bool 在父项为 m 时仍是 y，含义是"该片段编进 hantro-vpu.ko"。
-          if [ "${{ inputs.video_decode }}" = "true" ]; then
+          if [ "$VDEC_ON" = "on" ]; then
             scripts/config --module CONFIG_VIDEO_HANTRO
             scripts/config --enable CONFIG_VIDEO_HANTRO_ROCKCHIP
           else
@@ -564,7 +607,7 @@ jobs:
           #   RTW88     8821CU/8822BU/8723DU 这批较新的 USB 卡
           #   MT76      7601(单文件)/7601u 之外，76x0u/76x2u 用 MT76_USB
           #   ATH9K_HTC AR9271（defconfig 里本来就是 m，这里只是兜底）
-          if [ "${{ inputs.usb_wifi }}" = "true" ]; then
+          if [ "$WIFI_ON" = "on" ]; then
             echo "USB 无线网卡 = 开：编入 rtl8xxxu / r8188eu / rtw88 / mt76"
             for m in CONFIG_RTL8XXXU CONFIG_R8188EU \
                      CONFIG_RTW88 CONFIG_RTW88_USB \
@@ -613,15 +656,15 @@ jobs:
           # 改成完全抢占后同类路径退化成"卡一两秒"，看门狗和 systemd 还能接管。
           grep -q "^CONFIG_PREEMPT=y" .config \
             || { echo "❌ 内核不是 CONFIG_PREEMPT=y（VOLUNTARY 会让驱动长循环冻住全机）"; fail=1; }
-          if [ "${{ inputs.gpu }}" = "true" ]; then
+          if [ "$GPU_ON" = "on" ]; then
             grep -q "^CONFIG_DRM_LIMA=y" .config || { echo "❌ CONFIG_DRM_LIMA 没进"; fail=1; }
           fi
-          if [ "${{ inputs.video_decode }}" = "true" ]; then
+          if [ "$VDEC_ON" = "on" ]; then
             grep -qE "^CONFIG_VIDEO_HANTRO=[ym]" .config      || { echo "❌ CONFIG_VIDEO_HANTRO 既不是 y 也不是 m"; fail=1; }
             grep -q "^CONFIG_VIDEO_HANTRO_ROCKCHIP=y" .config || { echo "❌ CONFIG_VIDEO_HANTRO_ROCKCHIP 不是 y"; fail=1; }
           fi
           # 无线：RFKILL 是 mac80211 的前置，WLAN 栈断了驱动编了也是死的
-          if [ "${{ inputs.usb_wifi }}" = "true" ]; then
+          if [ "$WIFI_ON" = "on" ]; then
             for sym in CONFIG_CFG80211 CONFIG_MAC80211 CONFIG_RFKILL; do
               grep -qE "^${sym}=[ym]" .config || { echo "❌ ${sym} 没进 .config，WLAN 栈不完整"; fail=1; }
             done
@@ -689,7 +732,7 @@ jobs:
           # 不勾（默认）：把 OPP 表从四个核上删掉、vdd_arm 钉 1.35V。
           # 做法是"在拷贝出来的这份 DTS 末尾追加覆盖节点"，不改仓库里那份源 DTS ——
           # 源 DTS 永远保持 cpufreq 能用的形态，勾上自动调频就是调频可用的原样。
-          if [ "${{ inputs.cpu_auto_freq }}" != "true" ]; then
+          if [ "$CPUFREQ" != "on" ]; then
             cat >> "$DST" <<'EOT'
           
           /* ---- 构建期追加：关闭 CPU 调频（页面“CPU 自动调频”未勾选） ---- */
@@ -711,13 +754,13 @@ jobs:
           # 目的是让"设备树节点"和"内核配置"两处永远是同一个状态：
           # 不勾 → 不再编 lima / hantro 驱动，同时把设备树节点 disable；
           # 勾上 → 两边都开。不会出现"驱动编了但设备树关着"或反之。
-          if [ "${{ inputs.gpu }}" != "true" ]; then
+          if [ "$GPU_ON" != "on" ]; then
             printf '\n&gpu { status = "disabled"; };\n' >> "$DST"
             echo "gpu=off → &gpu 已 disable（同时 CONFIG_DRM_LIMA 不会开）"
           else
             echo "gpu=on  → &gpu 保持 okay"
           fi
-          if [ "${{ inputs.video_decode }}" != "true" ]; then
+          if [ "$VDEC_ON" != "on" ]; then
             printf '\n&vpu { status = "disabled"; };\n' >> "$DST"
             echo "video_decode=off  → &vpu 已 disable（同时 CONFIG_VIDEO_HANTRO 不会开）"
           else
@@ -796,7 +839,7 @@ jobs:
           ls -l arch/arm/boot/dts/rockchip/${BOARD_DTB}
           ls -l arch/arm/boot/dts/rockchip/rk3188-adesk-720p.dtb
           # 硬解是 =m，必须确认模块真的编出来了（否则板上 /dev/video* 不会出现）
-          if [ "${{ inputs.video_decode }}" = "true" ]; then
+          if [ "$VDEC_ON" = "on" ]; then
             ls -l drivers/media/platform/verisilicon/hantro-vpu.ko
           fi
 
@@ -830,7 +873,7 @@ jobs:
 
           # 开关必须真的落进 dtb：勾了就是 okay，没勾就是 disabled。
           # 只看源 DTS 没用 —— 追加的覆盖节点要等 dtc 合并完才算数。
-          python3 - /tmp/board.dts "${{ inputs.gpu }}" "${{ inputs.video_decode }}" "${{ inputs.cpu_auto_freq }}" <<'PY' || fail=1
+          python3 - /tmp/board.dts "$GPU_ON" "$VDEC_ON" "$CPUFREQ" <<'PY' || fail=1
           import re, sys
           path, mali, hantro, dvfs = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
           s = open(path, encoding='utf-8', errors='replace').read()
@@ -840,8 +883,8 @@ jobs:
               return m.group(1) if m else None
 
           good = True
-          for node, on in (("gpu@10090000", mali == "true"),
-                           ("video-codec@10104000", hantro == "true")):
+          for node, on in (("gpu@10090000", mali == "on"),
+                           ("video-codec@10104000", hantro == "on")):
               b = block(node)
               if b is None:
                   print("  ❌ dtb 里找不到节点 %s" % node); good = False; continue
@@ -853,18 +896,18 @@ jobs:
               else:
                   print("  ✅ %s status=%s（与勾选一致）" % (node, got))
 
-          if dvfs != "true":
+          if dvfs != "on":
               b = block("cpu@0") or ""
               if "operating-points-v2" in b:
-                  print("  ❌ cpu_auto_freq=off，但 cpu@0 还挂着 operating-points-v2"); good = False
+                  print("  ❌ 调频应为关，但 cpu@0 还挂着 operating-points-v2"); good = False
               else:
-                  print("  ✅ cpu_auto_freq=off，cpu@0 已无 operating-points-v2（调频不会起来）")
+                  print("  ✅ 调频=关，cpu@0 已无 operating-points-v2（cpufreq 不会注册）")
           else:
               b = block("cpu@0") or ""
               if "operating-points-v2" not in b:
-                  print("  ❌ cpu_auto_freq=on，但 cpu@0 没有 operating-points-v2（调频起不来）"); good = False
+                  print("  ❌ 调频=开，但 cpu@0 没有 operating-points-v2（cpufreq 起不来）"); good = False
               else:
-                  print("  ✅ cpu_auto_freq=on，cpu@0 带 operating-points-v2（调频可用）")
+                  print("  ✅ 调频=开，cpu@0 带 operating-points-v2")
           sys.exit(0 if good else 1)
           PY
 
@@ -955,7 +998,7 @@ jobs:
 
           # 开关归一：Mesa 跟 GPU 开关走；cpu_max 为 full/1608 时不封顶
           # （档位本身在 DTS 里靠删 OPP 实现，rootfs 这边只对齐 governor 的上限）
-          case "${{ inputs.gpu }}" in true) MESA=yes ;; *) MESA=no ;; esac
+          case "$GPU_ON" in on) MESA=yes ;; *) MESA=no ;; esac
           case "${{ inputs.cpu_max_speed }}" in
             full|1608) CAP="" ;;
             *)         CAP="${{ inputs.cpu_max_speed }}" ;;
@@ -971,7 +1014,7 @@ jobs:
           ROOTFS_SIZE="${{ inputs.rootfs_size }}" \
           ROOT_PASSWORD="${{ inputs.root_password }}" \
           ETH_MAC="${{ inputs.mac_address }}" \
-          CPU_AUTO_FREQ="${{ inputs.cpu_auto_freq }}" \
+          CPU_AUTO_FREQ="$CPUFREQ" \
           SYSTEM_VERSION="$SYSTEM_VERSION" \
           DISTRO="${{ matrix.distro }}" \
           DISTRO_VER="${{ matrix.version }}" \
@@ -990,8 +1033,8 @@ jobs:
           INSTALL_SSH=yes \
           CPU_MAX_MHZ="$CAP" \
           GOVERNOR="${{ inputs.cpu_mode }}" \
-          HANTRO_MOD="$([ "${{ inputs.video_decode }}" = "true" ] && echo yes || echo no)" \
-          WITH_WIFI="$([ "${{ inputs.usb_wifi }}" = "true" ] && echo yes || echo no)" \
+          HANTRO_MOD="$([ "$VDEC_ON" = "on" ] && echo yes || echo no)" \
+          WITH_WIFI="$([ "$WIFI_ON" = "on" ] && echo yes || echo no)" \
             bash build_rootfs.sh
 
           ls -l out/rootfs.img
@@ -1030,7 +1073,7 @@ jobs:
           cp "linux-${KERNEL_VER}/arch/arm/boot/dts/rockchip/rk3188-adesk-720p.dtb" out/dtb-720p.dtb
 
           # 自动调频关掉时，最高频率与运行策略都不生效，包里写清楚，免得看包的人误会
-          if [ "${{ inputs.cpu_auto_freq }}" = "true" ]; then CPU_NOTE=""; else CPU_NOTE="（本次未生效：自动调频已关）"; fi
+          if [ "$CPUFREQ" = "on" ]; then CPU_NOTE=""; else CPU_NOTE="（本次未生效：自动调频已关）"; fi
 
           cat > out/构建说明.txt <<EOF
           $SYSTEM_VERSION  —— RK3188 aDesk-STD-200H-s 刷机包
@@ -1041,11 +1084,16 @@ jobs:
           rootfs   : ${{ inputs.rootfs_size }} ext4，label=rootfs
           root 密码 : ${{ inputs.root_password }}（串口 / SSH 直登）
           eth0 MAC : ${{ inputs.mac_address }}（写在 dtb 的 local-mac-address 里）
-          GPU 加速 : ${{ inputs.gpu }}（不勾 = lima 驱动与 &gpu 节点一起关）
-          视频硬解 : ${{ inputs.video_decode }}（不勾 = 没有 /dev/video*）
-          HDMI 补丁 : ${{ inputs.hdmi_compat }}（关掉只在排查显示问题时用）
-          USB 无线 : ${{ inputs.usb_wifi }}（勾 = 编 rtl8xxxu/rtw88/mt76 并装固件与 wpa_supplicant）
-          CPU 自动调频 : ${{ inputs.cpu_auto_freq }}（不勾 = 固定频率、vdd_arm 1.35V，最稳）
+          GPU 加速 : $GPU_ON（off = lima 驱动与 &gpu 节点一起关）
+          视频硬解 : $VDEC_ON（off = 没有 /dev/video*）
+          HDMI 补丁 : $HDMI_ON（off 只在排查显示问题时用）
+          USB 无线 : $WIFI_ON（on = 编 rtl8xxxu/rtw88/mt76 并装固件与 wpa_supplicant）
+          CPU 自动调频 : $CPUFREQ
+          CPU 实际频率 : $(if [ "$CPUFREQ" = "on" ]; then
+                              echo "按负载在 312~${{ inputs.cpu_max_speed == 'full' && '1608' || inputs.cpu_max_speed }}MHz 之间变化（策略 ${{ inputs.cpu_mode }}；performance = 钉最高档）";
+                          else
+                              echo "固定 891MHz（loader 定档），vdd_arm 钉 1.35V";
+                          fi)
           CPU 最高频率 : ${{ inputs.cpu_max_speed }}${CPU_NOTE}
           CPU 运行策略 : ${{ inputs.cpu_mode }}${CPU_NOTE}
           软件源   : ubuntu=${{ inputs.ubuntu_source }} / debian=${{ inputs.debian_source }}
@@ -1065,7 +1113,10 @@ jobs:
           EOF
           ls -l out/
           # 包名带上系统版本、发行版、档位与策略，多套包一眼能分开
-          TAG="${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}"
+          # 调频开关必须进包名：两种配置的固件行为差别巨大，但 cpu_max_speed/cpu_mode
+          # 在"调频关"时一样会显示 full/performance，光看名字分不出来 —— 混包就是这么发生的。
+          if [ "$CPUFREQ" = "on" ]; then CPU_TAG="cpufreq"; else CPU_TAG="fixed891"; fi
+          TAG="${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}-${CPU_TAG}"
           cd out && zip -qr "../${SYSTEM_SLUG}-${TAG}.zip" . && cd ..
           PKGFILE="${SYSTEM_SLUG}-${TAG}.zip"
           echo "PKG=${PKGFILE}" >> "$GITHUB_ENV"
@@ -1089,7 +1140,8 @@ jobs:
         run: |
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
-          TAG="${SYSTEM_SLUG}-${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}-r${{ github.run_number }}"
+          if [ "$CPUFREQ" = "on" ]; then CPU_TAG="cpufreq"; else CPU_TAG="fixed891"; fi
+          TAG="${SYSTEM_SLUG}-${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}-${CPU_TAG}-r${{ github.run_number }}"
           ASSET="$PKG"
 
           test -s "$ASSET" || { echo "❌ 找不到产物 $ASSET"; exit 1; }
@@ -1102,7 +1154,7 @@ jobs:
 
           gh release create "$TAG" "$ASSET" \
             --target "$GITHUB_SHA" \
-            --title "${SYSTEM_VERSION} · ${{ matrix.tag }} · ${{ inputs.cpu_max_speed }} / ${{ inputs.cpu_mode }} #${{ github.run_number }}" \
+            --title "${SYSTEM_VERSION} · ${{ matrix.tag }} · CPU=${{ inputs.cpu_max_speed }}/${{ inputs.cpu_mode }}/${CPU_TAG} #${{ github.run_number }}" \
             --notes-file RELEASE_NOTES.md
 
           # 只取一个字段，别把带表情的 jq 拼接串塞进 -q（v8 就炸在这：
@@ -1114,6 +1166,6 @@ jobs:
       - name: 上传产物
         uses: actions/upload-artifact@v5
         with:
-          name: ${{ env.SYSTEM_SLUG }}-${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}-r${{ github.run_number }}
-          path: ${{ env.SYSTEM_SLUG }}-${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}.zip
+          name: ${{ env.SYSTEM_SLUG }}-${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}-${{ env.CPUFREQ == 'on' && 'cpufreq' || 'fixed891' }}-r${{ github.run_number }}
+          path: ${{ env.SYSTEM_SLUG }}-${{ matrix.tag }}-${{ inputs.cpu_max_speed }}-${{ inputs.cpu_mode }}-*.zip
           if-no-files-found: error
