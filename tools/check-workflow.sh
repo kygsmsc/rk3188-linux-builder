@@ -132,6 +132,86 @@ if doc:
         print("  → matrix 引用 %s（矩阵由 %s 动态生成，静态只做记录）"
               % (sorted(matrix_used), "meta" if "meta" in jobs else "-"))
 
+# ---------- ⑤ run 块里的 shell 变量有没有定义 ----------
+# 每一步的 run: 都是一个独立的 bash，上一步的局部变量到这里就没了。
+# workflow 里写 ${CPU_TAG}，而 CPU_TAG 只在上一 step 里赋过值：
+# YAML 合法、bash -n 也合法，只有真跑起来才 "CPU_TAG: unbound variable"，
+# 撞上 set -u 直接失败（v4.3.7 就死在这行）。
+ASSIGN_RE = re.compile(r'(?:^|[\s;&|(])"?([A-Za-z_][A-Za-z0-9_]*)=')
+VARUSE_RE = re.compile(r'\$\{([A-Za-z_][A-Za-z0-9_]*)[^}]*\}|\$([A-Za-z_][A-Za-z0-9_]*)')
+
+if doc:
+    BUILTIN = {
+        "GITHUB_WORKSPACE", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH",
+        "GITHUB_SHA", "GITHUB_REF", "GITHUB_REF_NAME", "GITHUB_HEAD_REF",
+        "GITHUB_BASE_REF", "GITHUB_RUN_NUMBER", "GITHUB_RUN_ID",
+        "GITHUB_RUN_ATTEMPT", "GITHUB_REPOSITORY", "GITHUB_REPOSITORY_OWNER",
+        "GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH", "GITHUB_ACTOR",
+        "GITHUB_ACTIONS", "GITHUB_WORKFLOW", "GITHUB_JOB", "GITHUB_TOKEN",
+        "RUNNER_OS", "RUNNER_ARCH", "RUNNER_TEMP", "RUNNER_TOOL_CACHE",
+        "RUNNER_NAME", "HOME", "PATH", "PWD", "OLDPWD", "USER", "LOGNAME",
+        "HOSTNAME", "SHELL", "PPID", "BASH_SOURCE", "BASH_VERSION", "IFS",
+        "RANDOM", "SECONDS", "LINENO", "TMPDIR", "LANG", "LC_ALL", "TERM",
+        "CI", "DEBIAN_FRONTEND", "HOSTTYPE", "MACHTYPE", "OSTYPE",
+        "BASH_SUBSHELL", "FUNCNAME", "REPLY", "OPTARG", "OPTIND",
+    }
+
+    def indirect_assigned(src):
+        """fn() { ... eval "$1=..." ... } 配合 fn NAME ... —— 第一个参数被当成变量名赋值"""
+        out = set()
+        lines = src.splitlines()
+        for i, ln in enumerate(lines):
+            mf = re.match(r'\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(\)\s*\{', ln)
+            if not mf:
+                continue
+            body, depth = [ln], ln.count("{") - ln.count("}")
+            j = i + 1
+            while j < len(lines) and depth > 0:
+                body.append(lines[j])
+                depth += lines[j].count("{") - lines[j].count("}")
+                j += 1
+            if re.search(r'eval\s+"?\$1=', "\n".join(body)):
+                for mc in re.finditer(r'\b' + re.escape(mf.group(1)) +
+                                      r'\s+"?([A-Za-z_][A-Za-z0-9_]*)', src):
+                    out.add(mc.group(1))
+        return out
+
+    n_var = 0
+    for jn, job in (doc.get("jobs") or {}).items():
+        known = set((doc.get("env") or {}).keys()) | set((job.get("env") or {}).keys())
+        for st in job.get("steps", []):
+            run = st.get("run")
+            if not run:
+                continue
+            src = re.sub(r'\$\{\{.*?\}\}', 'PLACEHOLDER', run, flags=re.S)
+
+            # 本块里“赋过值”的名字：直接赋值、for 循环变量、read、export、函数间接赋值
+            assigned = set(ASSIGN_RE.findall(src))
+            assigned |= set(re.findall(r'\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b', src))
+            assigned |= set(re.findall(r'\bread\s+(?:-[a-zA-Z]+\s+)*([A-Za-z_][A-Za-z0-9_]*)', src))
+            assigned |= set(re.findall(r'\bexport\s+([A-Za-z_][A-Za-z0-9_]*)', src))
+            assigned |= indirect_assigned(src)
+            avail = known | set((st.get("env") or {}).keys()) | assigned
+
+            seen = {}
+            for m in VARUSE_RE.finditer(src):
+                name = m.group(1) or m.group(2)
+                seen.setdefault(name, src[:m.start()].count("\n"))
+            for name in seen:
+                n_var += 1
+                if name not in avail and name not in BUILTIN:
+                    bad("job=%s 步骤 <%s> 用了本步未定义的 $%s —— 本步没赋值，"
+                        "也不是 env / GITHUB_ENV 传进来的（跨步骤的局部变量在 set -u 下必炸）"
+                        % (jn, st.get("name", "?"), name))
+
+            # 写进 GITHUB_ENV 的名字，后续步骤才算“有定义”
+            if "GITHUB_ENV" in src:
+                for m2 in re.finditer(r'echo\s+"([A-Za-z_][A-Za-z0-9_]*)=', src):
+                    known.add(m2.group(1))
+                for m3 in re.finditer(r'for\s+[A-Za-z_][A-Za-z0-9_]*\s+in\s+([A-Z][A-Z0-9_ \t]+)', src):
+                    known.update(t for t in m3.group(1).split() if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', t))
+    print("  → run 块里引用 shell 变量 %d 处，已比对 env / GITHUB_ENV / 本块赋值" % n_var)
+
 print("------------------------------------------------------------")
 print("✅ 全部通过，可以推送" if fail == 0 else "❌ 有问题，先按上面提示改")
 sys.exit(1 if fail else 0)

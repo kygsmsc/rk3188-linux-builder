@@ -1,4 +1,4 @@
-# kygs-RK3188_V 4.3.7
+# kygs-RK3188_V 4.3.8
 
 给 **aDesk-STD-200H-s**（RK3188 瘦终端，板号 WI3310A_V20）移植的**主线 Linux** 系统。
 在 GitHub Actions 上在线编译，产出可直接刷进机器的 `boot.img` / `rootfs.img`。
@@ -45,7 +45,7 @@
 > 4.3.7 起，输入没传进来（空值）或认不出就**直接构建失败**并在日志里点明这一点；
 > 构建日志里还有一行醒目横幅 `===== CPU 调频：开 / 关 =====`，刷机前先核这一行。
 
-4. 跑完在 **Releases** 页拿包：`kygs-RK3188_V4.3.7-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip`。
+4. 跑完在 **Releases** 页拿包：`kygs-RK3188_V4.3.8-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip`。
    最后那段是**调频状态**：`cpufreq` = 勾了自动调频、频率会变；`fixed891` = 没勾、固定 891MHz。***扔包前先看这一段***。
    包里是 `boot.img`、`boot-720p.img`、`rootfs.img`、`dtb-*.dtb`、
    `parameter.txt`、`构建说明.txt`、`README.md`、`移植技术手册.md`。
