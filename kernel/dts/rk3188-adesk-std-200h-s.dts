@@ -1,0 +1,1092 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/dts-v1/;
+
+/*
+ * ===================================================================
+ * 本树按"原厂驱动加载顺序"组织。
+ *
+ * 顺序取自原机 Android 3.0.36 的一次完整 TTL 跑马（附件
+ * 「原安卓系统ttl跑马.txt」，865 行，DDR 1.04 / loader 2014-10-29#2.19）：
+ *
+ *   0.36  board init：watchdog 引脚、红/蓝双灯、mdio/mdc/rtc_dect/vga_ctl
+ *   0.59  控制台起来（原厂 ttyFIQ0 → 本树 ttyS2）
+ *   0.63  usbcore
+ *   0.65  i2c0..i2c4 适配器
+ *   0.71  rk808 PMIC 12 路（vdd_cpu/vdd_core/dcdc3..ldo8 逐路读数见下）
+ *   0.78  rk29-wdt 起表
+ *   0.96  lcdc0 / lcdc1 注册
+ *   0.97  i2c2 上 it66121(0x4c) 无应答 → ms7210 探测、加 720p/1080p 模式
+ *   1.03  dclk_lcdc0 = 74.25MHz（720p60），win0 打开
+ *   1.16  PMU/DVFS、PL330 DMAC
+ *   2.30  mdio_ctrl + rk29 vmac（irq 51，MAC 取自 IDB）
+ *   2.35  EHCI host（irq 37）→ 2.62 DWC_OTG（irq 48）→ 2.79 gadget
+ *   2.79  rk29-keypad / remotectl / hym8563(1-0051)
+ *   2.85  mmc0(SD) / mmc1(SDIO) + gpio-led
+ *   2.88  es8316(4-0010) + rk29_i2s.1 → 3.13 卡注册为 #0 RK_ES8316
+ *   3.52  rknand / MTD 10 分区
+ *   4.89  Mali400（198/256/297/384/594MHz 五档）
+ *   4.97  rk29_ipp（硬解）
+ *   5.73  vpu 上电、hw id 4831
+ *  13.43  vmac 二次注册、phy_id 001cc816（RTL8201F），19.72 link Up 100/Full
+ *
+ * 每个节点在下面都标了对应秒数，能对着跑马原文件逐行核。
+ * ===================================================================
+ */
+
+/*
+ * ===================================================================
+ * RK3188 瘦终端 aDesk-STD-200H-s（板号 WI3310A_V20）整板 DT
+ * 硬件顺序与参数取自原厂 Android 内核（boot.img 反汇编，kallsyms 44,945 项）。
+ * 原厂号 = mainline 号 + 160（由 gpio_request 里的
+ * "sub r3,r8,#0xa0; cmp #0x7f" 定出，已被 MS7210 的 256→96 / 266→106 实物验证）。
+ *
+ * 逐条对应（原厂秒数 → 本 DT 节点）：
+ *  0.351 poweronpin(37)      电源锁存    不建模：37 拉高整机断电
+ *  0.370 WATCHDOG_PIN(38)    外部看门狗  不建模：38 拉高重启
+ *  0.378 双色灯(红47/蓝12)    gpio-leds   红=上电即亮；蓝=内核 timer 触发（1Hz），
+ *                              进 multi-user 由 led-status.sh 切 default-on 常亮
+ *  0.537 MDIO                mdio_gpio   GPIO3_D1=MDC / GPIO3_D0=MDIO
+ *  0.559 rtc_dect(GPIO0_B5)  hym8563 中断（&i2c1）
+ *  0.569 vga_ctl(44) 出低     ms7210 驱动 board_pins_init（低 = 选 HDMI）
+ *  0.650 i2c0..i2c4          i2c0 只留文档 stub；原厂没有 i2c3；实挂 1/2/4
+ *  0.710 读 MAC              emac nvmem（vendor 区）
+ *  0.711 rk808 12 路        &i2c1 rk808
+ *  0.765 双灯同亮 + rtl8201f(0 拉低)
+ *  1.100 dclk 148.5M         VOP0 + MS7210(0x2b)（720p 变体是 74.25M）
+ *  5.519 定显示模式          panel-timing + ms,* 九项（两档：1080p60 主包 /
+ *                            720p60 备包，各一颗 DTB；本机把 1.1s 配视频与
+ *                            5.5s 定模式两段并进点亮那一次写序列，约 8.5s 亮屏）
+ * 15.720 set_swing           ms7210 swing_work（15.7s）
+ *
+ * 刻意不建模的两项：poweronpin(37)、WATCHDOG_PIN(38)（都在硬件黑名单里），
+ * 取舍理由见 移植技术手册.md 第 5 章；eMMC 固定 48MHz SDR（&emmc max-frequency，DDR 会读盘报错）。
+ *
+ * 显示口径：HDMI 是这台盒子的标准显示输出 ——
+ *   CMDLINE 里 console=ttyS2,115200 在前、console=tty0 在后，
+ *   于是 /dev/console 落在这块屏上，systemd 与内核 printk 都往屏上打；
+ *   TTL 串口仍全量收日志，只作排障兜底；SSH 走 eth0，属网络进阶通道。
+ * ===================================================================
+ */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/clock/rk3188-cru.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/pinctrl/rockchip.h>
+#include "rk3188.dtsi"
+
+/ {
+	model = "aDesk-STD-200H-s RK3188 TV Box";
+	compatible = "rockchip,rk3188";
+
+	aliases {
+		/* 物理 TTL 接 UART2（0x20064000）；uart2 由 dtsi 默认 alias serial2 映射为 ttyS2 */
+		serial0 = &uart0;
+		serial2 = &uart2;
+		/* mdio-gpio 总线别名：驱动靠它取 bus id（of_alias_get_id(node,"mdio-gpio")），
+		 * 没有这行只会打印一句 failed to get alias id 然后 id=0，功能不受影响 */
+		mdio-gpio0 = &mdio_gpio;
+		mmc0 = &mmc0;   /* SD 卡控制器（本机无卡槽，节点已 disabled，别名保留仅占位） */
+		mmc1 = &emmc;   /* eMMC 控制器：这条别名决定它固定是 mmc1 → /dev/mmcblk1，
+		                   必须保留，否则 root=/dev/mmcblk1p1 会失效 */
+	};
+
+	chosen {
+		/*
+		 * 这些 bootargs 只在 loader 没通过 ATAG 传 CMDLINE 时生效（兜底路径）。
+		 * 内容必须与 flash/parameter.txt 的 CMDLINE 一字不差：
+		 * 没有 maxcpus（四核全起）、没有 initrd=。
+		 * blkdevparts=mmcblk1:-@24M(rootfs)：eMMC 上无 MBR/GPT，由内核按命令行建
+		 * 一个 rootfs 分区（从 24MiB 到盘尾）= /dev/mmcblk1p1。
+		 * 24MiB 是实机唯一验证过能成功挂载的偏移（装载器自身占 4MiB、boot 16MiB）。
+		 *
+		 * 此后显示口径改了：HDMI 是这台盒子的标准显示输出，串口只是排障兜底。
+		 *   console=ttyS2,115200  ← 先注册，内核日志照样全量走串口（TTL 抓 log 不变）
+		 *   console=tty0          ← 后注册 = 最后一个 console 就是 /dev/console，
+		 *                            systemd 的输出和内核 printk 都落到 HDMI 这块屏上
+		 *   fbcon=nodefer         ← 关掉 fbcon 延迟接管，fbdev 一注册就绑控制台，
+		 *                            否则要等用户态打开 /dev/tty0 才接管（≈16s 之后）
+		 * 顺序不能反：把 tty0 写在前面，/dev/console 又会回到串口，屏上只剩光标。
+		 *
+		 * cma=64M：defconfig 里 CONFIG_CMA_SIZE_MBYTES 是 256MB 的默认值，
+		 * 而这块 1GB 板只需要一个 1080p 帧缓冲（1920*1080*4 ≈ 8MB）。
+		 * 命令行 cma= 优先级高于 CONFIG_CMA_SIZE_MBYTES 与 DT 的 linux,cma 节点，
+		 * 钉成 64M 等于把这台机器上白留的 192MB 还回去（zram 之外最大的一笔）。
+		 */
+		/*
+		 * ⚠ 这里的 bootargs 必须和 flash/parameter.txt 里的 CMDLINE 逐字一致。
+		 * 谁生效取决于 loader：Rockchip 的 loader 会把 parameter.txt 的 CMDLINE
+		 * 塞进 /chosen/bootargs，但不同版本固件行为不一致，只改一处等于赌运气。
+		 * v19 两处同时去掉 keep_bootcon、加上 loglevel=4。
+		 */
+		stdout-path = "serial2:115200n8"; /* 只给 earlycon 用：那时还没有显存可画 */
+		bootargs = "earlyprintk console=ttyS2,115200 console=tty0 fbcon=nodefer root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/sbin/init blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0 clk_ignore_unused pd_ignore_unused panic=10 cma=64M";
+	};
+
+	memory@60000000 {
+		device_type = "memory";
+		reg = <0x60000000 0x40000000>; /* 1GB DDR3 */
+	};
+
+	/* reserved-memory 容器保留，但不放任何 no-map 洞。
+	 *
+	 * 之前为了"照原厂内存布局"在这里钉过三块：
+	 *   ion@88400000   100MB、ion@7ee00000 150MB、framebuffer@7a600000 72MB
+	 * 合计从 0x7a600000 一直占到 0x8e800000，共 322MB。
+	 *
+	 * 实测取证：全仓库没有任何 phandle 引用它们（没有 &ion1 / &ion2 / &fb），
+	 * 也没有任何驱动按 reg 去认领；主线 DRM 的帧缓冲从 CMA 分配，不走这块。
+	 * 也就是说这 322MB 从启动那一刻就被声明成"不可用"，纯浪费。
+	 * 1GB 的机器上等于砍掉三分之一内存，是"性能拉夸"最直接的一条。
+	 * 删掉后内存全部交还内核（CMA 由下面的 cma=64M 管）。 */
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* v20 新增：ramoops —— 让内核在临死前把日志写进内存。
+		 *
+		 * 为什么需要它：本板的现象是"HDMI 花屏 + 内核零输出 + 永不自己重启"，
+		 * 现场什么都没留下，只能靠看门狗 30s 后硬复位，复位后 dmesg 是空的。
+		 * ramoops 让 panic/oops 时把 printk 环形缓冲、控制台输出、pmsg 落到
+		 * 一块预留内存里，下次开机从 /sys/fs/pstore/ 取出来看。
+		 *
+		 * 占用：内存顶最后 1MiB（0x9ff00000~0xa0000000），从 1GB 里扣 1MB。
+		 * 布局：console 256K、pmsg 128K、每份 dmesg 128K × 2 份 = 640K < 1MiB。
+		 *
+		 * 必须同时有 CONFIG_PSTORE=y / PSTORE_RAM=y / PSTORE_CONSOLE=y
+		 * 和这个节点 —— 三者缺一，/sys/fs/pstore 就是空的。v19 及之前
+		 * 配置里那三项一直是 y，只是这里没接线，所以一直是空的。
+		 *
+		 * 一句实话：本板是看门狗硬复位，loader 会重跑 DDR 初始化，
+		 * 这块内容不一定活得下来。能活是白赚，活不下来也不影响任何功能。
+		 * 回退：删掉整个 ramoops@9ff00000 节点即可。 */
+		ramoops: ramoops@9ff00000 {
+			compatible = "ramoops";
+			reg = <0x9ff00000 0x100000>;
+			record-size = <0x20000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x20000>;
+			ftrace-size = <0>;
+			ecc-size = <0>;
+		};
+	};
+
+	vcc_sys: vsys-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vsys";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		regulator-boot-on;
+	};
+
+	/*这根假 regulator 与 RK808 的 DCDC4 原来**同名**都叫 "vcc_io"，
+	 * 每次启动 debugfs 都会报
+	 *   debugfs: Directory 'vcc_io' with parent 'regulator' already present!
+	 * 现在把它的 regulator-name 改成 vcc_io_stub（label 仍是 vcc_io，所有引用照旧），
+	 * 报警消失。
+	 * 真正的 3.3V 轨是 RK808 DCDC4（label vcc_io_rk，always-on/boot-on）。
+	 * 以后要彻底正统化，就把 emmc/mmc0/emac 的 vmmc-supply、phy-supply 改指 &vcc_io_rk，
+	 * 再删掉这个占位节点——那要跟着调 regulator 上电顺序，不放在。 */
+	vcc_io: vcc-io-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc_io_stub";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+	};
+
+	/* ============================================================
+	 * USB 供电使能脚（gpio0-3 = GPIO0_A3）
+	 * ============================================================
+	 * 实机证据：
+	 *   gpioset 0 3=1 之后，万用表在 USB 口上量到 5V；
+	 *   进程释放后 5V 消失。说明这根脚就是这 6 个口的总电源开关。
+	 *
+	 * 为什么做成 fixed regulator：
+	 *   regulator-always-on 会让内核在初始化阶段就把它拉高，
+	 *   跟原厂 Android 上电即给口的做法一致，不再依赖手动 gpioset。
+	 *   （同 SoC 的 Radxa Rock 板也是用 gpio0 的 pin3 控制 host VBUS，
+	 *     写法是 regulator-fixed + enable-active-high。）
+	 *
+	 * 若后续实测发现它其实是 FE2.1 的 XRSTJ（pin50）而不是 5V 开关，
+	 * 本节点同样适用 —— 复位脚也要常高，只是 regulator-name 名不副实，
+	 * 功能不受影响。
+	 * ============================================================ */
+	usb_pwr: usb-pwr-regulator {
+		compatible = "regulator-fixed";
+		regulator-name = "vcc5v0_usb";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&gpio0 RK_PA3 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	/* ============================================================
+	 * MDIO 改成 GPIO 软件模拟总线（bit-bang）
+	 * ============================================================
+	 * 依据一（原厂固件）：从原机 kernel.img 里提取到的字符串是
+	 *   mdio_bb_read / mdio_bb_write              → 原厂就是软件 bit-bang
+	 *   "request mdio pin ok" / "request mdc pin ok" → 把两只脚当 GPIO 申请
+	 *   "output mdio ctl pin ok , enable rtl8201f ethernet function"
+	 * 依据二（实机）：用 SoC 硬件 MDIO 读 RTL8201FN，0~7 号地址
+	 * 全部 missing，每次超时约 33ms（读到的是上拉电平 0xffff）；而 RJ45 指示灯是亮的，
+	 * 说明 PHY 有电、链路正常，只是管理口这条通路没通。
+	 *
+	 * 做法：GPIO3_D0/D1 从 EMAC 复用功能改成 GPIO，交给内核 mdio-gpio 驱动
+	 * 用软件时序扫描；速率由软件决定，远低于 RTL8201FN 的 MDC 上限 2.5MHz。
+	 * 同时把 0~7 全部地址都声明出来：一次启动既验证通路，又直接定位 PHY 地址。
+	 */
+	mdio_gpio: mdio-gpio {
+		compatible = "virtual,mdio-gpio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		/* gpios 顺序固定：第 1 个 = MDC（输出），第 2 个 = MDIO（双向）。
+		 * 引脚对应关系不是猜的，取自 RK3188 TRM V1.3 第 1.3.2 节引脚表：
+		 *   GPIO3_D[0] G23 ... sdmmc1_pwr_en / mii_md  → mii_md 就是 MDIO，在 D0
+		 *   GPIO3_D[1] ...                  / mii_mdc  → MDC 在 D1
+		 * （mainline 的 emac_mdio 组把两只脚都复用成功能 2，那里不区分先后，
+		 *   所以 dtsi 里 PD0/PD1 的书写顺序不能当作 MDC/MDIO 的依据。） */
+		gpios = <&gpio3 RK_PD1 GPIO_ACTIVE_HIGH>,   /* MDC  = GPIO3_D1 */
+		        <&gpio3 RK_PD0 GPIO_ACTIVE_HIGH>;   /* MDIO = GPIO3_D0 */
+		pinctrl-names = "default";
+		pinctrl-0 = <&emac_mdio_gpio>;
+		status = "okay";
+
+		/* RTL8201FN 的 PHY 地址只能取 000b~111b（数据手册 5.x / 8.1.2），
+		 * 故把 0~7 全列出来：没有芯片的地址会打印一行 missing，
+		 * 唯一不打 missing 的那个，就是真实地址。 */
+
+		/* phy0 = 真实地址（实测 id=0x001CC816）。
+		 *
+		 * 下面两个属性是网口丢包的最终解法（0x1F4A）：
+		 *   本板 PHY 用 25MHz 晶振自产 50MHz，而 MAC 用 SoC 的 sclk_macref，
+		 *   两个时钟不同源 -> 相位持续漂移 -> 采样点踩跳变沿 -> 逐位错，
+		 *   62B 帧丢 50%、1518B 帧丢 85%；任何固定 offset 都救不了。
+		 *   把 PHY 切成“从属”（bit12=1，收 MAC 的时钟）后漂移消失，
+		 *   再把 rx_offset 从默认 15 挪到 4，落在实测稳定窗口（2~6 都行）。
+		 *
+		 * 这两个属性由 kernel/patches/apply_realtek_rmii.py 注入的驱动代码
+		 * 翻译成 phy_write_paged(page 7, 0x10) = 0x1F4A。写入时机在
+		 * .config_aneg（每次 ip link up，EMAC 时钟已输出），probe 阶段不写。
+		 * 不加属性的板子（PHY 主控设计的）行为完全不变。
+		 */
+		phy0: ethernet-phy@0 {
+			compatible = "ethernet-phy-ieee802.3-c22";
+			reg = <0>;
+			realtek,rmii-slave;
+			realtek,rmii-rx-offset = <4>;
+		};
+		phy1: ethernet-phy@1 { reg = <1>; };
+		phy2: ethernet-phy@2 { reg = <2>; };
+		phy3: ethernet-phy@3 { reg = <3>; };
+		phy4: ethernet-phy@4 { reg = <4>; };
+		phy5: ethernet-phy@5 { reg = <5>; };
+		phy6: ethernet-phy@6 { reg = <6>; };
+		phy7: ethernet-phy@7 { reg = <7>; };
+	};
+
+	/* 删掉 gpio-keys 的电源键节点。
+	 * 原因有两层：
+	 *  1) 这颗键的真实语义是"开机/复位"（见 rootfs 里 latch 机制说明）。系统
+	 *     运行中按键不该有任何动作，交给 logind 处理恰恰是之前"按一下就重启、
+	 *     红灯常亮、无限循环"的来源；
+	 *  2) 更关键的是：gpio-keys 一注册，gpio0-4 这条线就被内核独占，
+	 *     用户态的 gpioget 读它会报 "Device or resource busy"，我们想做的
+	 *     "开机门禁"（没按键就停住）就没法判断按键状态。
+	 * 删掉之后：按键在 Linux 里不再产生任何事件（按了没反应，正是要的效果），
+	 * 同时这条线被释放，powerkey-gate 脚本可以用 gpioget 直接读电平。
+	 * 需要恢复"短按=重启"时，把下面这段恢复即可（但要同时关掉 powerkey-gate）。
+	 *
+	gpio-keys {
+		compatible = "gpio-keys";
+		autorepeat;
+		key-power {
+			gpios = <&gpio0 RK_PA4 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_POWER>;
+			label = "GPIO Key Power";
+			linux,input-type = <1>;
+			wakeup-source;
+			debounce-interval = <100>;
+		};
+	};
+	*/
+
+	/* USB 5V 使能。
+	 * 实机验证：把 gpio0-3 拉高，6 个 USB 口的 VBUS 立刻有 5V；
+	 * 拉低则全部为 0V。也就是说这颗脚就是 USB 供电的负载开关使能，而 Linux 侧
+	 * 从来没有任何代码去拉它 —— 这正是"U 盘灯不亮、口上量不到 5V"的直接原因。
+	 * 写法照 Rockchip 自家参考板 rk3188-radxarock.dts 的 vcc_host：
+	 * regulator-fixed + enable-active-high + always-on，内核 probe 时自动拉高。
+	 * 注意：它只负责"口上有 5V"；FE2.1 hub 芯片自身的 3.3V/复位是另一条线，
+	 * 那部分要靠万用表量 pin9/pin16/pin50 才能定位，不在这个节点里。 */
+	usb_5v: usb-5v-regulator {
+		compatible = "regulator-fixed";
+		enable-active-high;
+		gpio = <&gpio0 RK_PA3 GPIO_ACTIVE_HIGH>;
+		regulator-name = "usb-5v";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	gpio-leds {
+		compatible = "gpio-leds";
+		/* ============================================================
+		 * 两只 LED 的引脚按原厂取值
+		 * ============================================================
+		 * 反汇编原厂 Android 内核（`req_sys_leds` / `enable_sys_leds` /
+		 * `disable_sys_leds`，字符串表里名字就叫 "red_led"/"blue_led"）：
+		 *   red_led   厂商号 0xcf=207 → 全局号 47 = GPIO1_B7；enable 写 1 → 高电平亮
+		 *   blue_led  厂商号 0xac=172 → 全局号 12 = GPIO0_B4；enable 写 0 → 低电平亮
+		 *   （厂商号 → mainline 号 = -160，这条已被 MS7210 的 256→96 / 266→106
+		 *     两次实物验证过）
+		 * 原厂顺序：先 request 红(207) 再 request 蓝(172)；0.765s 的
+		 * `enable_sys_leds` 把两只都点亮（红=1、蓝=0），之后 blue 当状态灯用。
+		 * 这里对应写成：红 ACTIVE_HIGH + default-state on（上电即亮的电源灯）。
+		 * 蓝灯的极性以实机证据为准，见下面 led-blue 里的说明。
+		 * ============================================================ */
+		led-blue {
+			/*
+			 * 极性从 ACTIVE_LOW 改成 ACTIVE_HIGH —— 这是实测定的，不是猜的。
+			 *
+			 * 证据（两种独立写法、同一个结果）：
+			 *   写 "none + brightness=1"  → 灯灭
+			 *   写 "default-on"（读回 br=1）→ 灯灭
+			 * 也就是「LED 类亮度=1」（ACTIVE_LOW 下 = 输出低电平）对应灯灭。
+			 * 而同一个通道在 500ms/500ms 定时器下能正常闪 —— 说明电路本身是通的，
+			 * 只是"亮"的那个电平是高电平，不是低电平。
+			 * ⇒ 本板蓝灯是"高电平点亮"：ACTIVE_HIGH 后 brightness=1 就把线拉高 = 常亮。
+			 * 若换上后仍不亮，脚本会把 debugfs 里的真实线电平打进串口（out hi / out lo），
+			 * 一看就知道是极性还是别的问题，不必再猜。
+			 */
+			label = "adesk:blue:status";
+			gpios = <&gpio0 RK_PB4 GPIO_ACTIVE_HIGH>;
+			/*
+			 * 蓝灯从"上电常亮、11s 起才闪"改成"内核一挂上就 1Hz 闪"。
+			 * 用户要的时序是：跑码 1~2s 蓝灯亮并闪 → 8~9s（就绪）转常亮。
+			 * 内核 gpio-leds 的 linux,default-trigger 在 probe 时就生效（≈1s），
+			 * 而用户态 led-status.sh 在 multi-user（≈8s）才跑，正好接上"转常亮"。
+			 * 这样闪烁段完全不依赖用户态，冷启动门禁那段也不会走样。
+			 */
+			linux,default-trigger = "timer";
+			/*
+			 * 补：default-state 从 "off" 改成 "on" —— 对齐原厂。
+			 * 原厂 0.765s 的 enable_sys_leds 是"两只一起点亮"（红=1、蓝=0，
+			 * 蓝在它那套里是低电平点亮）。我们这版极性按实测改成 ACTIVE_HIGH
+			 * 之后，"on" = 拉高 = 亮，于是开机 1~2 秒内蓝灯也会亮起来，
+			 * 直到 11 秒 led-status 接管改成 1Hz 闪烁 —— 与你描述的
+			 * "短按电源后红灯先亮、1~2 秒后蓝灯也亮、8~9 秒开始闪"完全对上。
+			 */
+			default-state = "on";
+		};
+		led-red {
+			label = "adesk:red:power";
+			gpios = <&gpio1 RK_PB7 GPIO_ACTIVE_HIGH>;
+			default-state = "on";
+		};
+		/* （原厂对齐，只做记录不做动作）：
+		 *   原厂 0.351s 还做了两件我们没有的事，这版**故意不接**，原因写清楚：
+		 *   ① 电源锁存 poweronpin = 原厂 197 → GPIO1_A5(37)，输出高；
+		 *      本板实测不拉它也能保持供电（按一下电源键就开机、松手不断电），
+		 *      贸然加 hog 万一这颗脚接的是别的复位/检测线，反而会引入新问题。
+		 *      需要试的时候用 patch 0001 的模块参数单独开，不进默认 DT。
+		 *   ② 外部看门狗 WATCHDOG_PIN = 原厂 198 → GPIO1_A6(38)，原厂每 100ms 翻转喂狗。
+		 *      38 在实测黑名单里（拉高会重启），且板上未见独立看门狗芯片，
+		 *      所以既不接驱动，也不开 CONFIG_GPIO_WATCHDOG。
+		 */
+	};
+
+	ir_recv: ir-receiver {
+		compatible = "gpio-ir-receiver";
+		gpios = <&gpio0 RK_PB2 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&ir_recv_pin>;
+	};
+
+	sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "RK_ES8316";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,mclk-fs = <256>;
+		simple-audio-card,cpu { sound-dai = <&i2s0>; };
+		simple-audio-card,codec { sound-dai = <&es8316>; };
+	};
+};
+
+/* ===================================================================
+ * CPU 调频（DVFS）—— 由页面上 cpu_dvfs 勾选框决定，DTS 本身保持"开着"
+ * ---------------------------------------------------------------
+ * 这里写的是 cpufreq-dt 能正常工作的形态（cpu-supply 绑 vdd_cpu，
+ * operating-points-v2 用 rk3188.dtsi 自带的那张表）。
+ *
+ * 当页面上 cpu_dvfs **不勾**（默认）时，构建脚本会在拷进内核树的那份
+ * DTS 末尾追加四条 /delete-property/ operating-points-v2，并把 vdd_cpu
+ * 钉成 1.35V —— 那时 cpufreq-dt 不注册、armclk 不再变化。做法抄自同芯片
+ * 参考项目 rk3188-tvbox-debian（开博尔 KIUI-3188）。
+ *
+ * 为什么默认关：本板实测 3h36m 内重启 19 次、平均 11 分钟一次，重载 3~4
+ * 分钟就死、轻载能撑 21~34 分钟 —— 死亡间隔随负载变。参考项目关掉一切
+ * 动态电源行为后长期稳定，两者形成直接对照，值得验证。
+ *
+ * 勾上 cpu_dvfs 就是 v18/v19 的老行为（cpu_max_mhz 与 性能/省电 策略才有意义）。
+ *
+ * 开机后确认到底是哪种形态：
+ *   ls /sys/devices/system/cpu/cpu0/cpufreq        # 目录在 = 调频开着
+ *   mount -t debugfs none /sys/kernel/debug; grep -m1 armclk /sys/kernel/debug/clk/clk_summary
+ * =================================================================== */
+&cpu0 { cpu-supply = <&vdd_cpu>; };
+&cpu1 { cpu-supply = <&vdd_cpu>; };
+&cpu2 { cpu-supply = <&vdd_cpu>; };
+&cpu3 { cpu-supply = <&vdd_cpu>; };
+
+&i2c1 {
+	status = "okay";
+	clock-frequency = <400000>;
+
+	rk808: pmic@1b {
+		compatible = "rockchip,rk808";
+		reg = <0x1b>;
+		interrupt-parent = <&gpio0>;
+		interrupts = <RK_PB3 IRQ_TYPE_LEVEL_LOW>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&pmic_int>;
+		rockchip,system-power-controller;
+		wakeup-source;
+		#clock-cells = <1>;
+		clock-output-names = "rk808-clkout1", "rk808-clkout2";
+
+		/* 冷启动门禁，判据换成 PMIC 的 RTC 域标记。
+		 *
+		 * 原厂 Android 就是"插电跑一小段→整机掉电停住→短按→重新上电跑到
+		 * login"，它靠的那根 system_on_flags 锁存脚在这块 PCB 上没接到 SoC。
+		 * 我们逐条否证了所有软件可见的替代信号：
+		 *   - PMIC 的 INT_STS/DEVCTRL：两种启动都读 0x00，DEVCTRL 在唤醒时
+		 *     被 PMIC 自己复位（写 0x30→掉电→按键→读 0x00，实测）；
+		 *   - GPIO 四个 bank 的寄存器：COLD/KEY 的差异位在机器运行时也在跳，
+		 *     是采样相位噪声，不是状态；
+		 *   - 所有易失 PMIC 寄存器（BUCK4_SLP_VSEL 0x39、LDO8_SLP_VSEL 0x4a、
+		 *     DEVCTRL 0x4b）：连绕开内核直接写 DEV_OFF 掉电，唤醒后也全被清零。
+		 *
+		 * 活下来的是 RTC 域（0x00-0x14）：它吃 VIN，所以扛得住 DEV_OFF，
+		 * 而拔掉 DC 就整体复位。实测 RK808_RTC_COMP_LSB_REG（0x13）：
+		 *   写 0x5a → poweroff → 短按         : 0x5a（保留）
+		 *   写 0x5a → reboot                  : 0x5a（保留）
+		 *   写 0x5a → 长按 10s 硬复位         : 0x5a（保留）
+		 *   写 0x5a → 拔 DC、等 10s、插回      : 0x00（复位）
+		 *
+		 * 所以 0x13 就是这块板子的 system_on_flags：读到 0x5a 说明是"我们自己
+		 * 掉电/复位之后的再次上电"，直接放行；读不到说明 DC 刚插上，驱动写标记
+		 * 后立即 DEV_OFF，盒子黑着等短按，按下去再上电就读到标记、直通到 login。
+		 *
+		 * 只影响 RK808 这一路，删掉下面这行或加 rk8xx_core.cold_boot_gate=0
+		 * 就回到"插电直接启动"的老行为。 */
+		adesk,cold-boot-gate;
+
+		vcc1-supply = <&vcc_sys>;
+		vcc2-supply = <&vcc_sys>;
+		vcc3-supply = <&vcc_sys>;
+		vcc4-supply = <&vcc_sys>;
+		vcc6-supply = <&vcc_sys>;
+		vcc7-supply = <&vcc_sys>;
+		vcc8-supply = <&vcc_io>;
+		vcc9-supply = <&vcc_io>;
+
+		regulators {
+			/* vdd_cpu 原来 min=max=1.1V，等于把 CPU 钉死在 1.008GHz。
+			 * 依据 rk3188.dtsi 的 OPP 表：
+			 *   312M@875mV / 504M@925 / 600M@950 / 816M@975
+			 *   1008M@1075 / 1200M@1150 / 1416M@1250 / 1608M@1350
+			 * regulator 上限 1.1V 时，1200M 及以上全部被 cpufreq 过滤掉，
+			 * 所以就算 cpufreq 起来了也上不到 1.2G。
+			 * RK808 DCDC1 硬件范围是 712.5mV~1.5V（drivers/regulator/rk808-regulator.c:
+			 *   min_uV=712500, uV_step=12500, n_voltages=64），1.35V 完全在范围内。
+			 * 这里放成 850mV~1.4V，让 OPP 表全部频点可用，最高 1.608GHz。
+			 * 若换到供电能力不同的板子，改这两个值即可，不用动内核。
+			 *
+			 * 当页面 cpu_dvfs 不勾时，构建脚本会在 DTS 末尾追加
+			 *   &vdd_cpu { regulator-min-microvolt = <1350000>;
+			 *              regulator-max-microvolt = <1350000>; };
+			 * 把这一路钉死（那时已经没有调频，钉 1.35V 覆盖全部频点）。 */
+			vdd_cpu: DCDC_REG1 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <850000>; regulator-max-microvolt = <1400000>; regulator-name = "vdd_arm"; };
+			vdd_core: DCDC_REG2 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <1100000>; regulator-max-microvolt = <1100000>; regulator-name = "vdd_core"; };
+			/* 这里**不能**写 regulator-min/max-microvolt。
+			 * rk808-regulator.c 里 DCDC_REG3 是固定 1.2V（type=VOLTAGE、
+			 * n_voltages=1、ops=rk808_switch_ops、没有 list_voltage），
+			 * 写了 min/max 之后 regulator core 会去 map 1200000uV，
+			 * 没有可用的 list_voltage → 返回 -EINVAL，整个 regulator 子设备
+			 * probe 失败（实机：failed to register 2 regulator / error -22）。
+			 * 上游 rk3288-evb-rk808.dts 的 vcc_ddr 同样只写 always-on 和名字。 */
+			vcc_ddr: DCDC_REG3 { regulator-always-on; regulator-boot-on; regulator-name = "vcc_ddr"; };
+			vcc_io_rk: DCDC_REG4 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <3300000>; regulator-max-microvolt = <3300000>; regulator-name = "vcc_io"; };
+			vcc_33: LDO_REG1 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <3300000>; regulator-max-microvolt = <3300000>; regulator-name = "vcc_33"; };
+			vcc_18: LDO_REG2 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <1800000>; regulator-max-microvolt = <1800000>; regulator-name = "vcc_18"; };
+			vcc_10: LDO_REG3 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <1000000>; regulator-max-microvolt = <1000000>; regulator-name = "vcc_10"; };
+			vcc_18_2: LDO_REG4 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <1800000>; regulator-max-microvolt = <1800000>; regulator-name = "vcc_18_2"; };
+			vcc_28: LDO_REG5 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <2800000>; regulator-max-microvolt = <2800000>; regulator-name = "vcc_28"; };
+			vcc_12: LDO_REG6 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <1200000>; regulator-max-microvolt = <1200000>; regulator-name = "vcc_12"; };
+			vcc_18_3: LDO_REG7 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <1800000>; regulator-max-microvolt = <1800000>; regulator-name = "vcc_18_3"; };
+			vcc_33_2: LDO_REG8 { regulator-always-on; regulator-boot-on; regulator-min-microvolt = <3300000>; regulator-max-microvolt = <3300000>; regulator-name = "vcc_33_2"; };
+		};
+	};
+
+	/* ----------------------------------------------------------------
+	 * RTC 定案 —— 用户实物确认这颗 8 脚芯片丝印是 AT8563S
+	 * （PCF8563 兼容的 I²C RTC，SOIC-8，紧挨纽扣电池，INT 接 GPIO0_B5）。
+	 * 原厂内核在 i2c1 上登记的正是 rtc_hym8563 @0x51、irq 173 ⇒ 完全对上。
+	 *
+	 * hym8563 驱动与 PCF8563 家族寄存器同构（控制/时间/闹钟 0x00~0x0F），
+	 * AT8563S 直接用它驱动即可；电池有心跳时断电走时。
+	 * 开机自检（进 login 后跑）：cat /sys/class/leds 不需要，看这三条：
+	 *   cat /sys/class/rtc/rtc0/name     → 应出现 hym8563（rtc0 或 rtc1 视枚举）
+	 *   i2cdetect -y -r 1                → 应看到 0x51
+	 *   hwclock -r; sleep 5; hwclock -r  → 两次读数在走
+	 * ---------------------------------------------------------------- */
+	hym8563: rtc@51 {
+		compatible = "haoyu,hym8563";
+		reg = <0x51>;
+		status = "okay";
+		interrupt-parent = <&gpio0>;
+		interrupts = <RK_PB5 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&rtc_int>;
+		#clock-cells = <0>;
+		clock-output-names = "xin32k";
+		wakeup-source;
+	};
+};
+
+/* eMMC 控制器 */
+&emmc {
+	bus-width = <8>;
+	cap-mmc-highspeed;
+	non-removable;
+	/* 48MHz SDR（highspeed）：这是实测唯一稳定的档，别再往上走。
+	 *
+	 * 实测记录（b19 刷机，TTL 全量日志）：
+	 *   试过 DDR52（max-frequency 52M + mmc-ddr-3_3v），枚举成
+	 *   "new DDR MMC card"，总线 48MHz 双沿（等效 96MB/s），
+	 *   随后读根分区第一块就报
+	 *     I/O error, dev mmcblk1, sector 49154（= 24MiB，rootfs 起始）
+	 *     EXT4-fs (mmcblk1p1): unable to read superblock
+	 *     Kernel panic: VFS: Unable to mount root fs
+	 *   panic=10 于是无限重启。结论：这片板的 eMMC 走线撑不住双沿采样，
+	 *   DDR 模式不可用，已回退到 48MHz SDR（b17 起一直稳定）。
+	 *
+	 * 为什么不是 100MHz：
+	 *   1) sclk_emmc 的父源是 hclk_peri，hclk_peri = aclk_peri / 4。要 100MHz
+	 *      得 aclk_peri = 400MHz，而 cpll 没有 400MHz 这一档（384 或 408），
+	 *      408/4 = 102MHz 再 /2 落回 51MHz，拿不到整数 100MHz；
+	 *      把整条 peri 总线从 192MHz 超到 400MHz 更不可取。
+	 *   2) 100MHz SDR 走的是 HS200，要求 vqmmc 1.8V；本板 eMMC 的 vmmc/vqmmc
+	 *      都是 3.3V 直供，没有 1.8V 切换电路，HS200 协商不上。
+	 *
+	 * 时钟链：hclk_peri 由下面 &cru 的 assigned-clock 钉在 48MHz
+	 * （aclk_peri 192MHz 取 /4），sclk_emmc 分频 1 = 48MHz。 */
+	max-frequency = <48000000>;
+	pinctrl-names = "default";
+	pinctrl-0 = <&emmc_clk>, <&emmc_cmd>, <&emmc_rst>;
+	/* v20（对齐参考项目）：
+	 *   no-sd / no-sdio —— 只对卡发 MMC 命令。默认主线在这个 host 上也会试
+	 *     SD 的 CMD8/ACMD41 与 SDIO 的 CMD5；eMMC 收到 CMD5(SLEEP_AWAKE) 属于
+	 *     未定义行为，没必要让它去试。
+	 *   去掉 vmmc-supply —— dw_mmc 从此不持有任何调节器句柄，开机/休眠/关机
+	 *     全程不碰 PMIC。保留 vmmc 时它会在 probe 与 shutdown 时 enable/disable
+	 *     这个调节器，虽然 vcc_io 是 always-on 不会真断电，但少一个交互点更干净。
+	 * 参考项目同样不写 vmmc/vqmmc（它写的是 "dw_mmc then assumes 3.2-3.4 V
+	 * and never touches a regulator"）。
+	 * 回退：删掉 no-sd/no-sdio 两行，把 vmmc-supply = <&vcc_io>; 放回来。 */
+	no-sd;
+	no-sdio;
+	status = "okay";
+};
+
+/* SD/TF 卡槽控制器
+ *
+ * 
+ * 本机（aDesk-STD-200H-s 瘦客户机）主板上没有 SD/TF 卡槽，sd0 那组引脚
+ * （sd0_clk/cmd/d0~d3/cd）没有引出到任何连接器。保持 okay 的代价是：
+ *   1) 每次启动都注册一个不可能有卡的 host，做一次 400kHz 探测（日志里
+ *      "mmc_host mmc0: Bus speed ... 400000Hz" 之后就没有下文，白跑一遍）；
+ *   2) pinctrl 会把 sd0 那组脚按 SD 功能配置掉。若这块板子把其中某几根脚
+ *      复用成了别的用途（瘦客户机常见做法），就是潜在冲突。
+ * 所以直接关掉。原来的配置用注释保留，将来若要接 SD 卡或 SDIO WiFi，
+ * 把 status 改回 "okay" 即可。
+ *
+ * 为什么关掉它不会变成 mmcblk0
+ * mmc 控制器的编号不是按 probe 顺序，而是按 aliases：
+ *   drivers/mmc/core/host.c（v6.12）：
+ *     alias_id = of_alias_get_id(dev->of_node, "mmc");
+ *     if (alias_id >= 0) index = alias_id;
+ * 本 dts 的 aliases 里写了 mmc1 = &emmc，所以 eMMC 固定是 mmc1 →
+ * /dev/mmcblk1，parameter.txt 的 root=/dev/mmcblk1p1 继续有效。
+ * 千万不要把 mmc1 这条别名删掉或改成 mmc0（已本地核过 6.12 源码）。
+ */
+&mmc0 {
+	bus-width = <4>;
+	cap-mmc-highspeed;
+	cap-sd-highspeed;
+	disable-wp;
+	pinctrl-names = "default";
+	pinctrl-0 = <&sd0_clk>, <&sd0_cmd>, <&sd0_cd>, <&sd0_bus4>;
+	vmmc-supply = <&vcc_io>;
+	status = "disabled";          // 本机无 SD/TF 卡槽，见上方说明
+};
+
+&emac {
+	/* ---- 属性名从 phy-handle 改成 phy（唯一改动）----
+	 *
+	 * 为什么必须改（6.12 源码，drivers/net/ethernet/arc/emac_main.c:869）：
+	 *   phy_node = of_parse_phandle(dev->of_node, "phy", 0);
+	 *   if (!phy_node) {
+	 *           dev_err(dev, "failed to retrieve phy description from device tree");
+	 *           return -ENODEV;
+	 *   }
+	 * 驱动找的是名为 "phy" 的 phandle，而 "phy-handle" 是 stmmac/其他驱动的写法。
+	 * 属性名对不上 → 直接返回 -ENODEV(-19) → 网卡根本注册不上，
+	 * 于是 /sys/class/net 里只有 lo 和 sit0（sit0 是 IPv6 隧道占位设备）。
+	 * 实机日志完全对得上：
+	 *   rockchip_emac 10204000.ethernet: failed to retrieve phy description from device tree
+	 *   rockchip_emac 10204000.ethernet: failed to probe arc emac (-19)
+	 *
+	 * 另一个"看着像错、其实无害"的日志是 "no regulator found"，
+	 * 出自 emac_rockchip.c:162 的 devm_regulator_get_optional，可选，忽略即可。
+	 *
+	 * phy-mode 本来不用写（基节点 rk3xxx.dtsi:203 已有 phy-mode = "rmii"，
+	 * 且 emac_rockchip.c:121 只接受 RMII，继承下来正好）；这里显式再写一遍，
+	 * 是为了万一将来换基树/换版本时该属性丢失 —— 值与原继承值完全相同，
+	 * 属于"写了不改行为"的保险，参考朋友那份 rk3188-adesk.dts:。
+	 */
+	phy-mode = "rmii";
+
+	/* 参考朋友那份 rk3188-adesk.dts:200 补上 PHY 供电引用。
+	 * 原状（无此行）会打印 "rockchip_emac 10204000.ethernet: no regulator found"，
+	 * 该告警来自 emac_rockchip.c:162 的 devm_regulator_get_optional(dev, "phy")，
+	 * 本身不致命；补上后这行噪音消失，并把 3.3V IO 电源正式挂到 PHY 上。
+	 * vcc_io 在本 dts 里是 regulator-fixed、regulator-always-on，enable 是空操作，无风险。
+	 */
+	phy-supply = <&vcc_io>;
+
+	phy = <&phy0>;          /* 关键：驱动要的是 phy，不是 phy-handle，见上方说明 */
+
+	/* ---- 固定 MAC ----
+	 * 原状：本 DTS 不给 MAC，驱动 fallback 到 eth_hw_addr_random，
+	 *   每次重启换一个地址 -> 路由器 DHCP 保留失效、端口映射/防火墙规则全乱、
+	 *   ARP 表里堆一堆死条目。
+	 *
+	 * 为什么加这一行就够（6.12 源码，已核对）：
+	 *   drivers/net/ethernet/arc/emac_main.c:949
+	 *     err = of_get_ethdev_address(dev->of_node, ndev);
+	 *     if (err) eth_hw_addr_random(ndev);
+	 *   net/core/of_net.c:126 of_get_mac_address 依次找
+	 *     "mac-address" -> "local-mac-address" -> "address" -> nvmem cell，
+	 *   且 of_get_mac_addr 要求 length==6 并过 is_valid_ether_addr
+	 *   （自动拒绝全 00 与组播地址）。本板没有 nvmem MAC cell，
+	 *   所以 local-mac-address 就是唯一来源，无需改驱动。
+	 *
+	 * 取值规则：02 开头 = 本地管理地址(locally administered)、单播，
+	 *   不会与任何厂商 OUI 冲突。同一局域网有多台同型号时，
+	 *   用 workflow 的 eth_mac 输入逐台区分（build.yml 会替换本行）。
+	 */
+	local-mac-address = [02 ad 3e 31 88 01];
+
+	/* GPIOD0/D1 已被 mdio-gpio 当 GPIO 用掉了，这里不能再申请为 EMAC 复用功能，
+	 * 否则 pinctrl 会把同一只脚配成两种功能，后者覆盖前者。 */
+	pinctrl-names = "default";
+	pinctrl-0 = <&emac_xfer>;
+	status = "okay";
+
+	/* 硬件 MDIO 总线留空是有意的：
+	 *   mdio {
+	 *           #address-cells = <1>;
+	 *           #size-cells = <0>;
+	 *           phy0: ethernet-phy@0 { reg = <0>; };
+	 *   };
+	 * 现在 phy0 移到 root 下的 mdio_gpio 总线里，硬件 MDIO 总线上不再挂 PHY，
+	 * 但驱动仍会注册这条空总线（arc_mdio_probe 在没有 mdio 子节点时
+	 * 用 emac 节点本身注册），不影响功能。 */
+};
+
+&usbphy { status = "okay"; };
+&usb_host {
+	status = "okay";
+	/* FE2.1 七口 hub 的上电抖动。
+	 * 这一路（bus2 / 前 5 个 USB-A 口）上游挂的是 FE2.1，它自身从 VBUS 到
+	 * 稳定拉住 D+ 要 3~5 秒，中途还会掉一次上拉做自检。主机在 probe 里就
+	 * 给端口上电并做 100ms 的连接 debounce，正好撞上那次抖动 →
+	 * "connect-debounce failed" → 端口被禁用后再也不产生连接变化中断，
+	 * 5 个口从此全灭（HPRT0 读到 0x21401：连着、有电、全速，但 bit2 使能为 0）。
+	 * 配合 0003 补丁：把 host 初始化（端口上电就在里面）整体延后，
+	 * 让第一次 debounce 落在 hub 稳定之后。只影响这一路，OTG 口不受影响。
+	 *
+	 * 10000 → 4000。实测数据是这么定的：
+	 *   - usb_5v 在约 1.5s 上电（VBUS 一到，hub 就开始自己的 3~5s 自检）；
+	 *   - 这一路 probe 在 2.0s，原来撞上的失败点固定在 5.46s（≈VBUS 后 4s）；
+	 *   - 给 10000 时端口 12.6s 才上电，hub 0.4s 后就被认出来，等于白等了 6 秒。
+	 * 4000 让端口在约 6.0s 上电（VBUS 后 ≈4.5s），仍留 0.5s 余量。
+	 * 若刷入后 `dmesg | grep "hub 2-1"` 里没有 7 ports，说明这台 hub 的稳定
+	 * 时间比实测更长，把这里改回 6000 再编一次（只改这一行即可）。
+	 * 想彻底不等待只能改成 0，但按现有实测必然回到 connect-debounce failed。 */
+	snps,host-init-delay-ms = <4000>;
+};
+&usb_otg { status = "okay"; };
+
+&i2c4 {
+	status = "okay";
+	clock-frequency = <100000>;
+	es8316: codec@10 {
+		compatible = "everest,es8316";
+		reg = <0x10>;
+		clocks = <&cru SCLK_I2S0>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+		/* 板上无 line-in 通路：把 HP 混音器的两个 DAC 输入开关默认接通，
+		   否则 DAPM 认为播放路由断开，整条 codec 链拒绝上电（表现为播放
+		   在跑但完全无声）。对应 0004 补丁。 */
+		everest,hp-mixer-dac-default-on;
+		/* 开机默认 DAC 音量，写的是寄存器原始值（反相）：
+		   0x00 = 0 dB，0x09 ≈ -1.5 dB，0x12 = -9 dB。
+		   缺省（不写）时驱动用 0x12。运行时用
+		   amixer -c 0 sset 'DAC Playback Volume' N 调整，0 最大。 */
+		everest,dac-volume-reg = <0x00>;
+	};
+};
+
+&i2s0 { status = "okay"; };
+
+&i2c0 {
+	/* ============================================================
+	 * 删掉 0x50 那颗"幽灵 EEPROM"
+	 * ============================================================
+	 * 这里原来挂着一行（现删掉，保留备查）：
+	 *   vga_edid: eeprom@50 { compatible = "atmel,24c02"; reg = <0x50>; pagesize = <16>; };
+	 * 它是早期按"VGA 的 EDID 通常接在 i2c0"猜出来的，板上并没有这颗片子。
+	 *
+	 * 它带来的唯一后果是每次开机 10.6s 左右打一条：
+	 *   rk3x-i2c 2002d000.i2c: unexpected irq in STOP: 0x90
+	 * —— 控制器在 STOP 状态收到了一个不该来的中断，是总线事务被打断的痕迹。
+	 *
+	 * 为什么值得删：成功启动的日志里这条稳定出现在 10.6s；而 168 卡死那次
+	 * 死在 10.07~11.07 之间，这条一次都没打出来 —— 死亡正好落在这颗幽灵器件的
+	 * probe 时间窗里。udev 冷插拔一触发，它就去读一个不存在的地址。
+	 * 片子不存在，删掉不影响任何功能，只少一次无意义的总线事务和一次坏中断。
+	 *
+	 * b：既然 i2c0 上现在一颗片子都没有（VGA 座出厂的焊盘是空的，
+	 * 原厂那颗 vga_i2c@0x50 也就不存在），把这条控制器直接关掉：
+	 * 不注册 host、不占那两个脚的复用、也不再产生任何 STOP 中断。
+	 * 节点本身留着，是为了把这段来龙去脉留在树里（ARM 惯例：文档型 stub 节点）。
+	 * ============================================================ */
+	status = "disabled";
+};
+
+&i2c2 {
+	status = "okay";
+	/* ----------------------------------------------------------------
+	 * MS7210：HDMI 发送芯片（原厂日志 i2c-2、16 位寄存器、chip id a2/20/0a）
+	 * 它不吃 CPU 的像素数据，而是吃 VOP0 的 RGB 并口；这里只给它下配置。
+	 *
+	 * 硬件复核（用户标注照片纠正）：HDMI 发送芯片 **MS7210 是贴了的**，
+	 * 位置在 RK3188 左侧（丝印 MS7210 / N154RDN0U826，QFN-64 9x9），
+	 * 原来认成 "MXIC 25L…" 串行 Flash 是看错了丝印。
+	 * HDMI 座正上方那块空焊盘是**另一颗可选替代芯片的位号**（IT66121，
+	 * 原厂日志里 `it66121 2-004c: probe error / Device not found` 正对应它）。
+	 *
+	 * 但本机 Linux 下 i2c-2 读不到它：
+	 *   原厂 Android 能读（chip id a2/20/0a），说明芯片本身没问题；
+	 *   现在的差距在“上电/复位/总线”三者之一，需要现场量电压定位。
+	 * 所以这里保持 status="okay"，让驱动 probe 去读，读不到就打印带排查提示的错误。
+	 * ---------------------------------------------------------------- */
+	hdmi_tx: hdmi@2b {
+		compatible = "macrosilicon,ms7210";
+		reg = <0x2b>;
+		status = "okay";
+
+		/* 使能/复位释放脚 = GPIO3_B2（bank3 bit10 = gpio106）
+		 * 实机基础实验（/dev/mem 直写 DDR/DR）：拉高→立刻 ACK(a2 20 0a 27 a6)
+		 * 并稳定保持 60s；恢复输入→立刻 NAK；拉低→NAK。
+		 * 所以它是“高电平有效且需持续保持”，由驱动 request 并拉高，
+		 * 不用 gpio-hog（hog 依赖 probe 先后，gpiod 获取会自己 EPROBE_DEFER）。 */
+		enable-gpios = <&gpio3 RK_PB2 GPIO_ACTIVE_HIGH>;
+
+		/* 显示档：这份文件（主 dtb）= 1920x1080@60（CEA-861 VIC 16）。
+		 * 720p 档（VIC 4）由 CI 在本文件的副本上改数值生成，两档各出一个 boot.img。
+		 * dclk 由 GPLL 整数分频得到，不留小数：1080p 要 148.5MHz = 891 ÷ 6
+		 * （594 ÷ 4 也能整除，实机 clk 框架选的是 891/6，clk_summary 读回
+		 * dclk_lcdc0 = 148500000）；720p 要 74.25MHz = 891 ÷ 12。
+		 * 原厂 TTL 1.03s 打的是 dclk_lcdc0 = 74250000，即原厂跑 720p60；
+		 * 1080p60 是本树默认的更清晰档，两档都编进包，刷哪个由用户决定。
+		 * 数值与下面 panel-timing 严格一致：
+		 *   htotal = hactive + 前肩 + 同步 + 后肩 → 1080p 2200 / 720p 1650
+		 *   vtotal = vactive + 前肩 + 同步 + 后肩 → 1080p 1125 / 720p  750 */
+		ms,pixel-clock = <148500000>;
+		ms,htotal = <2200>;
+		ms,vtotal = <1125>;
+		ms,hactive = <1920>;
+		ms,vactive = <1080>;
+		ms,hsync-start = <2008>;
+		ms,hsync-end = <2052>;
+		ms,vsync-start = <1084>;
+		ms,vsync-end = <1089>;
+		ms,hsync-negative;
+		ms,vsync-negative;
+		ms,vic = <16>;	/* CEA-861 VIC 16 = 1920x1080p60 */
+	};
+
+	/* VGA 桥，原厂都探不到，保持关闭 */
+	it66121: hdmi-tx@4c { compatible = "ite,it66121"; reg = <0x4c>; status = "disabled"; };
+};
+
+/* i2c-3（GPIO3_B6/B7，func2）临时打开，仅用于排查 MS7210 到底挂在哪条总线。
+ * 已定论：芯片就在 i2c-2（把 GPIO3_B2 拉高后 i2c-2@0x2b 立刻 ACK），
+ * 这里关闭，不再占着 GPIO3_B6/B7。 */
+&i2c3 {
+	status = "disabled";
+};
+
+/*
+ * 显示通路：面板挂 VOP0（LCDC0），由 rockchip_drm_vop 自己走完整使能流程
+ * （ahb/dclk 复位 → 门控 → dsp_blank=0 → cfg_done → 写时序 → standby=0）。
+ * LCDC0 在 TRM 里是专用焊盘（IO_LCDC0_DCLK/DEN/HSYNC/VSYNC/DATA，IOMUX=N/A），
+ * 所以 vop0 不需要 pinctrl；GPIO2 那 28 根是 LCDC1 的复用功能，本板不用。
+ * VOP1 关掉：本板只有一条显示通路。
+ */
+&vop0 {
+	status = "okay";
+};
+
+&vop1 {
+	status = "disabled";
+};
+
+&vop0_out {
+	hdmi_rgb_out: endpoint {
+		remote-endpoint = <&hdmi_panel_in>;
+	};
+};
+
+/* VOP1 的 RGB 并口没有"真实显示器"，用一个 panel-dpi 节点把固定时序告诉 KMS；
+ * 真正把 RGB 变成 HDMI 的是 MS7210（本机已贴）。输出档取 CEA-861 标准模式，
+ * 与其它 RK3188 盒子跑 Armbian 时的模式同档：主包 1080p60、备包 720p60。 */
+/ {
+	hdmi_panel: panel {
+		compatible = "panel-dpi";
+		status = "okay";
+		width-mm = <477>;
+		height-mm = <268>;
+		/* 删掉 data-mapping="rgb24"。
+		 * 6.12 的 panel-dpi 走 panel_dpi_probe，根本不解析 data-mapping，
+		 * 当初加它并没有消掉 "Specify missing bus_format" 那两条噪声（那是
+		 * panel_dpi_probe 自身不填 bus_format 导致的，无害）；而 "rgb24"
+		 * 也不是合法枚举值（合法为 rgb888），留着只会误导。 */
+
+		panel-timing {
+			/* 本档时序与上面 hdmi@2b 的 ms,* 逐项对齐（两处必须逐字一致，
+			 * 差一点点 DVIN 就量不出 stable）：
+			 *   1080p60：88+44+148 = 280，1920+280 = 2200；
+			 *             4+5+36 = 45，1080+45 = 1125；2200*1125*60 = 148.5MHz
+			 *   720p60 ：110+40+220 = 370，1280+370 = 1650；
+			 *             5+5+20 = 30，720+30 = 750；1650*750*60 = 74.25MHz
+			 * 这条 VOP 时序就是"芯片输入侧"的时序。 */
+			clock-frequency = <148500000>;
+			hactive = <1920>;
+			hfront-porch = <88>;
+			hsync-len = <44>;
+			hback-porch = <148>;
+			vactive = <1080>;
+			vfront-porch = <4>;
+			vsync-len = <5>;
+			vback-porch = <36>;
+			hsync-active = <0>;
+			vsync-active = <0>;
+			de-active = <1>;
+			pixelclk-active = <0>;
+		};
+
+		port {
+			hdmi_panel_in: endpoint {
+				remote-endpoint = <&hdmi_rgb_out>;
+			};
+		};
+	};
+};
+
+/* ========================================================
+ * 串口开启（对照实机 TTL 日志修正）
+ * 日志证据：earlycon at MMIO 0x20064000（= uart2），8250 probe 0x10124000（= uart0）；
+ * TTL 物理接在 uart2，故正式 console 用 &uart2（ttyS2）。
+ * 原代码开启的是 &uart0；现改为 &uart2，uart0 保持 dtsi 默认 disabled。
+ * ======================================================== */
+/* 原始（误改）：&uart0 { status = "okay"; }; */
+&uart2 {
+	status = "okay";
+};
+
+&pinctrl {
+	/* ----------------------------------------------------------------
+	 * 
+	 *
+	 * emac_mdio_gpio 不能直接写成 &pinctrl 的子节点，实机日志报：
+	 *   rockchip-pinctrl pinctrl: unable to find group for node emac-mdio-gpio
+	 * 原因在 pinctrl-rockchip.c 的 rockchip_pinctrl_parse_functions：
+	 *   func->ngroups = of_get_child_count(np);
+	 *   if (func->ngroups <= 0) return 0;     ← 没有子节点就整个跳过
+	 * 也就是说 pinctrl 顶层每个子节点被当成"一个函数"，它的**子节点**才是
+	 * 真正的 group。group 直接放顶层 → 既不注册 group，也查不到这个 phandle，
+	 * 于是 mdio-gpio 节点 pinctrl-0 应用失败、驱动没 probe，PHY 根本没注册，
+	 * emac 拿着 phy0 去找人自然 of_phy_connect failed (-19)。
+	 *
+	 * 这里把 group 挪进 dtsi 里本来就有的 emac 函数节点（DT 同名节点自动合并），
+	 * 和上面 pmic / hym8563 / ir-receiver 的写法保持一致。
+	 * ---------------------------------------------------------------- */
+	emac {
+		/* D1 = MDC 只输出，不配上下拉；D0 = MDIO 双向，配上拉
+		 * （双向开漏线配上拉，与板上外部上拉并联不会出问题） */
+		emac_mdio_gpio: emac-mdio-gpio {
+			rockchip,pins = <3 RK_PD1 RK_FUNC_GPIO &pcfg_pull_none>,
+			                <3 RK_PD0 RK_FUNC_GPIO &pcfg_pull_up>;
+		};
+	};
+
+	pmic { pmic_int: pmic-int { rockchip,pins = <0 RK_PB3 RK_FUNC_GPIO &pcfg_pull_up>; }; };
+	hym8563 { rtc_int: rtc-int { rockchip,pins = <0 RK_PB5 RK_FUNC_GPIO &pcfg_pull_up>; }; };
+	ir-receiver { ir_recv_pin: ir-recv-pin { rockchip,pins = <0 RK_PB2 RK_FUNC_GPIO &pcfg_pull_none>; }; };
+
+	/* GPIO2 的 28 根 RGB 并口在上游 rk3188.dtsi 里归属 LCDC1（func 1），
+	 * 本板显示走 LCDC0 专用焊盘，所以这里不定义也不复用那组脚。 */
+};
+
+/* ============================================================
+ * PHY 使能脚（决定性发现，网口不通的最终根因）
+ * ============================================================
+ * 实测过程（mdio-scan probe）：
+ *   按住 GPIO3_D2(122) 高电平，再逐只把候选脚拉高/拉低，每次扫 D1/D0 的 0~7；
+ *   扫到第 2 步 GPIO0_A0(0) 拉低时，MDIO 上立刻出现应答：
+ *     addr 0 : id=0x001CC816   ← RTL8201F/FN 的 PHY ID（Realtek）
+ * 也就是说：
+ *   1) MDC/MDIO 一直就接在 GPIO3_D1(D1)/GPIO3_D0(D0)，其它接法全部失败
+ *      不是接错脚，而是 PHY 从来没被这只脚"打开"；
+ *   2) GPIO0_A0 低电平 = PHY 工作，高电平 = PHY 不工作。
+ *
+ * TRM 依据（RK3188 TRM V1.3 §1.3.2 引脚表，AC4 球）：
+ *   GPIO0_A[0]  AC4  GPIO0_A[0]  （复用功能栏全空）  I/O  2bit  Down
+ *   → 它是纯 GPIO，没有第二功能，不参与 Flash / PMIC / eMMC / UART，
+ *     所以把它固定成输出低电平是安全的（本 dts 里也没有别的节点用它）。
+ *
+ * 做法：用 gpio-hog 在 gpiochip 注册时就把电平定死。
+ *   gpio-hog 由 gpiolib 在 gpiochip_add_data 里应用，早于 mdio-gpio / emac 的 probe，
+ *   所以 PHY 会在内核扫描 MDIO 之前就已经就绪，不存在"时序抢不过"的问题。
+ *
+ * 为什么 GPIO_ACTIVE_HIGH + output-low：
+ *   这里要的是"物理电平低"，polarity 只是逻辑描述，用 ACTIVE_HIGH 表达最不容易误解。
+ * ============================================================ */
+&gpio0 {
+	phy_en: phy-en {
+		gpio-hog;
+		gpios = <RK_PA0 GPIO_ACTIVE_HIGH>;
+		output-low;                 /* 物理低电平 = PHY 工作 */
+		line-name = "phy-en";
+	};
+};
+
+/* GPIO3_D2 = 122：实测拉高时 RJ45 绿灯亮、拉低时灭。
+ * 它与 PHY 的 MDIO 应答没有直接关系（只拉高它，MDIO 仍全 F），
+ * 但它是板上以太网相关的一只使能/指示脚；原值由 loader 驱动为低。
+ * 这里一并固定为高电平，保证与原厂"enable rtl8201f ethernet function"的状态一致。
+ * 若后续确认它只控制 LED、对 PHY 无作用，可以整段删掉，不影响网口功能。 */
+&gpio3 {
+	phy_pwr: phy-pwr {
+		gpio-hog;
+		gpios = <RK_PD2 GPIO_ACTIVE_HIGH>;
+		output-high;
+		line-name = "phy-pwr";
+	};
+};
+
+/* ============================================================
+ * 实验档案：GPIO1_A0（bank1 bit0 / gpio-32）已排除
+ * ------------------------------------------------------------
+ * 做过的事：用 gpio-hog 把 GPIO1_A0 拉高，实机验证结果如下——
+ *   /sys/firmware/devicetree/base/pinctrl/gpio@2003c000/ 下确实出现 hdmi-rstn
+ *   /sys/kernel/debug/gpio 显示  gpio-32 (|hdmi-rstn) out hi
+ *   同一次开机 i2cdetect -y -r 2 仍然全空，内核仍报 ms7210 读 CHIPID 失败(-6)
+ * 结论：这根脚与 MS7210 的 RSTN 无关，g5.py 扫到 gpio32 就有 ACK
+ *       那次属于"芯片本来已经活着"的巧合（扫描前未做死状态基线）。
+ * 另外：加 hog 之后的头两次开机分别在 9.7s 卡死在 growfs 之后（无 Oops），
+ *       虽然不能确定因果，但这根脚来历不明，不宜长期驱动 → 本段已撤除，
+ *       GPIO1_A0 恢复为 DTB 默认状态（不驱动）。
+ * 后续若确认它是某路电源/模式脚，再单独评估，不要和 HDMI 混在一起。
+ *
+ * 定论：真正的使能/复位释放脚是 GPIO3_B2（gpio106），
+ *   拉高即刻 ACK 且可长期保持，已由 ms7210 驱动的 enable-gpios 持有。
+ *   本条档案保留，只为记录 gpio32 已被排除，勿再走回头路。
+ * ============================================================ */
+
+/*
+ * 外设总线提速：让 eMMC 拿到 48MHz 的 sclk_emmc（默认 32M 上不去，eMMC 会退档）
+ * ------------------------------------------------------------
+ * 实测（mmc 自己的打印）：sclk_emmc = 31.82MHz、hclk_peri 同频，
+ * 再往上是 hclk_peri 的"父频" aclk_peri_pre。mainline 默认把 aclk_peri_pre
+ * 定在 cpll(384M)/3 = 128M，hclk_peri /4 = 32M —— 32M 无论怎么分频都出不来 48M，
+ * 所以只改 DT 的 max-frequency 没用。
+ * 这里把 aclk_peri 直接要 192M（cpll 384/2，原厂 vendor dtsi 里也是 192M），
+ * hclk_peri 沿用 /4 的既有分频 → 48M，sclk_emmc 再 /1 → 48MHz。
+ * 前提：aclk_peri 这个 GATE 要能向上传 rate，0001 补丁里给它加了
+ * CLK_SET_RATE_PARENT，否则 assigned-clock-rates 会被 clk 框架拒掉。
+ */
+&cru {
+	/* 顺序要紧：先钉住 cpll=384M（PLL 有 384M 档），再要 aclk_peri=192M；
+	 * 否则 cpll 若是别的值（改机/换 bootloader 都可能），192 会落不下来，
+	 * 结果就是 hclk 不是 48M、eMMC 又退回 32M。 */
+	assigned-clocks = <&cru PLL_CPLL>, <&cru ACLK_PERI>;
+	assigned-clock-rates = <384000000>, <192000000>;
+};
+
+/*
+ * 硬件看门狗
+ * ------------------------------------------------------------
+ * mainline 的 rk3xxx.dtsi 里 wdt@2004c000 是 status = "disabled"，这里打开。
+ * 用途是"保命"而不是"修好"：实机 5 次冷启动卡 2 次（7.28s USB 枚举 /
+ * 9.76s ms7210 第二遍 program），卡住后串口一行不出、灯也不动。
+ * 打开 dw_wdt 后由 systemd 用 RuntimeWatchdogSec=30s 喂狗（rootfs 里有
+ * /etc/systemd/system.conf.d/50-watchdog.conf + 99-watchdog.rules 的符号链接），
+ * 一旦饿死 30s 就由硬件复位整机 —— 不用再手动拔电。
+ */
+&wdt {
+	status = "okay";
+};
+
+/*
+ * GPU（Mali-400 MP4）
+ * ------------------------------------------------------------
+ * 原厂 4.89s 处报 "Mali: Mali400 inside of rk3188!"，频率表五档
+ * 198/256/297/384/594MHz，aclk_gpu 由 GPLL 分频。
+ * mainline 侧由 lima 驱动接管（CONFIG_DRM_LIMA），opp 表在 rk3188.dtsi 的
+ * gpu_opp_table 里，板级只负责打开节点。
+ */
+&gpu {
+	/* 开关在页面的 mali400 勾选框上（v18 起就是这个规矩）。
+	 * DTS 里保持 okay —— 勾了就编 lima、烘 Mesa，节点自然就起来；
+	 * 没勾时构建脚本会在拷进内核树的那份 DTS 末尾追加
+	 *   &gpu { status = "disabled"; };
+	 * 把它关掉，同时 defconfig 里 CONFIG_DRM_LIMA 也不会开。
+	 * 所以"要就勾选，不要就不勾选"两处是同一个开关，不会打架。 */
+	status = "okay";
+};
+
+/*
+ * VPU（H.264 硬解）
+ * ------------------------------------------------------------
+ * 原厂 5.73s 处 "vpu: power on / VPU_SERVICE: checking hw id 4831"，
+ * 之后 power off，说明是"用到才上电"的按需模型。
+ * mainline 侧由 hantro 驱动接管（CONFIG_VIDEO_HANTRO +
+ * CONFIG_VIDEO_HANTRO_ROCKCHIP，两者都是 bool，只能 =y）。
+ */
+&vpu {
+	/* 开关在页面的 hantro 勾选框上。DTS 里保持 okay；
+	 * 没勾时构建脚本追加 &vpu { status = "disabled"; };，
+	 * 同时 defconfig 里 CONFIG_VIDEO_HANTRO 不开、modorder 也不加载它。
+	 * 两处同一个开关，不会出现"驱动编了但设备树关着"这种半开状态。 */
+	status = "okay";
+};

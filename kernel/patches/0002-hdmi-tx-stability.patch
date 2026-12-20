@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: RK3188 box port <rk3188@localhost>
+Date: Thu, 18 Dec 2026 10:00:00 +0800
+Subject: [PATCH] video: ms7210 TV timing stability fixes (CTS debounce + 4-round retry + fast check)
+
+四处改动，全部在 drivers/video/ms7210/ms7210.c：
+
+1. ms7210_wait_cts_stable() 要求连续两次采到 stable 才算稳。
+   依据：5 次冷启动里 "0ms 就报 stable" 的 2 次全出问题（一次第二遍 program
+   后 not-stable、靠 20s 自检才亮屏；一次屏每 5s 黑一次），"50ms 才报 stable"
+   的 3 次全正常。0ms 命中是上一遍 program 留下的残值，DVIN/PLL 还没稳。
+
+2. 新增 ms7210_cts_settle()：隔 50ms 连采 3 次，过半才算稳。
+   第二遍 program 会重写 0x1281 相位和 PHY 四个补丁寄存器，时钟可能被踢到
+   边界上；"连续两次"仍可能两次都命中边界，用 3 次多数表决把边界判成不稳。
+
+3. bringup 的判稳段改成最多 4 轮：等上升沿(2s) → 二遍 program → 3 次判稳；
+   判稳收工，判不稳当场断 PHY 重来并进入下一轮；四轮都不稳才按现状 program。
+
+4. 新增 ms7210_watch_work：点亮后 60s 内每秒采 CTS/0x1000/0x1281/0x0502，
+   只在变化时打印，第 0/15/30/60 秒打心跳。电平用 KERN_ERR，避免 dev_info
+   在 systemd 接管后不上串口。自检 health_work 从 20s 提前到 3s。
+
+Signed-off-by: RK3188 box port <rk3188@localhost>
+---
+diff --git a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+index 1e7cbed..463c3b0 100644
+--- a/drivers/video/ms7210/ms7210.c
++++ b/drivers/video/ms7210/ms7210.c
+@@ -24,6 +24,7 @@
+ #include <linux/gpio.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/timekeeping.h>	/* ktime_get_boottime：把 swing 对齐到原厂 uptime 15.720s */
++#include <linux/jiffies.h>	/* jiffies/HZ：watch 打印相对开机秒数 */
+ #include <linux/io.h>			/* ioremap/readl：读 VOP 窗口寄存器 */
+ #include <linux/string.h>
+ #include <asm/cacheflush.h>		/* __cpuc_flush_dcache_area：把画好的帧清到 DRAM */
+@@ -263,6 +264,9 @@ struct ms7210 {
+ 	struct delayed_work swing_work;	/* 输出稳住 15.7s 后抬 TMDS 幅度（原厂 15.720s） */
+ 	struct delayed_work paint_work;	/* 点亮后 5s 画一次开机画面 */
+ 	struct delayed_work health_work;	/* 点亮后 20s 显示自检：读数异常才自愈 */
++	struct delayed_work watch_work;		/* 点亮后 60s 内每秒采一次 TX 状态，只打印变化 */
++	int watch_left;				/* 还剩几次采样 */
++	int watch_last[4];			/* 上次的 CTS/0x1000/0x1281/0x0502，-1 = 还没采过 */
+ };
+ 
+ static const struct regmap_config ms7210_regmap_config = {
+@@ -922,16 +926,53 @@ static int ms7210_wait_cts_stable(struct ms7210 *ms, unsigned int step_ms,
+ 				  unsigned int max_ms)
+ {
+ 	unsigned int waited = 0;
++	int prev = 0;
+ 
++	/*
++	 * 必须连续两次采到 stable 才算稳（两次之间至少隔一个 step_ms）。
++	 *
++	 * 依据是 5 次冷启动的实测分布：
++	 *   "0ms 就报 stable" 的 2 次全部出问题  —— 一次第二遍 program 后
++	 *   直接 not-stable、靠 20s 自检才把屏救回来；一次 CTS 报文说稳，
++	 *   屏却在闪、进 login 后每 5s 黑一次；
++	 *   "50ms 才报 stable" 的 3 次全部正常。
++	 * 0ms 命中说明这一位是上一遍 program 留下的残值，DVIN/PLL 还没稳，
++	 * 此时立刻再拉一遍 program，会把 PHY 留在边缘状态。
++	 */
+ 	while (waited <= max_ms) {
+-		if (ms7210_hdmi_tx_shell_timing_stable(ms))
++		int now = !!ms7210_hdmi_tx_shell_timing_stable(ms);
++
++		if (now && prev)
+ 			return (int)waited;
++		prev = now;
+ 		msleep(step_ms);
+ 		waited += step_ms;
+ 	}
+ 	return -1;
+ }
+ 
++/*
++ * 隔 gap_ms 采 count 次，超过半数读到 stable 才认为真的稳。
++ *
++ * 为什么在"连续两次"之外还要这一层：第二遍 program 会重写 0x1281 的相位和
++ * PHY 的 4 个补丁寄存器，时钟可能就在这一下被踢到边界上——"连续两次"仍然
++ * 可能两次都恰好命中边界。隔 50ms 连采 3 次，边界状态会被判成不稳，
++ * 交给外层重试，而不是当场收工。
++ */
++static int ms7210_cts_settle(struct ms7210 *ms, unsigned int count,
++			     unsigned int gap_ms)
++{
++	unsigned int i, good = 0;
++
++	for (i = 0; i < count; i++) {
++		if (ms7210_hdmi_tx_shell_timing_stable(ms))
++			good++;
++		if (i + 1 < count)
++			msleep(gap_ms);
++	}
++	return good * 2 > count;
++}
++
+ static void ms7210_hdmi_tx_hdcp_enable(struct ms7210 *ms, bool enable)
+ {
+ 	if (enable) {
+@@ -1665,6 +1706,7 @@ static void ms7210_bringup_work(struct work_struct *work)
+ 					 struct ms7210, bringup_work);
+ 	struct device *dev = &ms->i2c->dev;
+ 	int stable_ms;
++	int attempt, locked = 0;
+ 
+ 	dev_info(dev, "ms7210: display pipeline up (power_on -> board pins -> program)\n");
+ 	ms7210_power_on(ms);
+@@ -1672,28 +1714,50 @@ static void ms7210_bringup_work(struct work_struct *work)
+ 	ms7210_program(ms);
+ 
+ 	/*
+-	 * 判稳：CTS stable 的上升沿才做第二遍 program（原厂轮询线程的语义）。
+-	 * 2s 内没等到上升沿，就把 PHY 断电重来一次再等 2s；仍然没有，
+-	 * 最后无条件再拉一遍 program —— 屏亮不亮取决于输入时钟，
+-	 * 但至少不会像早期那样"没人再动它、屏永远黑"。
++	 * 最多 4 轮：等上升沿 → 二遍 program → 连采 3 次判稳。
++	 * 一轮判稳就收工；判不稳就当场断 PHY 重来，进入下一轮。
++	 * 四轮都不稳才按现状 program 一次并打印，不再空等。
+ 	 */
+-	stable_ms = ms7210_wait_cts_stable(ms, 50, 2000);
+-	if (stable_ms < 0) {
+-		dev_warn(dev, "ms7210: TX CTS not stable in 2000ms, power-cycle PHY, reprogram\n");
++	for (attempt = 1; attempt <= 4; attempt++) {
++		locked = 0;
++		stable_ms = ms7210_wait_cts_stable(ms, 50, 2000);
++		if (stable_ms < 0) {
++			dev_warn(dev, "ms7210: attempt %d: TX CTS not stable in 2000ms, power-cycle PHY\n",
++				 attempt);
++			ms7210_hdmi_tx_phy_power_enable(ms, false);
++			msleep(30);
++			ms7210_program(ms);
++			stable_ms = ms7210_wait_cts_stable(ms, 50, 1500);
++			if (stable_ms < 0)
++				continue;
++		}
++
++		dev_info(dev, "ms7210: attempt %d: TX CTS stable after %dms, program once more\n",
++			 attempt, stable_ms);
++		ms7210_program(ms);
++
++		locked = ms7210_cts_settle(ms, 3, 50);
++		if (locked) {
++			dev_info(dev, "ms7210: attempt %d: TX CTS after second program=stable\n",
++				 attempt);
++			break;
++		}
++
++		/*
++		 * 第二遍 program 之后 CTS 掉了。
++		 * 原路径要等 20s 自检才发现，实测那 20s 里 HDMI 一直是黑的
++		 * （第 2 次冷启动：9.476 报 not-stable，29.697 才重拉，屏才亮）。
++		 * 这里当场断 PHY 再来一次，最多多花约 1s，然后交给下一轮再判。
++		 */
++		dev_err(dev, "ms7210: attempt %d: TX CTS lost after second program, power-cycle PHY\n",
++			 attempt);
+ 		ms7210_hdmi_tx_phy_power_enable(ms, false);
+ 		msleep(30);
+ 		ms7210_program(ms);
+-		stable_ms = ms7210_wait_cts_stable(ms, 50, 2000);
+ 	}
+-	if (stable_ms >= 0) {
+-		dev_info(dev, "ms7210: TX CTS stable after %dms, program once more\n",
+-			 stable_ms);
+-		ms7210_program(ms);
+-		msleep(50);
+-		dev_info(dev, "ms7210: TX CTS after second program=%s\n",
+-			 ms7210_hdmi_tx_shell_timing_stable(ms) ? "stable" : "not-stable");
+-	} else {
+-		dev_err(dev, "ms7210: TX CTS never stable, program as-is and give up waiting\n");
++
++	if (!locked) {
++		dev_err(dev, "ms7210: TX CTS still not stable after 4 attempts, program as-is\n");
+ 		ms7210_program(ms);
+ 	}
+ 
+@@ -1707,7 +1771,14 @@ static void ms7210_bringup_work(struct work_struct *work)
+ #else
+ 	schedule_delayed_work(&ms->paint_work, msecs_to_jiffies(5000));
+ #endif
+-	schedule_delayed_work(&ms->health_work, msecs_to_jiffies(20000));
++	/*
++	 * 自检从 20s 提前到 3s：20s 那一版在"二遍 program 判不稳"的冷启动里，
++	 * 屏要黑到 29s 才被拉回来（实测）。3s 时判一次，遇上不稳立刻重来，
++	 * 用户看到的是"黑一两秒"，不是"黑二十秒"。
++	 * 只在读数异常时写寄存器，正常时不写，所以不会引入周期性的黑屏。
++	 */
++	schedule_delayed_work(&ms->health_work, msecs_to_jiffies(3000));
++	schedule_delayed_work(&ms->watch_work, msecs_to_jiffies(1000));
+ }
+ 
+ /* VOP0 寄存器（TRM 22.5：窗口起点、行跨度、窗口尺寸、输出格式） */
+@@ -1967,15 +2038,58 @@ static void ms7210_health_work(struct work_struct *work)
+ 	ms7210_fb_paint_all(ms);
+ }
+ 
++/*
++ * 点亮后 60s 的状态监视。
++ *
++ * 为什么需要：第 3 次冷启动的现场是"跑码时闪得厉害、进 login 后每 5s 黑一次"，
++ * 而 TTL 上一条 ms7210 的日志都没有 —— 驱动根本不知道屏在闪。
++ * 这一段每秒读一次 TX 的 CTS / 0x1000 / 0x1281 / 0x0502(STATUS)，
++ * 值一变就打印一行；另在第 0/15/30/60 次打心跳，证明监视确实在跑。
++ *
++ * 电平刻意用 dev_err（KERN_ERR）：systemd 接管后 dev_info 不一定还上串口，
++ * 上一份日志里 20s 自检那几行 dev_info 整段没出现，只剩 dev_err 的那 4 行。
++ */
++static void ms7210_watch_work(struct work_struct *work)
++{
++	struct ms7210 *ms = container_of(to_delayed_work(work),
++					 struct ms7210, watch_work);
++	struct device *dev = &ms->i2c->dev;
++	unsigned int cts = 0, r1000 = 0, r1281 = 0, status = 0;
++	int cur[4];
++	int i, changed = 0, beat;
+ 
++	ms7210_tx_chan_read(ms, ms->hdmi_tx_chan,
++			    MS7210_HDMI_TX_SHELL_CTS_STABLE_REG, &cts);
++	ms7210_read(ms, 0x1000, &r1000);
++	ms7210_read(ms, 0x1281, &r1281);
++	ms7210_read(ms, 0x0502, &status);
+ 
++	cur[0] = (cts & 0x10) ? 1 : 0;
++	cur[1] = (int)r1000;
++	cur[2] = (int)r1281;
++	cur[3] = (int)status;
+ 
++	for (i = 0; i < 4; i++) {
++		if (cur[i] != ms->watch_last[i])
++			changed = 1;
++	}
++	beat = (ms->watch_left == 60 || ms->watch_left == 45 ||
++		ms->watch_left == 30 || ms->watch_left == 0);
++
++	if (changed || beat) {
++		dev_err(dev, "ms7210: watch t=%us cts=%d 1000=%02x 1281=%02x STATUS=%02x%s\n",
++			(unsigned int)(jiffies / HZ),
++			cur[0], cur[1] & 0xff, cur[2] & 0xff, cur[3] & 0xff,
++			beat ? " (heartbeat)" : " (changed)");
++		for (i = 0; i < 4; i++)
++			ms->watch_last[i] = cur[i];
++	}
+ 
+-
+-
+-
+-
+-
++	if (ms->watch_left > 0) {
++		ms->watch_left--;
++		schedule_delayed_work(&ms->watch_work, msecs_to_jiffies(1000));
++	}
++}
+ 
+ static int ms7210_probe(struct i2c_client *i2c)
+ {
+@@ -2073,6 +2187,12 @@ static int ms7210_probe(struct i2c_client *i2c)
+ 	INIT_DELAYED_WORK(&ms->swing_work, ms7210_swing_work);
+ 	INIT_DELAYED_WORK(&ms->paint_work, ms7210_paint_work);
+ 	INIT_DELAYED_WORK(&ms->health_work, ms7210_health_work);
++	INIT_DELAYED_WORK(&ms->watch_work, ms7210_watch_work);
++	ms->watch_left = 60;
++	ms->watch_last[0] = -1;
++	ms->watch_last[1] = -1;
++	ms->watch_last[2] = -1;
++	ms->watch_last[3] = -1;
+ 
+ 	schedule_delayed_work(&ms->bringup_work, msecs_to_jiffies(disp_delay_ms));
+ 	dev_info(dev, "ms7210: chip found (24bit RGB / HSVSDE / SDR), bring-up in %u ms\n",
+@@ -2088,6 +2208,7 @@ static void ms7210_remove(struct i2c_client *i2c)
+ 	cancel_delayed_work_sync(&ms->swing_work);
+ 	cancel_delayed_work_sync(&ms->paint_work);
+ 	cancel_delayed_work_sync(&ms->health_work);
++	cancel_delayed_work_sync(&ms->watch_work);
+ 	ms7210_power_off(ms, true);
+ }
+ 

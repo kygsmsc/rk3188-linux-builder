@@ -1,2 +1,136 @@
-# rk3188-linux-builder
-深信服aDesk-STD-200H-s瘦客户机自编译linux系统固件
+# kygs-RK3188_V 4.0.0
+
+给 **aDesk-STD-200H-s**（RK3188 瘦终端，板号 WI3310A_V20）移植的**主线 Linux** 系统。
+在 GitHub Actions 上在线编译，产出可直接刷进机器的 `boot.img` / `rootfs.img`。
+
+- 内核：Linux 6.12.117 主线 + 板级补丁
+- 系统：Ubuntu 22.04.5 或 Debian 12，armhf
+- 硬件：4×Cortex-A9 / 1GB DDR3 / 4GB eMMC / RTL8201F 网口 / MS7210 HDMI /
+  ES8316 音频 / Mali-400 / Hantro 硬解 / AT8563S RTC / 无 WiFi
+
+怎么把它从零做出来、每个参数为什么是这个值、踩过哪些坑 —— 全在
+**[移植技术手册.md](移植技术手册.md)**。本页只讲"怎么用"。
+
+---
+
+## 1. 出包（约 20~40 分钟）
+
+1. 把这个目录推到自己的 GitHub 仓库（`.github/workflows/build.yml` 必须一起推）。
+2. 仓库页面 → **Actions** → 左侧 **kygs-RK3188** → 右侧 **Run workflow**。
+3. 只改需要改的，其余保持默认（默认值就是本机验证过的配置）：
+
+   | 选项 | 默认 | 说明 |
+   |---|---|---|
+   | 要出哪个系统 | both | Ubuntu 和 Debian 各出一个包 |
+   | Ubuntu 版本 | 22.04.5 | 也可以 24.04.5 |
+   | Debian 大版本 | 12 | 12=bookworm，13=trixie |
+   | Debian 镜像日期 | 空 | 空=取最新；填 `20261217_05:34` 可固定 |
+   | 内核版本 | 6.12.117 | kernel.org 正式版号 |
+   | root 密码 | root123 | 4~32 位，不能含冒号/空格 |
+   | 网口 MAC | 02:ad:3e:31:88:01 | 写进设备树；不是本地管理地址会给警告 |
+   | 系统盘大小 | 1G | 装太满构建会报错并提示调大 |
+   | Ubuntu 软件源 | 华为云 ports | armhf 必须用 ports 类源 |
+   | Ubuntu 备用源 | ports.ubuntu.com | 主源连不上自动换 |
+   | Debian 软件源 | 阿里云 | debian-security 自动派生 |
+   | GPU 图形加速 | 勾 | 关掉 = lima 驱动与设备树节点一起关 |
+   | 视频硬解 | 勾 | 关掉 = 没有 `/dev/video*` |
+   | CPU 自动调频 | **不勾** | 不勾 = 固定频率最稳；勾上才谈"最高频率/运行策略" |
+   | CPU 最高频率 | full | 只在勾了自动调频时生效 |
+   | CPU 运行策略 | performance | 只在勾了自动调频时生效 |
+   | HDMI 兼容补丁 | 勾 | 老显示器/长线更稳，非排查问题不要关 |
+
+4. 跑完在 **Releases** 页拿包：`kygs-RK3188_V4.0.0-<系统>-<档位>-<策略>.zip`。
+   包里是 `boot.img`、`boot-720p.img`、`rootfs.img`、`dtb-*.dtb`、
+   `parameter.txt`、`构建说明.txt`、`README.md`、`移植技术手册.md`。
+
+---
+
+## 2. 刷机
+
+三种方式任选，细节见手册第 9 章。**刷 rootfs 会覆盖 `/root`，先备份。**
+
+```
+方式 A  RKDevTool（Windows，最省事）
+        分区表 parameter.txt → boot 分区写 boot.img → rootfs 分区写 rootfs.img
+
+方式 B  rkdeveloptool（Linux / macOS，命令行）
+        rkdeveloptool db <loader> → wl 0x2000 boot.img → wl 0x18000 rootfs.img
+
+方式 C  已在跑本系统的机器上热更新
+        dd if=rootfs.img of=/dev/mmcblk1p1 bs=4M
+```
+
+`boot.img` 是 1080p60，`boot-720p.img` 是 720p60（原厂原生档）。两档共用同一份
+`rootfs.img`，只换 boot 文件即可。
+
+---
+
+## 3. 验收
+
+刷完开机，把 `tools/syscheck.sh` 拷到板上跑：
+
+```sh
+scp tools/syscheck.sh root@<板子IP>:/root/
+ssh root@<板子IP> 'sh /root/syscheck.sh --save'
+```
+
+输出全是 ASCII（控制台字体没有中文字形，写中文会变方块），逐项标
+`[PASS]` / `[FAIL]` / `[WARN]` / `[info]`，有 FAIL 时退出码 1。
+结果会存到 `/root/syscheck-<时间>.txt`。
+
+判读方法见手册第 10 章。**全新的 4.0.0 系统应当 0 FAIL。**
+
+---
+
+## 4. 目录
+
+```
+.
+├── README.md                 本页：怎么用
+├── VERSION                   版本号规则、包含内容、已知问题、变更记录
+├── 移植技术手册.md            从零复现的完整技术手册
+├── build_rootfs.sh           rootfs.img 一条龙（单文件，含 chroot 内配置）
+├── .github/workflows/build.yml   在线编译（内核 + dtb + boot.img + rootfs.img）
+├── flash/
+│   └── parameter.txt         分区表与内核命令行（loader 用）
+├── kernel/
+│   ├── configs/3188_defconfig   内核配置（唯一真源）
+│   ├── dts/rk3188-adesk-std-200h-s.dts   板级设备树
+│   └── patches/000{1..4}-*.patch         板级驱动补丁
+└── tools/
+    └── syscheck.sh           实机硬件验收脚本
+```
+
+---
+
+## 5. 常见问题
+
+**Q：屏幕上什么都没有，但串口有日志？**
+`console=tty0` 在 cmdline 里，fbcon 也没有延迟接管。若屏黑但串口正常，
+先看 `dmesg | grep -i ms7210`，再确认刷的是 1080p 还是 720p 的 boot。
+
+**Q：开机时间停在 2013 年或某个 10 月？**
+`cat /sys/class/rtc/rtc0/name` 必须是 `rtc-hym8563`。若显示 `rk808-rtc`，
+说明跑的不是 4.0.0（内核里 `CONFIG_RTC_DRV_RK808` 没关掉）。见手册 7.3。
+
+**Q：U 盘插上没反应 / 只读？**
+`dmesg | grep rk3188-usb`。NTFS 卷带 dirty 标志（Windows 没安全弹出）时
+默认只读，回 Windows 安全弹出或跑 `chkdsk`；确认要冒险写入才
+`touch /etc/rk3188-usb-force-rw` 后重插。
+
+**Q：网口灯亮但没 IP？**
+等 20 秒。原厂要 19.7 秒才 link up，本系统实测 13.3 秒。60 秒后仍无载波，
+`eth0-recover` 会自动复位一次链路，`journalctl -t rk3188-net` 可查。
+
+**Q：能跑 Docker 吗？**
+能装能跑，但 1GB 内存下不建议。另外：任何依赖 HTTPS 证书校验的服务，都要先
+确认系统时间是准的（`date` 与 `hwclock -r -f /dev/rtc0` 对得上），否则会报
+`certificate expired` 或 `not yet valid`，跟系统本身没关系。
+
+---
+
+## 6. 改代码前先读这一条
+
+`build.yml` 里有四处"硬断言"，分别盯着 cmdline、设备树形态、内核配置、
+设备树编译产物。它们不是摆设：**任何一处不满足直接判构建失败**，
+不会产出"看起来成功、刷上去起不来"的包。想绕过请先读懂它在防什么。

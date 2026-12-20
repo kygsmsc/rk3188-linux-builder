@@ -1,0 +1,35 @@
+v19 显示：ms7210 心跳打印降级为 dev_dbg
+
+--- a/drivers/video/ms7210/ms7210.c	2026-12-19 12:50:02.295169281 +0800
++++ b/drivers/video/ms7210/ms7210.c	2026-12-19 12:50:08.876062022 +0800
+@@ -2076,13 +2076,25 @@
+ 	beat = (ms->watch_left == 60 || ms->watch_left == 45 ||
+ 		ms->watch_left == 30 || ms->watch_left == 0);
+ 
+-	if (changed || beat) {
+-		dev_err(dev, "ms7210: watch t=%us cts=%d 1000=%02x 1281=%02x STATUS=%02x%s\n",
+-			(unsigned int)(jiffies / HZ),
+-			cur[0], cur[1] & 0xff, cur[2] & 0xff, cur[3] & 0xff,
+-			beat ? " (heartbeat)" : " (changed)");
++	if (changed) {
++		/* 状态真的变了才算"事件"，用 dev_info：
++		 * cmdline 的 loglevel=4 下不会打到串口/控制台，
++		 * 但 dmesg 里留得下来，事后还能查。 */
++		dev_info(dev, "ms7210: watch t=%us cts=%d 1000=%02x 1281=%02x STATUS=%02x (changed)\n",
++			 (unsigned int)(jiffies / HZ),
++			 cur[0], cur[1] & 0xff, cur[2] & 0xff, cur[3] & 0xff);
+ 		for (i = 0; i < 4; i++)
+ 			ms->watch_last[i] = cur[i];
++	} else if (beat) {
++		/* 心跳只说明"芯片还活着"，没有任何信息量。
++		 * 原来用 dev_err（KERN_ERR=3），loglevel 压到 4 都盖不住，
++		 * 所以 login 之后还在刷屏。这里降成 dev_dbg：
++		 * 没开 DYNAMIC_DEBUG 时编译期就被去掉，零开销；
++		 * 需要时 echo 'file ms7210.c +p' > /sys/kernel/debug/dynamic_debug/control
++		 * 再打开。 */
++		dev_dbg(dev, "ms7210: watch t=%us cts=%d 1000=%02x 1281=%02x STATUS=%02x (heartbeat)\n",
++			(unsigned int)(jiffies / HZ),
++			cur[0], cur[1] & 0xff, cur[2] & 0xff, cur[3] & 0xff);
+ 	}
+ 
+ 	if (ms->watch_left > 0) {

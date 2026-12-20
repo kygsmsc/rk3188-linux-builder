@@ -1,0 +1,3653 @@
+--- a/drivers/net/phy/realtek.c
++++ b/drivers/net/phy/realtek.c
+@@ -1226,6 +1226,366 @@
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * RTL8201FN: RMII clock direction and rx sampling phase, driven by DT.
++ *
++ * RMSR = Page 7 Register 0x10, power-on default 0x0FFA (bit12=0: the PHY
++ * drives the 50MHz REF_CLK itself). On this board the MAC keeps its own
++ * sclk_macref and ext_rmii is left unconnected, so two 50MHz sources fight
++ * over one pin and the PHY samples TXD on moving edges: 50% loss on 62B
++ * frames, 85% on 1518B. bit12=1 makes the PHY consume the MAC clock (one
++ * source, no drift) and rx_offset 4 instead of the default 15 puts the
++ * sample point in the measured stable window, which gives 0x1F4A.
++ *
++ * The one thing that must not happen is a BMCR soft reset once the MAC is
++ * already driving REF_CLK. The reset drops the PHY back into the strap
++ * default (bit12=0) for the duration of the reset, i.e. both ends drive the
++ * shared clock pin; the PHY's RMII receiver then latches that state and a
++ * later write to page 7 changes the register (it reads back 0x1f4a) but not
++ * the receiver - no link, no LEDs, forever. The field log is exactly that: five
++ * successful 0x1f4a writes, autoneg advertised and restarted, carrier 0.
++ * The image that worked never issued a reset: it wrote once from probe and
++ * nothing else.
++ *
++ * But page 7 does not survive an ifdown: on this board a down/up re-straps
++ * the PHY and RMSR reads back 0x0ffa (link still comes up, with the wrong
++ * sampling point). So the default is mode 1 - write from probe, and write
++ * again from .config_aneg only when the readback shows the value was lost.
++ * Never reset: a BMCR soft reset is what broke the link in the first place.
++ *   0: probe write only, then read-only tracing
++ *   1: probe write + re-apply from .config_aneg when the value is wrong (default)
++ *   2: 1 + unconditional refresh every 5s for the first 120s down
++ *   3: probe write + BMCR reset before the .config_aneg write (the shape
++ *      that failed on this board; kept as the counter-example)
++ *
++ * Page access is done by hand with __phy_write()/__phy_read(), the same
++ * sequence the userspace mdio_scan tool used (page 7 -> write 0x10 -> page
++ * 0), and the page is always put back to 0. phy_write_paged() would take the
++ * MDIO bus lock, and every entry point into .config_aneg/.read_status
++ * already holds phydev->lock.
++ *
++ * Opt-in per board; other RTL8201F designs keep their strap defaults:
++ *   phy0: ethernet-phy@0 {
++ *           compatible = "ethernet-phy-ieee802.3-c22";
++ *           reg = <0>;
++ *           realtek,rmii-slave;
++ *           realtek,rmii-rx-offset = <4>;
++ *   };
++ */
++#define RTL8201F_PAGE_SEL	0x1f
++#define RTL8201F_RMSR_PAGE	0x07
++#define RTL8201F_RMSR_REG	0x10
++
++static int rmii_mode = 1;	/* 1 = probe + 按需补写，不复位 */
++
++/* Escape hatch for the bench: when non-zero this value is used instead of
++ * the DT properties, so a board whose DTB lost realtek,rmii-slave can be
++ * proven (and fixed on the spot) with
++ *   echo 0x1F4A > /sys/module/realtek/parameters/rmii_val
++ * without reflashing. 0 means "read the DT".
++ */
++static int rmii_val;
++
++static unsigned int rmii_down;
++static unsigned int rmii_fixes;
++static unsigned int rmii_aneg_writes;
++static unsigned int rmii_refresh;
++static bool rmii_link_logged;
++static bool rmii_drift_logged;
++
++static void rmii_reset_state(void)
++{
++	rmii_down = 0;
++	rmii_fixes = 0;
++	rmii_aneg_writes = 0;
++	rmii_refresh = 0;
++	rmii_link_logged = false;
++	rmii_drift_logged = false;
++}
++
++static int rmii_mode_set(const char *val, const struct kernel_param *kp)
++{
++	int ret;
++
++	ret = kstrtoint(val, 0, &rmii_mode);
++	if (ret)
++		return ret;
++
++	if (rmii_mode < 0 || rmii_mode > 3)
++		rmii_mode = 0;
++
++	rmii_reset_state();
++
++	return 0;
++}
++
++static const struct kernel_param_ops rmii_mode_ops = {
++	.set = rmii_mode_set,
++	.get = param_get_int,
++};
++module_param_cb(rmii_mode, &rmii_mode_ops, &rmii_mode, 0644);
++MODULE_PARM_DESC(rmii_mode,
++		 "RTL8201F RMSR: 0=probe write only (default), 1=+aneg re-apply, 2=+5s refresh while down, 3=+BMCR reset (known bad)");
++
++module_param(rmii_val, int, 0644);
++MODULE_PARM_DESC(rmii_val,
++		 "RTL8201F: force this RMSR value, ignoring DT (0 = use DT, 0x1F4A = slave/offset4)");
++
++/* Fill *val when this board opts in through DT (or rmii_val); -ENOENT
++ * otherwise.
++ */
++static int rtl8201f_rmii_wanted(struct phy_device *phydev, u16 *val)
++{
++	struct device *dev = &phydev->mdio.dev;
++	u32 rx_off = 4;
++
++	if (rmii_val) {
++		*val = (u16)rmii_val;
++		return 0;
++	}
++
++	if (!dev->of_node ||
++	    !of_property_read_bool(dev->of_node, "realtek,rmii-slave"))
++		return -ENOENT;
++
++	of_property_read_u32(dev->of_node, "realtek,rmii-rx-offset", &rx_off);
++	rx_off &= 0xf;
++
++	*val = 0x1000 |		/* bit12: REF_CLK is an input (slave) */
++	       0x0f00 |		/* bits11:8: tx_offset, keep the default 15 */
++	       (rx_off << 4) |	/* bits7:4: rx_offset, 4 on this board */
++	       0x0008 |		/* bit3: RMII mode */
++	       0x0002;		/* bit1: RMII data with SSD error */
++	return 0;
++}
++
++/*
++ * Paged access without phy_write_paged(): page 7 -> register -> back to the
++ * default page. Leaving the PHY on page 7 would make the following
++ * genphy_config_aneg() write BMCR/ADVERTISE into page 7, which is worse than
++ * doing nothing, so the page restore is unconditional.
++ */
++static int rtl8201f_rmii_page_read(struct phy_device *phydev, u8 page, u8 reg)
++{
++	int ret;
++
++	ret = __phy_write(phydev, RTL8201F_PAGE_SEL, page);
++	if (ret)
++		return ret;
++
++	ret = __phy_read(phydev, reg);
++	__phy_write(phydev, RTL8201F_PAGE_SEL, 0);
++
++	return ret;
++}
++
++static int rtl8201f_rmii_page_write(struct phy_device *phydev, u8 page, u8 reg,
++				    u16 val)
++{
++	int ret;
++
++	ret = __phy_write(phydev, RTL8201F_PAGE_SEL, page);
++	if (ret)
++		return ret;
++
++	ret = __phy_write(phydev, reg, val);
++	__phy_write(phydev, RTL8201F_PAGE_SEL, 0);
++
++	return ret;
++}
++
++/* Write the value and read it back, so a page-select mistake shows up in
++ * dmesg instead of as a dead port on the bench.
++ */
++static void rtl8201f_rmii_apply(struct phy_device *phydev, u16 val,
++				const char *why, bool quiet)
++{
++	struct device *dev = &phydev->mdio.dev;
++	int before, after, page;
++
++	before = rtl8201f_rmii_page_read(phydev, RTL8201F_RMSR_PAGE,
++					 RTL8201F_RMSR_REG);
++	if (before < 0) {
++		dev_err(dev, "RTL8201F RMSR read failed: %d (%s)\n", before, why);
++		return;
++	}
++
++	if (rtl8201f_rmii_page_write(phydev, RTL8201F_RMSR_PAGE,
++				     RTL8201F_RMSR_REG, val) < 0) {
++		dev_err(dev, "RTL8201F RMSR write failed (%s)\n", why);
++		return;
++	}
++
++	after = rtl8201f_rmii_page_read(phydev, RTL8201F_RMSR_PAGE,
++					RTL8201F_RMSR_REG);
++	page = __phy_read(phydev, RTL8201F_PAGE_SEL);
++
++	if (after < 0)
++		dev_warn(dev, "RTL8201F RMSR readback failed: %d (%s)\n",
++			 after, why);
++	else if ((after & 0x1fff) != (val & 0x1fff))
++		dev_warn(dev,
++			 "RTL8201F RMSR 0x%04x -> wrote 0x%04x, readback 0x%04x (%s)\n",
++			 before, val, after, why);
++	else if (!quiet)
++		dev_info(dev, "RTL8201F RMSR 0x%04x -> 0x%04x (page %d, %s)\n",
++			 before, after, page, why);
++}
++
++/*
++ * BMCR soft reset through the unlocked primitives. Only rmii_mode=3 uses it,
++ * and that mode is expected to leave the port dead on this board: see the
++ * comment block at the top.
++ */
++static void rtl8201f_rmii_reset(struct phy_device *phydev)
++{
++	int i;
++
++	__phy_write(phydev, MII_BMCR, BMCR_RESET);
++	for (i = 0; i < 100; i++) {
++		if (!(__phy_read(phydev, MII_BMCR) & BMCR_RESET))
++			break;
++		msleep(20);
++	}
++	__phy_write(phydev, MII_BMCR, BMCR_ANENABLE | BMCR_ANRESTART);
++}
++
++static int rtl8201f_rmii_config_init(struct phy_device *phydev)
++{
++	struct device *dev = &phydev->mdio.dev;
++	u16 val;
++
++	rmii_reset_state();
++
++	/* Say it out loud when the board did not opt in: a silently skipped
++	 * write looks exactly like a write that did nothing.
++	 */
++	if (!dev->of_node) {
++		dev_info(dev, "RTL8201F rmii: no of_node, straps kept\n");
++		return 0;
++	}
++	if (rtl8201f_rmii_wanted(phydev, &val)) {
++		dev_info(dev, "RTL8201F rmii: no realtek,rmii-slave, straps kept\n");
++		return 0;
++	}
++
++	dev_info(dev, "RTL8201F rmii: iface %d, target 0x%04x, mode %d\n",
++		 (int)phydev->interface, val, rmii_mode);
++
++	/* Probe is the one moment that is known to work: the PHY has just been
++	 * reset by phy_init_hw() while the MAC was not driving REF_CLK yet, so
++	 * there is no window in which both ends output the clock. Write here
++	 * and, in the default mode, never touch the register again.
++	 */
++	rtl8201f_rmii_apply(phydev, val, "probe", false);
++
++	return 0;
++}
++
++static int rtl8201f_rmii_config_aneg(struct phy_device *phydev)
++{
++	int cur;
++	u16 val;
++
++	if (rmii_mode != 1 && rmii_mode != 2 && rmii_mode != 3)
++		return genphy_config_aneg(phydev);
++
++	if (rtl8201f_rmii_wanted(phydev, &val))
++		return genphy_config_aneg(phydev);
++
++	if (rmii_mode == 3) {
++		rtl8201f_rmii_reset(phydev);
++		rtl8201f_rmii_apply(phydev, val, "config_aneg after reset",
++				    rmii_aneg_writes++ >= 10);
++		return genphy_config_aneg(phydev);
++	}
++
++	cur = rtl8201f_rmii_page_read(phydev, RTL8201F_RMSR_PAGE,
++				      RTL8201F_RMSR_REG);
++	if (cur < 0 || (cur & 0x1fff) != (val & 0x1fff))
++		rtl8201f_rmii_apply(phydev, val, "config_aneg",
++				    rmii_aneg_writes++ >= 10);
++
++	return genphy_config_aneg(phydev);
++}
++
++static int rtl8201f_rmii_read_status(struct phy_device *phydev)
++{
++	struct device *dev = &phydev->mdio.dev;
++	int cur, bmsr, bmcr, ret;
++	u16 want;
++
++	ret = genphy_read_status(phydev);
++	if (ret < 0)
++		return ret;
++
++	if (rtl8201f_rmii_wanted(phydev, &want))
++		return 0;
++
++	if (phydev->link) {
++		if (!rmii_link_logged) {
++			rmii_link_logged = true;
++			cur = rtl8201f_rmii_page_read(phydev, RTL8201F_RMSR_PAGE,
++						      RTL8201F_RMSR_REG);
++			dev_info(dev,
++				 "RTL8201F link up: %d Mbps %s duplex, RMSR=0x%04x, %u write(s) after probe\n",
++				 phydev->speed,
++				 phydev->duplex == DUPLEX_FULL ? "full" : "half",
++				 cur < 0 ? 0 : cur, rmii_aneg_writes + rmii_refresh);
++		}
++		rmii_down = 0;
++		return 0;
++	}
++
++	rmii_link_logged = false;
++	rmii_down++;
++
++	cur = rtl8201f_rmii_page_read(phydev, RTL8201F_RMSR_PAGE,
++				      RTL8201F_RMSR_REG);
++
++	if (cur >= 0 && (cur & 0x1fff) != (want & 0x1fff)) {
++		rmii_fixes++;
++		if (rmii_mode == 0) {
++			/* Default mode observes only: the register drifting is
++			 * information for the next round, not something to fight
++			 * with a write while ANEG is running.
++			 */
++			if (!rmii_drift_logged) {
++				rmii_drift_logged = true;
++				dev_info(dev,
++					 "RTL8201F RMSR drifted to 0x%04x (want 0x%04x, t=%us), mode 0 leaves it alone\n",
++					 cur, want, rmii_down);
++			}
++		} else {
++			rtl8201f_rmii_apply(phydev, want, "drift", false);
++		}
++	}
++
++	/* Mode 2: unconditional refresh early on, for a PHY that latched its
++	 * receiver and only a fresh write can bring back.
++	 */
++	if (rmii_mode == 2 && rmii_down <= 120 && (rmii_down % 5) == 0) {
++		rtl8201f_rmii_apply(phydev, want, "refresh",
++				    rmii_refresh++ >= 5);
++	}
++
++	/* A short, bounded trace while the port is still coming up: BMCR and
++	 * BMSR say whether autoneg is even running, RMSR says whether the
++	 * value survived. Six lines in the first minute, then silence.
++	 */
++	if (rmii_down <= 60 && (rmii_down % 10) == 0) {
++		bmcr = __phy_read(phydev, MII_BMCR);
++		bmsr = __phy_read(phydev, MII_BMSR);
++		dev_info(dev,
++			 "RTL8201F t=%us no link: BMCR=0x%04x BMSR=0x%04x RMSR=0x%04x\n",
++			 rmii_down,
++			 bmcr < 0 ? 0 : bmcr, bmsr < 0 ? 0 : bmsr,
++			 cur < 0 ? 0 : cur);
++	}
++
++	return 0;
++}
++
+ static struct phy_driver realtek_drvs[] = {
+ 	{
+ 		PHY_ID_MATCH_EXACT(0x00008201),
+@@ -1235,6 +1595,9 @@
+ 	}, {
+ 		PHY_ID_MATCH_EXACT(0x001cc816),
+ 		.name		= "RTL8201F Fast Ethernet",
++		.config_init	= rtl8201f_rmii_config_init,
++		.config_aneg	= rtl8201f_rmii_config_aneg,
++		.read_status	= rtl8201f_rmii_read_status,
+ 		.config_intr	= &rtl8201_config_intr,
+ 		.handle_interrupt = rtl8201_handle_interrupt,
+ 		.suspend	= genphy_suspend,
+-- 
+2.43.0
+--- /dev/null
++++ b/Documentation/devicetree/bindings/net/realtek,rtl8201f-rmii.yaml
+@@ -0,0 +1,41 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/net/realtek,rtl8201f-rmii.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Realtek RTL8201F RMII mode overrides
++
++maintainers:
++  - RK3188 box port <rk3188@localhost>
++
++description: |
++  The RTL8201F/FN is strapped at reset.  On boards where the strap does not
++  match the wiring (for example the MAC drives REF_CLK but the PHY strap says
++  "PHY drives REF_CLK"), the RMII receive path can be corrected at run time
++  through the RMII Special Register (RMSR, page 7 register 0x10).
++
++  These properties are optional; without them the strap defaults are kept.
++
++properties:
++  realtek,rmii-slave:
++    type: boolean
++    description:
++      The PHY takes the 50MHz REF_CLK from the MAC instead of generating it
++      (RMSR bit 12).  Use when the MAC supplies the clock on the RMII
++      REF_CLK pin.
++
++  realtek,rmii-rx-offset:
++    type: u32
++    minimum: 0
++    maximum: 15
++    description:
++      RMII receive sampling point (RMSR bits 7:4).  The strap default is 15,
++      which samples on the data transition when the two clocks are not
++      synchronous.  Values 2..6 have been measured stable on RK3188.
++
++required:
++  - reg
++
++additionalProperties: true
++...
+-- 
+2.43.0
+--- a/drivers/net/ethernet/arc/emac_main.c
++++ b/drivers/net/ethernet/arc/emac_main.c
+@@ -57,7 +57,14 @@ static void arc_emac_adjust_link(struct net_device *ndev)
+ 	if (priv->speed != phy_dev->speed) {
+ 		priv->speed = phy_dev->speed;
+ 		state_changed = 1;
+-		if (priv->set_mac_speed)
++		/*
++		 * phylib reports SPEED_UNKNOWN (-1) once the link is gone, and
++		 * this path declares speed as unsigned int, so the GRF would be
++		 * programmed with garbage and userspace logs
++		 * "speed 4294967295 not supported".  Only tell the MAC about a
++		 * speed that is valid for a link that is up.
++		 */
++		if (phy_dev->link && priv->set_mac_speed)
+ 			priv->set_mac_speed(priv, priv->speed);
+ 	}
+ 
+-- 
+2.43.0
+--- a/drivers/mfd/rk8xx-core.c
++++ b/drivers/mfd/rk8xx-core.c
+@@ -28,6 +28,16 @@
+ 	DEFINE_RES_IRQ(RK808_IRQ_RTC_ALARM),
+ };
+ 
++/*
++ * RK808 exposes a single latched PWRON status bit (RK808_IRQ_PWRON) and a
++ * separate long-press bit; no rise/fall pair like RK805/RK816.  The panel
++ * key of this box reaches the SoC only through PWRON, so the cell carries
++ * one IRQ and adesk-pwrkey synthesises the release edge itself.
++ */
++static const struct resource rk808_pwrkey_resources[] = {
++	DEFINE_RES_IRQ(RK808_IRQ_PWRON),
++};
++
+ static const struct resource rk816_rtc_resources[] = {
+ 	DEFINE_RES_IRQ(RK816_IRQ_RTC_ALARM),
+ };
+@@ -89,6 +99,11 @@
+ 		.num_resources = ARRAY_SIZE(rtc_resources),
+ 		.resources = rtc_resources,
+ 	},
++	{
++		.name = "adesk-pwrkey",
++		.num_resources = ARRAY_SIZE(rk808_pwrkey_resources),
++		.resources = rk808_pwrkey_resources,
++	},
+ };
+ 
+ static const struct mfd_cell rk816s[] = {
+@@ -618,8 +633,16 @@
+ 		bit = DEV_OFF;
+ 		break;
+ 	case RK808_ID:
+-		reg = RK808_DEVCTRL_REG,
+-		bit = DEV_OFF_RST;
++		reg = RK808_DEVCTRL_REG;
++		/*
++		 * DEV_OFF (bit0) drops every rail and leaves the PMIC state
++		 * machine intact, so PWRON can bring the board back.
++		 * DEV_OFF_RST (bit3) also works (verified on hardware: write
++		 * it, hold the key ~2s, the board boots), but it resets all
++		 * registers to OTP defaults on the way out - not something a
++		 * plain power off should do.
++		 */
++		bit = DEV_OFF;
+ 		break;
+ 	case RK809_ID:
+ 	case RK817_ID:
+@@ -664,6 +687,101 @@
+ 	return NOTIFY_DONE;
+ }
+ 
++/* ------------------------------------------------------------------
++ * aDesk cold-boot gate (DT opt-in: adesk,cold-boot-gate).
++ *
++ * The panel key of this box is a plain momentary button, not a latch:
++ * pressing it while the box is powered only pulses one GPIO line, so
++ * "was this boot started by a key press or by DC being plugged in?"
++ * cannot be answered from anything that is live at boot time.  Every
++ * candidate was measured and rejected:
++ *
++ *   - PMIC INT/status registers: INT_STS reads 0 on both kinds of boot,
++ *     INT masks keep PWRON masked, and DEVCTRL is reset by the PMIC on
++ *     power-up (write 0x30, DEV_OFF, press -> reads 0x00);
++ *   - GPIO bank registers: the only differences between a cold boot and
++ *     a key boot are bits that also toggled 30 times in a row while the
++ *     box was up, i.e. sampling phase noise, not state;
++ *   - every volatile PMIC register (BUCK4_SLP_VSEL, LDO8_SLP_VSEL,
++ *     DEVCTRL) is wiped by the PMIC when it wakes, even when the
++ *     power-off is issued straight from userspace over i2c, so no
++ *     rail/control register can hold a marker across a power cycle.
++ *
++ * What does survive is the RTC domain (0x00-0x14): it runs from VIN, so
++ * it keeps its contents through DEV_OFF, while pulling DC resets it.
++ * Verified on hardware with RK808_RTC_COMP_LSB_REG (0x13):
++ *
++ *   write 0x5a -> poweroff -> press      : 0x5a  (survives)
++ *   write 0x5a -> reboot                 : 0x5a  (survives)
++ *   write 0x5a -> hold key 10s, reset    : 0x5a  (survives)
++ *   write 0x5a -> unplug DC, plug back   : 0x00  (reset)
++ *
++ * So 0x13 doubles as the "system_on_flags" the vendor kernel reads from
++ * a GPIO this PCB does not route to the SoC:
++ *
++ *   marker == 0x5a -> this power-up followed a power-off or reset of our
++ *                     own (rails were already on): boot straight on.
++ *   marker != 0x5a -> DC was just applied.  Write the marker and then
++ *                     DEV_OFF: the box goes dark and waits for the key.
++ *                     Pressing it brings the rails back and the next
++ *                     boot finds the marker and runs on to login.
++ *
++ * 0x13 is the RTC compensation LSB.  The mainline rk808-rtc driver and
++ * the regulator driver only ever read it, no code path writes it, and
++ * the value just shifts the RTC's drift compensation slightly - a free
++ * byte that happens to survive exactly as long as VIN does.
++ * ------------------------------------------------------------------ */
++#define ADESK_BOOT_MARK_REG	RK808_RTC_COMP_LSB_REG
++#define ADESK_BOOT_MARK_MAGIC	0x5a
++
++static bool rk8xx_cold_boot_gate = true;
++module_param_named(cold_boot_gate, rk8xx_cold_boot_gate, bool, 0644);
++MODULE_PARM_DESC(cold_boot_gate,
++		 "Park a DC-plugged boot at the PMIC until the power key is pressed (needs adesk,cold-boot-gate in DT). 0 disables.");
++
++static void rk8xx_cold_boot_gate_check(struct rk808 *rk808)
++{
++	struct device *dev = rk808->dev;
++	struct sys_off_data data = { .cb_data = rk808 };
++	unsigned int mark = 0;
++	int ret;
++
++	if (!rk8xx_cold_boot_gate || rk808->variant != RK808_ID)
++		return;
++	if (!device_property_read_bool(dev, "adesk,cold-boot-gate"))
++		return;
++
++	ret = regmap_read(rk808->regmap, ADESK_BOOT_MARK_REG, &mark);
++	if (ret) {
++		dev_err(dev, "cold-boot-gate: cannot read marker (%d), booting on\n",
++			ret);
++		return;
++	}
++
++	if (mark == ADESK_BOOT_MARK_MAGIC) {
++		dev_info(dev,
++			 "cold-boot-gate: marker 0x%02x present, warm boot, going on\n",
++			 mark);
++		return;
++	}
++
++	dev_warn(dev,
++		 "cold-boot-gate: no marker (0x%02x), DC was just applied - marking and cutting power, press the key to start\n",
++		 mark);
++	ret = regmap_write(rk808->regmap, ADESK_BOOT_MARK_REG,
++			   ADESK_BOOT_MARK_MAGIC);
++	if (ret) {
++		dev_err(dev, "cold-boot-gate: cannot write marker (%d), booting on\n",
++			ret);
++		return;
++	}
++
++	rk808_power_off(&data);
++
++	/* DEV_OFF did not drop the rails: never keep the board stuck. */
++	dev_err(dev, "cold-boot-gate: DEV_OFF did not cut power, booting anyway\n");
++}
++
+ void rk8xx_shutdown(struct device *dev)
+ {
+ 	struct rk808 *rk808 = dev_get_drvdata(dev);
+@@ -787,8 +905,14 @@
+ 
+ 	if (device_property_read_bool(dev, "rockchip,system-power-controller") ||
+ 	    device_property_read_bool(dev, "system-power-controller")) {
++		/*
++		 * Register as a real POWER_OFF handler, not POWER_OFF_PREPARE.
++		 * With PREPARE only, kernel_can_power_off() stays false, the
++		 * poweroff syscall is rewritten into a halt, and this handler
++		 * is never reached - 'poweroff' just stops the CPU.
++		 */
+ 		ret = devm_register_sys_off_handler(dev,
+-				    SYS_OFF_MODE_POWER_OFF_PREPARE, SYS_OFF_PRIO_HIGH,
++				    SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_HIGH,
+ 				    &rk808_power_off, rk808);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret,
+@@ -809,6 +933,8 @@
+ 		}
+ 	}
+ 
++	rk8xx_cold_boot_gate_check(rk808);
++
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(rk8xx_probe);
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -76,6 +76,7 @@
+ obj-$(CONFIG_INPUT_AXP20X_PEK)		+= axp20x-pek.o
+ obj-$(CONFIG_INPUT_GPIO_ROTARY_ENCODER)	+= rotary_encoder.o
+ obj-$(CONFIG_INPUT_RK805_PWRKEY)	+= rk805-pwrkey.o
++obj-y				+= adesk-pwrkey.o
+ obj-$(CONFIG_INPUT_SC27XX_VIBRA)	+= sc27xx-vibra.o
+ obj-$(CONFIG_INPUT_SGI_BTNS)		+= sgi_btns.o
+ obj-$(CONFIG_INPUT_SOC_BUTTON_ARRAY)	+= soc_button_array.o
+--- a/drivers/input/misc/adesk-pwrkey.c	1970-01-01 07:30:00.000000000 +0730
++++ b/drivers/input/misc/adesk-pwrkey.c	2026-12-16 16:40:00.000000000 +0800
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * aDesk-STD-200H-s 面板电源键：事件源是 RK808 的 PWRON 状态位。
++ *
++ * 这颗按键只接到 PMIC，SoC 的 GPIO 上看不到它。上游为这个 MFD cell 准备的
++ * rk805-pwrkey 要求两个中断（fall + rise），而 RK808 只有单个锁存的 PWRON
++ * 位（外加一个长按位），没有 release 中断，所以第二个申请必然失败、整个
++ * probe 退出，/dev/input 里根本没有这个设备 —— 实机现象就是"进系统后按键
++ * 完全没反应、连设备节点都没有"。
++ *
++ * 这里只取这一个中断：按下报 KEY_POWER=1，过 250ms 由定时器补一个 0，让
++ * evdev 保持干净的 0/1 配对（short press 之后不会卡在"一直按着"）。
++ * 键值语义仍交给用户态：/usr/local/sbin/powerkeyd.sh 读同一设备做策略。
++ *
++ * 启动前 20s 的按键一律丢弃：这段时间的按键属于"开机门禁"（冷启动时按一下
++ * 才上电）。否则按着键开机的那一下会被当成登录后的新按键送进 logind。
++ */
++
++#include <linux/input.h>
++#include <linux/interrupt.h>
++#include <linux/jiffies.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <linux/timekeeping.h>
++#include <linux/workqueue.h>
++
++#define ADESK_PWRKEY_ARM_MS	20000	/* 开机门禁窗口内的事件不送用户态 */
++#define ADESK_PWRKEY_HOLD_MS	250	/* 合成的抬起沿 */
++
++struct adesk_pwrkey {
++	struct input_dev *input;
++	struct delayed_work release;
++};
++
++static void adesk_pwrkey_release(struct work_struct *work)
++{
++	struct adesk_pwrkey *pwr = container_of(to_delayed_work(work),
++						struct adesk_pwrkey, release);
++
++	input_report_key(pwr->input, KEY_POWER, 0);
++	input_sync(pwr->input);
++}
++
++static irqreturn_t adesk_pwrkey_irq(int irq, void *data)
++{
++	struct adesk_pwrkey *pwr = data;
++
++	if (ktime_to_ms(ktime_get_boottime()) < ADESK_PWRKEY_ARM_MS)
++		return IRQ_HANDLED;
++
++	input_report_key(pwr->input, KEY_POWER, 1);
++	input_sync(pwr->input);
++	schedule_delayed_work(&pwr->release,
++			      msecs_to_jiffies(ADESK_PWRKEY_HOLD_MS));
++
++	return IRQ_HANDLED;
++}
++
++static int adesk_pwrkey_probe(struct platform_device *pdev)
++{
++	struct adesk_pwrkey *pwr;
++	struct input_dev *input;
++	int irq, err;
++
++	pwr = devm_kzalloc(&pdev->dev, sizeof(*pwr), GFP_KERNEL);
++	if (!pwr)
++		return -ENOMEM;
++
++	input = devm_input_allocate_device(&pdev->dev);
++	if (!input)
++		return -ENOMEM;
++
++	input->name = "adesk pwrkey";
++	input->phys = "adesk_pwrkey/input0";
++	input->id.bustype = BUS_HOST;
++	input_set_capability(input, EV_KEY, KEY_POWER);
++
++	pwr->input = input;
++	INIT_DELAYED_WORK(&pwr->release, adesk_pwrkey_release);
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	err = devm_request_threaded_irq(&pdev->dev, irq, NULL,
++					adesk_pwrkey_irq, 0, "adesk_pwrkey",
++					pwr);
++	if (err)
++		return dev_err_probe(&pdev->dev, err,
++				     "cannot request PWRON IRQ\n");
++
++	platform_set_drvdata(pdev, pwr);
++	device_init_wakeup(&pdev->dev, true);
++
++	return input_register_device(input);
++}
++
++static void adesk_pwrkey_shutdown(struct platform_device *pdev)
++{
++	struct adesk_pwrkey *pwr = platform_get_drvdata(pdev);
++
++	cancel_delayed_work_sync(&pwr->release);
++}
++
++static struct platform_driver adesk_pwrkey_driver = {
++	.probe		= adesk_pwrkey_probe,
++	.shutdown	= adesk_pwrkey_shutdown,
++	.driver		= {
++		.name	= "adesk-pwrkey",
++	},
++};
++module_platform_driver(adesk_pwrkey_driver);
++
++MODULE_AUTHOR("rk3188-adesk-std board port");
++MODULE_DESCRIPTION("aDesk-STD-200H-s panel power key over RK808 PWRON");
++MODULE_LICENSE("GPL");
+--- a/drivers/usb/dwc2/platform.c
++++ b/drivers/usb/dwc2/platform.c
+@@ -11,6 +11,7 @@
+ #include <linux/clk.h>
+ #include <linux/device.h>
+ #include <linux/dma-mapping.h>
++#include <linux/delay.h>
+ #include <linux/of.h>
+ #include <linux/mutex.h>
+ #include <linux/platform_device.h>
+@@ -441,6 +442,7 @@
+ 	struct dwc2_hsotg *hsotg;
+ 	struct resource *res;
+ 	int retval;
++	u32 host_init_delay_ms = 0;
+ 
+ 	hsotg = devm_kzalloc(&dev->dev, sizeof(*hsotg), GFP_KERNEL);
+ 	if (!hsotg)
+@@ -594,6 +596,28 @@
+ 		hsotg->reset_phy_on_wake = false;
+ 	}
+ 
++	/*
++	 * RK3188 (aDesk-STD-200H-s): usb_host@101c0000 has a FE2.1 7-port hub
++	 * on its upstream port.  That chip takes ~3-5 s after power-up before
++	 * it holds D+ stably, and it briefly drops the pull-up once during its
++	 * own self-check.  The host powers the port and does its 100 ms connect
++	 * debounce during probe, lands exactly on that glitch, prints
++	 * "connect-debounce failed, port 1 disabled" and never looks again -
++	 * the port stays disabled, no further port change interrupt is raised
++	 * and all five downstream ports are dead.
++	 *
++	 * Defer host init (which is where the port gets powered) by the amount
++	 * given in DT, so the first debounce happens after the hub has settled.
++	 * No effect on controllers without the property.
++	 */
++	if (!device_property_read_u32(&dev->dev, "snps,host-init-delay-ms",
++				      &host_init_delay_ms) &&
++	    host_init_delay_ms) {
++		dev_info(&dev->dev, "host init delayed by %u ms\n",
++			 host_init_delay_ms);
++		msleep(host_init_delay_ms);
++	}
++
+ 	if (hsotg->dr_mode != USB_DR_MODE_PERIPHERAL) {
+ 		retval = dwc2_hcd_init(hsotg);
+ 		if (retval) {
+
+--- a/drivers/clk/rockchip/clk-rk3188.c
++++ b/drivers/clk/rockchip/clk-rk3188.c
+@@ -318,7 +318,7 @@
+ 			RK2928_CLKSEL_CON(31), 15, 1, MFLAGS, 8, 5, DFLAGS,
+ 			RK2928_CLKGATE_CON(1), 4, GFLAGS),
+ 
+-	GATE(ACLK_PERI, "aclk_peri", "aclk_peri_pre", 0,
++	GATE(ACLK_PERI, "aclk_peri", "aclk_peri_pre", CLK_SET_RATE_PARENT,
+ 			RK2928_CLKGATE_CON(2), 1, GFLAGS),
+ 	COMPOSITE_NOMUX(HCLK_PERI, "hclk_peri", "aclk_peri_pre", 0,
+ 			RK2928_CLKSEL_CON(10), 8, 2, DFLAGS | CLK_DIVIDER_POWER_OF_TWO,
+--- a/sound/soc/codecs/es8316.c	2026-12-09 11:04:57.590850000 +0800
++++ b/sound/soc/codecs/es8316.c	2026-12-09 16:48:10.697560000 +0800
+@@ -14,6 +14,7 @@
+ #include <linux/i2c.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/mutex.h>
++#include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
+@@ -44,6 +45,9 @@
+ 	unsigned int allowed_rates[ARRAY_SIZE(supported_mclk_lrck_ratios) * 2];
+ 	struct snd_pcm_hw_constraint_list sysclk_constraints;
+ 	bool jd_inverted;
++	/* ：DT 默认 DAC 音量，以及"首次解除静音时补写一次"的标记 */
++	u32 dac_vol_default;
++	bool dac_vol_applied;
+ };
+ 
+ /*
+@@ -366,7 +370,7 @@
+ {
+ 	struct snd_soc_component *component = codec_dai->component;
+ 	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
+-	int i, ret;
++	int i;
+ 	int count = 0;
+ 
+ 	es8316->sysclk = freq;
+@@ -376,9 +380,44 @@
+ 	if (freq == 0)
+ 		return 0;
+ 
+-	ret = clk_set_rate(es8316->mclk, freq);
+-	if (ret)
+-		return ret;
++	/*
++	 * The MCLK has to be a supported multiple of the sample rate (256,
++	 * 384, 400, 500, 512, 768, 1024 x), but not every of those values can
++	 * actually be produced by the clock feeding the codec.  On
++	 * aDesk-STD-200H-s sclk_i2s0 is a fractional divider off GPLL at
++	 * 891 MHz, the divider rounds to ~0.2 % and 16000 x 256 = 4.096 MHz
++	 * comes out as a request the framework rejects outright (-EINVAL),
++	 * while 16000 x 768 = 12.288 MHz is hit exactly (48000 already runs
++	 * off it).  Fall back to the next multiple instead of failing the
++	 * whole playback: both the codec dividers and the I2S side
++	 * (rockchip_i2s reads clk_get_rate()) then agree on the same clock.
++	 */
++	{
++		static const unsigned int mult[] = { 1, 3, 2, 4 };
++		unsigned int k;
++		unsigned long want = freq;
++		int err = -EINVAL;
++
++		for (k = 0; k < ARRAY_SIZE(mult); k++) {
++			unsigned long try = want * mult[k];
++
++			err = clk_set_rate(es8316->mclk, try);
++			if (!err) {
++				es8316->sysclk = try;
++				if (mult[k] != 1)
++					dev_info(component->dev,
++						 "mclk %lu Hz refused, using %lu Hz (%u x)\n",
++						 want, try, mult[k]);
++				break;
++			}
++		}
++		if (err) {
++			dev_err(component->dev,
++				"Fail to set mclk %lu Hz (err %d)\n",
++				(unsigned long)freq, err);
++			return err;
++		}
++	}
+ 
+ 	/* Limit supported sample rates to ones that can be autodetected
+ 	 * by the codec running in slave mode.
+@@ -386,14 +425,16 @@
+ 	for (i = 0; i < ARRAY_SIZE(supported_mclk_lrck_ratios); i++) {
+ 		const unsigned int ratio = supported_mclk_lrck_ratios[i];
+ 
+-		if (freq % ratio == 0)
+-			es8316->allowed_rates[count++] = freq / ratio;
++		if (es8316->sysclk % ratio == 0)
++			es8316->allowed_rates[count++] =
++				es8316->sysclk / ratio;
+ 
+ 		/* We also check if the halved MCLK produces a valid rate
+ 		 * since the codec supports halving the MCLK.
+ 		 */
+-		if ((freq / ratio) % 2 == 0)
+-			es8316->allowed_rates[count++] = freq / ratio / 2;
++		if ((es8316->sysclk / ratio) % 2 == 0)
++			es8316->allowed_rates[count++] =
++				es8316->sysclk / ratio / 2;
+ 	}
+ 
+ 	if (count) {
+@@ -453,17 +494,160 @@
+ 	return 0;
+ }
+ 
+-static int es8316_pcm_startup(struct snd_pcm_substream *substream,
+-			      struct snd_soc_dai *dai)
++/*
++ * ：把"写 DT 默认音量"收敛成一个可复用的动作。
++ *
++ * 的实机打印证明代码确实跑到了（"dt dac-volume=0x00 applied in probe"
++ * 出现在 dmesg），但芯片 0x33 读回仍是 0x28，amixer 也仍是 152。这说明:
++ *   - 探测阶段的那两次 I2C 写返回了错误（regmap 写失败时不会更新缓存，
++ *     所以 amixer 后来从硬件读回 0x28 并缓存下来），或
++ *   - 写成功了，但芯片在模拟域没上电/复位期间把它丢了。
++ * 两种都靠"写 + 绕过缓存读回"来判定，所以这里统一做:
++ *   1) 写失败就重试 5 次、每次隔 20 ms（上电瞬间不 ACK 很常见）；
++ *   2) 写完用 regcache_cache_bypass() 直接读芯片，把真实值打进 dmesg，
++ *      这样"到底落没落地"一眼可见，不用再猜。
++ *   3) 同一个函数在 probe / hw_params / 首次解除静音 三个时机都调用，
++ *      只要有一个时机芯片是活的，音量就一定是 0x00。
++ *
++ * ：耳机链路还有两级"隐形衰减"，实机 scontents 读出来是
++ *   Headphone Mixer Volume = 0  (-12 dB)
++ *   Headphone Playback Volume = 1 (-24 dB)
++ * 也就是说 DAC 出的 0 dB 先被削 12 dB、再被削 24 dB，一共少 36 dB，
++ * 满功率只剩千分之一量级 —— 这就是"有声但声音小"的真正原因。
++ * 这里把两级都推到 0 dB（11/11 与 3/3），和 DAC 音量一起在
++ * probe / hw_params / unmute 三处重写，芯片掉电复位后也能自动补回。
++ */
++#define ES8316_HPMIX_VOL_0DB	0xbb	/* 左右各 11 = 0 dB，bit7:4 / bit3:0，不反相 */
++/*
++ * 注意：Headphone Playback Volume 这个控件是反相的（SOC_DOUBLE_TLV 的
++ * invert=1），ALSA 值 3 才对应寄存器 0。纠正：之前把 0x33 当
++ * 0 dB 是错的 —— 0x33 是 ALSA 值 0，也就是 -48 dB（几乎静音）。
++ *   寄存器 0x00 = 3/3 =   0 dB（最大声）
++ *   寄存器 0x11 = 2/2 = -12 dB（板级默认，够响又不刺耳）
++ *   寄存器 0x22 = 1/1 = -24 dB（出厂值）
++ *   寄存器 0x33 = 0/0 = -48 dB（几乎没声）
++ */
++#define ES8316_HP_VOL_0DB	0x00
++#define ES8316_HP_VOL_DEFAULT	0x11	/* -12 dB */
++#define ES8316_HP_VOL_MASK	0x77	/* bit7 是 DAPM 的 ical 开关，别碰 */
++
++/* 芯片上电默认值：用来判断"是掉电复位了，还是用户自己调的" */
++#define ES8316_DAC_VOL_POR	0x28	/* -20 dB */
++#define ES8316_HPMIX_VOL_POR	0x00	/* -12 dB */
++#define ES8316_HP_VOL_POR	0x22	/* 1/1 = -24 dB */
++
++/*
++ * ：让"用户调完的音量能记住"，同时保证不会小声。
++ *
++ * 关键事实（实测）：芯片每次空闲下电，DAC 与耳机增益寄存器都会
++ * 回到出厂值（DAC 0x28 / HPMIX 0x00 / HP 0x11），所以"读芯片判断用户
++ * 改没改"这条路走不通——芯片掉电后永远是出厂值。
++ *
++ * 于是把账本放在 regmap 缓存里：
++ *   - amixer cset 走 snd_soc_put_volsw -> regmap -> 缓存与芯片同步更新；
++ *   - 这里先读缓存（snd_soc_component_read 优先返回缓存值）拿到"用户意图"；
++ *   - 只有缓存值等于出厂值（说明从没设过，或缓存被刷成了芯片值）时，
++ *     才退回板级默认（DAC 取 DT 的 0x00；Mixer 0 dB；HP -12 dB）；
++ *   - 每次播放前把这份"用户意图"写回芯片，芯片掉电复位的损失就被补回来。
++ * 结果：你 cset 过的值会一直保持，默认值只在"没人设过"时生效。
++ *
++ * probe 用 force=true 强制写成板级默认，作为开机初始值。
++ */
++static int es8316_apply_gains(struct snd_soc_component *component,
++			      const char *tag, bool force)
+ {
+-	struct snd_soc_component *component = dai->component;
+ 	struct es8316_priv *es8316 = snd_soc_component_get_drvdata(component);
++	unsigned int hw_dac = 0, hw_mix = 0, hw_hp = 0;
++	char msg[200];
++	int dac, mix, hp;
++	int rc = 0;
++	int i;
++
++	if (es8316->dac_vol_default == 0xffffffff)
++		return 0;
++
++	/* 1) 取"用户意图"：regmap 缓存优先，读不出来/还是出厂值就用板级默认 */
++	dac = snd_soc_component_read(component, ES8316_DAC_VOLL);
++	mix = snd_soc_component_read(component, ES8316_HPMIX_VOL);
++	hp = snd_soc_component_read(component, ES8316_CPHP_ICAL_VOL);
++
++	if (force || dac < 0 || dac == ES8316_DAC_VOL_POR || dac > 0xc0)
++		dac = es8316->dac_vol_default;
++	if (force || mix < 0 || mix == ES8316_HPMIX_VOL_POR)
++		mix = ES8316_HPMIX_VOL_0DB;
++	if (force || hp < 0 ||
++	    (hp & ES8316_HP_VOL_MASK) == ES8316_HP_VOL_POR)
++		hp = ES8316_HP_VOL_DEFAULT;
++	else
++		hp &= ES8316_HP_VOL_MASK;
++
++	/* 2) 写回芯片，失败重试（上电瞬间 I2C 不 ACK 很常见） */
++	for (i = 0; i < 5; i++) {
++		rc = snd_soc_component_write(component, ES8316_DAC_VOLL, dac);
++		if (!rc)
++			rc = snd_soc_component_write(component, ES8316_DAC_VOLR, dac);
++		if (!rc)
++			rc = snd_soc_component_write(component, ES8316_HPMIX_VOL, mix);
++		if (!rc)
++			rc = snd_soc_component_update_bits(component,
++						ES8316_CPHP_ICAL_VOL,
++						ES8316_HP_VOL_MASK, hp);
++		if (!rc)
++			break;
++		msleep(20);
++	}
++
++	/* 3) 绕过缓存读回真实值，作为 dmesg 里的硬证据 */
++	regcache_cache_bypass(es8316->regmap, true);
++	regmap_read(es8316->regmap, ES8316_DAC_VOLL, &hw_dac);
++	regmap_read(es8316->regmap, ES8316_HPMIX_VOL, &hw_mix);
++	regmap_read(es8316->regmap, ES8316_CPHP_ICAL_VOL, &hw_hp);
++	regcache_cache_bypass(es8316->regmap, false);
+ 
+-	if (es8316->sysclk_constraints.list)
+-		snd_pcm_hw_constraint_list(substream->runtime, 0,
+-					   SNDRV_PCM_HW_PARAM_RATE,
+-					   &es8316->sysclk_constraints);
++	if (!rc)
++		es8316->dac_vol_applied = true;
+ 
++	/*
++	 * 收尾：只在 probe（force）用 dev_info 留一条开机凭证，
++	 * 每次播放的 hw_params / unmute 走 dev_dbg，dmesg 不再被刷。
++	 * 现场要看证据时:
++	 *   echo 'file es8316.c +p' > /sys/kernel/debug/dynamic_debug/control
++	 */
++	snprintf(msg, sizeof(msg),
++		 "es8316: gains @%s rc=%d tries=%d want dac=0x%02x mix=0x%02x hp=0x%02x hw dac=0x%02x mix=0x%02x hp=0x%02x",
++		 tag, rc, i + 1, dac, mix, hp, hw_dac, hw_mix,
++		 hw_hp & ES8316_HP_VOL_MASK);
++	if (force)
++		dev_info(component->dev, "%s", msg);
++	else
++		dev_dbg(component->dev, "%s", msg);
++	return rc;
++}
++
++static int es8316_pcm_startup(struct snd_pcm_substream *substream,
++			      struct snd_soc_dai *dai)
++{
++	/*
++	 * Do not restrict SNDRV_PCM_HW_PARAM_RATE here.
++	 *
++	 * es8316_set_dai_sysclk() fills sysclk_constraints with the rates that
++	 * the *current* MCLK can cover, but the machine driver only calls
++	 * set_dai_sysclk() from its own hw_params(), i.e. after this callback
++	 * has already run.  A startup therefore sees the list computed for the
++	 * previous stream, and any rate that is not in that stale list is
++	 * filtered out before hw_params can pick the right MCLK for it.
++	 *
++	 * On aDesk-STD-200H-s the visible victim was 16000: after a 44100
++	 * stream (MCLK 11.2896 MHz, list = {44100, 22050, 29400, 14700, 14112,
++	 * 11025, 7350, ...}) aplay -r 16000 reported "no configurations
++	 * available" even though mclk-fs = 256 gives it 4.096 MHz and the codec
++	 * divides that exactly.  Same for the reverse order.
++	 *
++	 * es8316_pcm_hw_params() still validates the requested rate against the
++	 * real MCLK (halved or full) and returns -EINVAL when no LRCK ratio
++	 * fits, so an unsupported pair fails cleanly in hw_params instead of
++	 * being hidden here.
++	 */
+ 	return 0;
+ }
+ 
+@@ -545,12 +729,36 @@
+ 	snd_soc_component_update_bits(component, ES8316_CLKMGR_ADCDIV2, 0xff, lrck_divider & 0xff);
+ 	snd_soc_component_update_bits(component, ES8316_CLKMGR_DACDIV1, 0x0f, lrck_divider >> 8);
+ 	snd_soc_component_update_bits(component, ES8316_CLKMGR_DACDIV2, 0xff, lrck_divider & 0xff);
++
++	/* ：每次配好播放参数就把默认音量重写一次并读回验证 */
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		es8316_apply_gains(component, "hw_params", false);
++
+ 	return 0;
+ }
+ 
+ static int es8316_mute(struct snd_soc_dai *dai, int mute, int direction)
+ {
+-	snd_soc_component_update_bits(dai->component, ES8316_DAC_SET1, 0x20,
++	struct snd_soc_component *component = dai->component;
++
++	if (!mute) {
++		/*
++		 * ：probe 和 hw_params 两个时机 codec 可能还没
++		 * 真正上电，写进去的值会被丢掉。解除静音此刻 DAPM 已经把
++		 * 模拟链打开，是最可靠的落点，所以每次解除静音都重写一次，
++		 * 并在 dmesg 里留下 rc 与芯片读回值作为证据。
++		 */
++		es8316_apply_gains(component, "unmute", false);
++		/*
++		 * ：这里既不再 regcache_sync_region()，也不 mark_dirty。
++		 * 原因是 regmap 缓存现在是"用户调过的音量"的账本：sync 会把它
++		 * 当成真相刷回去（没问题），但 mark_dirty 会让下一次读把芯片的
++		 * 出厂值读进缓存，等于把用户的设置忘掉。所以缓存保持干净、
++		 * 只由 es8316_apply_gains() 单向"缓存 -> 芯片"写入。
++		 */
++	}
++
++	snd_soc_component_update_bits(component, ES8316_DAC_SET1, 0x20,
+ 			    mute ? 0x20 : 0);
+ 	return 0;
+ }
+@@ -793,6 +1001,47 @@
+ 	 */
+ 	snd_soc_component_write(component, ES8316_CLKMGR_ADCOSR, 0x32);
+ 
++	/*
++	 * The headphone mixer's DAC input switches (HPMIX_SWITCH bit 7 / bit 3)
++	 * are off after reset.  DAPM then treats the route from the I2S AIF
++	 * through the DAC to the headphone driver as disconnected and refuses
++	 * to power the DAC / charge-pump / headphone chain, so playback runs
++	 * but stays silent until userspace flips those mixer switches.
++	 * Boards without a separate line-in path can keep them connected.
++	 */
++	if (device_property_read_bool(component->dev,
++				      "everest,hp-mixer-dac-default-on"))
++		snd_soc_component_update_bits(component, ES8316_HPMIX_SWITCH,
++					      BIT(7) | BIT(3), BIT(7) | BIT(3));
++
++	/*
++	 * 板级默认 DAC 音量取自 DTS：es8316 节点上的
++	 *   everest,dac-volume-reg = <0x00>;
++	 * 直接写 DAC_VOLL/VOLR 原始值。该寄存器是反相的：0x00 = 0 dB，
++	 * 每 0x09 约 -1.5 dB，0xc0 = -20 dB 以下。DTS 没写时给 -9 dB
++	 * （0x12），保证即便板级忘记配置也不会出现"有流没声"。
++	 * 这里走 snd_soc_component_write，regmap 缓存与芯片同时更新，
++	 * amixer 读到的值与芯片一致；播放时 unmute 路径再从缓存刷回芯片。
++	 *
++	 * 修正：这段原先错插在 es8316_set_jack() 里，而板级
++	 * machine driver 从不调用 set_jack（板子没有耳机插孔检测），
++	 * 于是默认音量一次都没写进芯片，开机后一直停在上电默认 -20 dB。
++	 * 现在放回 probe，紧跟 codec 软复位之后。
++	 */
++	{
++		u32 vol = 0xffffffff;
++		int rc;
++
++		rc = device_property_read_u32(component->dev,
++					      "everest,dac-volume-reg", &vol);
++		if (rc || vol > 0xc0)
++			vol = 0x12;
++		es8316->dac_vol_default = vol;
++		dev_info(component->dev,
++			 "es8316: dt dac-volume-reg=0x%02x (prop rc=%d)\n", vol, rc);
++		es8316_apply_gains(component, "probe", true);
++	}
++
+ 	return 0;
+ }
+ 
+--- a/sound/soc/rockchip/rockchip_i2s.c
++++ b/sound/soc/rockchip/rockchip_i2s.c
+@@ -514,14 +514,59 @@
+ 				   unsigned int freq, int dir)
+ {
+ 	struct rk_i2s_dev *i2s = to_info(cpu_dai);
++	static const unsigned int mult[] = { 1, 3, 2, 4 };
++	unsigned int k;
++	unsigned long chosen = freq;
+ 	int ret;
+ 
+ 	if (freq == 0)
+ 		return 0;
+ 
+-	ret = clk_set_rate(i2s->mclk, freq);
+-	if (ret)
+-		dev_err(i2s->dev, "Fail to set mclk %d\n", ret);
++	/*
++	 * Not every multiple of the sample rate that the codec would accept can
++	 * be produced by sclk_i2s0: it is a fractional divider off the 891 MHz
++	 * GPLL, rounds to ~0.2 %, and 16000 x 256 = 4.096 MHz is rejected by
++	 * the clock framework outright (-EINVAL).  The codec falls back to
++	 * another multiple in that case (es8316_set_dai_sysclk tries 3x/2x/4x),
++	 * and if the CPU side kept failing here the whole playback would abort
++	 * right after the codec had picked a good clock.  Use the very same
++	 * preference order so both sides land on the same MCLK; the codec
++	 * value that is exact on this board is 16000 x 768 = 12.288 MHz.
++	 */
++	for (k = 0; k < ARRAY_SIZE(mult); k++) {
++		chosen = (unsigned long)freq * mult[k];
++		ret = clk_set_rate(i2s->mclk, chosen);
++		if (!ret)
++			break;
++	}
++	if (ret) {
++		dev_err(i2s->dev, "Fail to set mclk %u Hz (err %d)\n", freq, ret);
++		return ret;
++	}
++	if (mult[k] != 1)
++		dev_info(i2s->dev, "mclk %u Hz refused, using %lu Hz (%u x)\n",
++			 freq, chosen, mult[k]);
++
++	/*
++	 * sclk_i2s0 是带 CLK_SET_RATE_PARENT 的 mux，父时钟为
++	 * i2s0_pre / i2s0_frac / xin12m，开机默认停在 xin12m(12MHz)。
++	 * 第一次 clk_set_rate 只把 i2s0_frac 的分频算好，mux 仍留在
++	 * xin12m 上，于是同一次 hw_params 里读到的 mclk 还是 12000000；
++	 * 12MHz 不是 44.1kHz×64fs 的整数倍，表现就是"开机后第一次
++	 * aplay 失败，第二次播放才正常"（RK3188 + ES8316 实测：
++	 * 第一次 mclk=12000000，第二次 mclk=11289600）。
++	 * 因此设完回读，不一致就再设一次，让 mux 真正切到 frac 分支。
++	 */
++	if (clk_get_rate(i2s->mclk) != chosen) {
++		ret = clk_set_rate(i2s->mclk, chosen);
++		if (ret) {
++			dev_err(i2s->dev, "Fail to re-set mclk %d\n", ret);
++			return ret;
++		}
++		if (clk_get_rate(i2s->mclk) != chosen)
++			dev_dbg(i2s->dev, "mclk=%lu, want %lu\n",
++				clk_get_rate(i2s->mclk), chosen);
++	}
+ 
+ 	return ret;
+ }
+@@ -534,6 +579,13 @@
+ 		i2s->has_playback ? &i2s->playback_dma_data : NULL,
+ 		i2s->has_capture  ? &i2s->capture_dma_data  : NULL);
+ 
++	/*
++	 * 声卡注册时先给 sclk_i2s0 一次目标值（44.1k 家族的 256fs），
++	 * 把 mux 从 xin12m 预热到 i2s0_frac 分支。真正播放时每个采样率
++	 * 还会重新设一遍，这里只解决"开机后第一次播放拿到 12MHz"的问题。
++	 */
++	clk_set_rate(i2s->mclk, 11289600);
++
+ 	return 0;
+ }
+ 
+--- a/drivers/video/Makefile	2026-12-09 08:53:31.798291418 +0800
++++ b/drivers/video/Makefile	2026-12-09 08:53:36.006339409 +0800
+@@ -21,3 +21,5 @@
+ ifeq ($(CONFIG_OF),y)
+ obj-$(CONFIG_VIDEOMODE_HELPERS) += of_display_timing.o of_videomode.o
+ endif
++
++obj-y				  += ms7210/
+diff -ruN a/drivers/video/ms7210/Makefile b/drivers/video/ms7210/Makefile
+--- a/drivers/video/ms7210/Makefile	1970-01-01 07:30:00.000000000 +0730
++++ b/drivers/video/ms7210/Makefile	2026-12-09 08:53:36.005339398 +0800
+@@ -0,0 +1,7 @@
++# SPDX-License-Identifier: GPL-2.0
++#
++# 板级专用：本仓库只编译 RK3188 这一台盒子，所以不做 Kconfig 开关，
++# 直接 obj-y 编进内核（patches 是在 olddefconfig 之后才打的，新增 Kconfig
++# 符号赶不上那一轮配置）。
++#
++obj-y += ms7210.o
+diff -ruN a/drivers/video/ms7210/ms7210.c b/drivers/video/ms7210/ms7210.c
+--- a/drivers/video/ms7210/ms7210.c	1970-01-01 07:30:00.000000000 +0730
++++ b/drivers/video/ms7210/ms7210.c	2026-12-16 16:45:00.000000000 +0800
+@@ -0,0 +1,2121 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * MacroSilicon MS7210 数字 RGB/YUV -> HDMI 发送芯片：只做 I2C 配置的板级驱动
++ *
++ * 本文件的寄存器级实现（寄存器表、DVIN 时序换算、TMDS PHY 配置、infoframe）
++ * 来自 Andrey Mitrofanov <avmwww@gmail.com> 的 ms7210-linux-driver（GPL-2.0）。
++ * 那一版是 DRM drm_bridge 驱动，依赖 drmP.h / 老式 bridge 回调，6.12 上编译不了；
++ * 本板不需要它当 bridge：RK3188 的 VOP 直接以 RGB 并口 + panel-dpi 固定时序出图，
++ * 我们这里只保留“把芯片配成 24bit RGB 输入、指定时序 HDMI 输出”这一半，
++ * 去掉 EDID / CEC / HPD / DRM 桥接，所有锁存状态都在芯片侧。
++ */
++
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/regmap.h>
++#include <linux/delay.h>
++#include <linux/workqueue.h>
++#include <linux/slab.h>
++#include <linux/device.h>
++#include <linux/kernel.h>
++#include <linux/math64.h>
++#include <linux/sysfs.h>
++#include <linux/gpio.h>
++#include <linux/gpio/consumer.h>
++#include <linux/timekeeping.h>	/* ktime_get_boottime：把 swing 对齐到原厂 uptime 15.720s */
++#include <linux/io.h>			/* ioremap/readl：读 VOP 窗口寄存器 */
++#include <linux/string.h>
++#include <asm/cacheflush.h>		/* __cpuc_flush_dcache_area：把画好的帧清到 DRAM */
++#include <asm/outercache.h>		/* outer_clean_range：清 L2（RK3188 是 PL310） */
++
++#include "ms7210.h"
++
++enum ms7210_type {
++	MS7210 = 0,
++};
++
++/*
++ * 显示通路的延时：probe（约 6.3s）只认芯片、不碰硬件，真正的
++ * power_on / 板级脚 / program 交给 workqueue 在下面这个时刻执行。
++ *
++ * 为什么不放在 probe 里立刻做：mainline 的 VOP 由 DRM 在 6.5s 之后才开扫，
++ * 而 MS7210 的输入判稳要求"输入时序已经存在"，抢在 VOP 之前配完会量不到输入、
++ * 也就错过原厂"stable 上升沿再整段拉一次"的语义。
++ *
++ * 默认 2000 而不是更晚：9000 时屏要到 15.8s 才亮，1~15s 的内核日志全被"藏"
++ * 在显存里，屏一亮就已经滚过去了，看着像"没有启动日志"。改用 2000：
++ * VOP 已在 6.49s 开扫、probe 在 6.51s 结束，2s 后 power_on ≈ 8.5s，
++ * 此时 DVIN 已经扫了 2s，判稳一样能拿到 stable；屏提前约 7s 亮，
++ * systemd 那一段（7~9s）的日志就能真人在屏上看着滚上去。
++ * 想退回老时序不用重编内核：parameter.txt 的 CMDLINE 加
++ *   ms7210.disp_delay_ms=9000
++ * 即可（内核模块参数，命令行优先）。
++ */
++static unsigned int disp_delay_ms = 2000;
++module_param(disp_delay_ms, uint, 0644);
++MODULE_PARM_DESC(disp_delay_ms, "delay before power_on/program of MS7210 (ms, default 2000)");
++
++enum DVIN_CS_MODE {
++	DVIN_CS_MODE_RGB,
++	DVIN_CS_MODE_YUV444,
++	DVIN_CS_MODE_YUV422
++};
++
++enum DVIN_BW_MODE {
++	DVIN_BW_MODE_16_20_24BIT,
++	DVIN_BW_MODE_8_10_12BIT
++};
++
++enum DVIN_SQ_MODE {
++	DVIN_SQ_MODE_NONSEQ,
++	DVIN_SQ_MODE_SEQ
++};
++
++enum DVIN_DR_MODE {
++	DVIN_DR_MODE_SDR,
++	DVIN_DR_MODE_DDR
++};
++
++enum DVIN_SY_MODE {
++	DVIN_SY_MODE_HSVSDE,      // 8/16/24-bit BT601
++	DVIN_SY_MODE_HSVS,
++	DVIN_SY_MODE_VSDE,        // non suport interlace mode
++	DVIN_SY_MODE_DEONLY,
++	DVIN_SY_MODE_EMBEDDED,    // 16-bit BT1120 or 8bit BT656
++	DVIN_SY_MODE_2XEMBEDDED,  // 8-bit BT1120
++	DVIN_SY_MODE_BTAT1004     // 16-bit BTA-T1004
++};
++
++/* HDMI audio */
++enum HDMI_AUDIO_MODE {
++	HDMI_AUD_MODE_AUDIO_SAMPLE  = 0x00,
++	HDMI_AUD_MODE_HBR           = 0x01,
++	HDMI_AUD_MODE_DSD           = 0x02,
++	HDMI_AUD_MODE_DST           = 0x03
++};
++
++enum HDMI_AUDIO_RATE {
++	HDMI_AUD_RATE_44K1  = 0x00,
++	HDMI_AUD_RATE_48K   = 0x02,
++	HDMI_AUD_RATE_32K   = 0x03,
++	HDMI_AUD_RATE_88K2  = 0x08,
++	HDMI_AUD_RATE_96K   = 0x0A,
++	HDMI_AUD_RATE_176K4 = 0x0C,
++	HDMI_AUD_RATE_192K  = 0x0E
++};
++
++enum HDMI_AUDIO_LENGTH {
++	HDMI_AUD_LENGTH_16BITS    = 0x00,
++	HDMI_AUD_LENGTH_20BITS    = 0x01,
++	HDMI_AUD_LENGTH_24BITS    = 0x02
++};
++
++enum HDMI_AUDIO_CHN {
++	HDMI_AUD_2CH    = 0x01,
++	HDMI_AUD_3CH    = 0x02,
++	HDMI_AUD_4CH    = 0x03,
++	HDMI_AUD_5CH    = 0x04,
++	HDMI_AUD_6CH    = 0x05,
++	HDMI_AUD_7CH    = 0x06,
++	HDMI_AUD_8CH    = 0x07
++};
++
++enum HDMI_CLK_REPEAT {
++	HDMI_X1CLK      = 0x00,
++	HDMI_X2CLK      = 0x01,
++	HDMI_X3CLK      = 0x02,
++	HDMI_X4CLK      = 0x03,
++	HDMI_X5CLK      = 0x04,
++	HDMI_X6CLK      = 0x05,
++	HDMI_X7CLK      = 0x06,
++	HDMI_X8CLK      = 0x07,
++	HDMI_X9CLK      = 0x08,
++	HDMI_X10CLK     = 0x09
++};
++
++enum HDMI_SCAN_INFO {
++	HDMI_OVERSCAN     = 0x01,    //television type
++	HDMI_UNDERSCAN    = 0x02     //computer type
++};
++
++enum HDMI_ASPECT_RATIO {
++	HDMI_4X3     = 0x01,
++	HDMI_16X9    = 0x02
++};
++
++enum HDMI_CS {
++	HDMI_RGB        = 0x00,
++	HDMI_YCBCR422   = 0x01,
++	HDMI_YCBCR444   = 0x02,
++	HDMI_YUV420     = 0x03
++};
++
++enum HDMI_COLOR_DEPTH {
++	HDMI_COLOR_DEPTH_8BIT    = 0x00,
++	HDMI_COLOR_DEPTH_10BIT   = 0x01,
++	HDMI_COLOR_DEPTH_12BIT   = 0x02,
++	HDMI_COLOR_DEPTH_16BIT   = 0x03
++};
++
++enum HDMI_COLORIMETRY {
++	HDMI_COLORIMETRY_601    = 0x00,
++	HDMI_COLORIMETRY_709    = 0x01,
++	HDMI_COLORIMETRY_656    = 0x02,
++	HDMI_COLORIMETRY_1120   = 0x03,
++	HDMI_COLORIMETRY_SMPTE  = 0x04,
++	HDMI_COLORIMETRY_XVYCC601 = 0x05,
++	HDMI_COLORIMETRY_XVYCC709 = 0x06
++};
++
++enum HDMI_VIDEO_FORMAT {
++	HDMI_NO_ADD_FORMAT,
++	HDMI_4Kx2K_FORMAT,
++	HDMI_3D_FORMAT
++};
++
++enum HDMI_4Kx2K_VIC {
++	HDMI_4Kx2K_30HZ = 0x01,
++	HDMI_4Kx2K_25HZ,
++	HDMI_4Kx2K_24HZ,
++	HDMI_4Kx2K_24HZ_SMPTE
++};
++
++enum HDMI_3D_STRUCTURE {
++	HDMI_FRAME_PACKING,
++	HDMI_FIELD_ALTERNATIVE,
++	HDMI_LINE_ALTERNATIVE,
++	HDMI_SIDE_BY_SIDE_FULL,
++	L_DEPTH,
++	L_DEPTH_GRAPHICS,
++	SIDE_BY_SIDE_HALF = 8
++};
++
++
++struct dvin_config {
++	enum DVIN_CS_MODE cs_mode;
++	enum DVIN_BW_MODE bw_mode;
++	enum DVIN_SQ_MODE sq_mode;
++	enum DVIN_DR_MODE dr_mode;
++	enum DVIN_SY_MODE sy_mode;
++};
++
++struct videotiming {
++	u8  polarity;
++	u16 htotal;
++	u16 vtotal;
++	u16 hactive;
++	u16 vactive;
++	u16 pixclk;     /*10000hz*/
++	u16 vfreq;      /*0.01hz*/
++	u16 hoffset;    /* h sync start to h active*/
++	u16 voffset;    /* v sync start to v active*/
++	u16 hsyncwidth;
++	u16 vsyncwidth;
++};
++
++struct hdmi_config {
++	u8 hdmi_flag;				// 0 = dvi out;  1 = hdmi out
++	u8 vic;				// reference to CEA-861 VIC
++	u16 video_clk;			// TMDS video clk, uint 10000Hz
++	enum HDMI_CLK_REPEAT clk_rpt;		// X2CLK = 480i/576i, others = X1CLK
++	enum HDMI_SCAN_INFO scan_info;
++	enum HDMI_ASPECT_RATIO aspect_ratio;
++	enum HDMI_CS color_space;
++	enum HDMI_COLOR_DEPTH color_depth;
++	enum HDMI_COLORIMETRY colorimetry;	// IT601 = 480i/576i/480p/576p, ohters = IT709
++	enum HDMI_VIDEO_FORMAT video_format;
++	enum HDMI_4Kx2K_VIC h4Kx2K_vic;
++	enum HDMI_3D_STRUCTURE h3D_structure;
++	enum HDMI_AUDIO_MODE audio_mode;
++	enum HDMI_AUDIO_RATE audio_rate;
++	enum HDMI_AUDIO_LENGTH audio_bits;
++	enum HDMI_AUDIO_CHN audio_channels;
++	u8 audio_speaker_locations;		// 0~255, refer to CEA-861 audio infoframe, BYTE4
++};
++/*
++ * 精简后的板级状态：只留配置芯片要用的字段。
++ * 原版里的 drm_bridge / drm_connector / EDID 缓存 / HPD 队列全部删掉，
++ * 本板由 rockchip VOP + panel-dpi 负责“出图”，本驱动不参与 KMS。
++ */
++struct ms7210 {
++	struct i2c_client *i2c;
++	struct regmap *regmap;
++
++	bool powered;
++	bool inited;
++	int current_edid_segment;
++	int spdif;
++	unsigned int hdmi_tx_chan;
++	bool rgb;
++
++	enum DVIN_CS_MODE cs_mode;
++	enum DVIN_SQ_MODE sq_mode;
++	enum DVIN_BW_MODE bw_mode;
++	enum DVIN_DR_MODE dr_mode;
++	enum DVIN_SY_MODE sy_mode;
++
++	/* DVIN 期望的时序（从 DTS 读，缺省 720p60） */
++	struct videotiming vt;
++	unsigned int vic;
++
++	struct delayed_work bringup_work;
++	struct delayed_work swing_work;	/* 输出稳住 15.7s 后抬 TMDS 幅度（原厂 15.720s） */
++	struct delayed_work paint_work;	/* 点亮后 5s 画一次开机画面 */
++	struct delayed_work health_work;	/* 点亮后 20s 显示自检：读数异常才自愈 */
++};
++
++static const struct regmap_config ms7210_regmap_config = {
++	.reg_bits = 16,
++	.val_bits = 8,
++
++	.cache_type = REGCACHE_NONE,
++};
++
++static inline unsigned int ms7210_swap_reg(unsigned int reg)
++{
++	return (reg >> 8) | (reg << 8);
++}
++
++static int ms7210_write(struct ms7210 *ms, unsigned int reg, unsigned int val)
++{
++	reg = ms7210_swap_reg(reg);
++	return regmap_write(ms->regmap, reg, val);
++}
++
++static int ms7210_read(struct ms7210 *ms, unsigned int reg,
++		       unsigned int *val)
++{
++	reg = ms7210_swap_reg(reg);
++	return regmap_read(ms->regmap, reg, val);
++}
++
++static int ms7210_update_bits(struct ms7210 *ms, unsigned int reg,
++			      unsigned int mask, unsigned int val)
++{
++	reg = ms7210_swap_reg(reg);
++	return regmap_update_bits(ms->regmap, reg, mask, val);
++}
++
++static int ms7210_write16(struct ms7210 *ms, unsigned int reg, unsigned int val)
++{
++	int err;
++
++	if ((err = ms7210_write(ms, reg, val)) < 0)
++		return err;
++
++	return ms7210_write(ms, reg + 1, val >> 8);
++}
++
++/*
++ * 原厂「输入实测」的真实写法（反汇编 0xc06c00c4 / 0xc06c0108）：
++ *
++ * 全部来自 kernel.img 反汇编（Android boot.img 里的 Image，vaddr 0xc0408000 起）：
++ *   0xc06c00c4  单通道测量：write8(0x1207, ((ch << 4) | 0x01) & 0xf1)
++ *                           write8(0x1237, 0x01)
++ *                           然后 read16(0x1208)、read16(0x120a)
++ *   0xc06c0108  依次测 ch 0/1/2，把三个 16 位结果存进结构体 r4[0]/r4[2]/r4[4]
++ *   0xc06c2288  freq = (read8(0x001e) * 2700) >> 12          (0xa8c = 2700)
++ *   0xc06c2714  stable = (ch2 > 49) && (ch1 > 49) && (ch0 >= ch2) && (freq <= 500)
++ *   0xc06c31e0  轮询线程只在 stable 从 0 变 1 的上升沿才真正拉起 TX
++ *
++ * 关键点：0x1207 的 bit0 是检测使能，原厂写进去的值恒带 bit0=1（0x01/0x11/0x21）。
++ * 我们之前照「0x1207=0x10」写（bit0=0），等于把检测引擎一直关着，
++ * 所以 RD0..2 永远是 0 —— 那是我们自己量不出，不是芯片没收到。
++ */
++static unsigned int ms7210_read16(struct ms7210 *ms, unsigned int reg)
++{
++	unsigned int lo = 0, hi = 0;
++
++	ms7210_read(ms, reg, &lo);
++	ms7210_read(ms, reg + 1, &hi);
++
++	return (lo & 0xff) | ((hi & 0xff) << 8);
++}
++
++static unsigned int ms7210_dvin_measure_ch(struct ms7210 *ms, unsigned int ch)
++{
++	ms7210_write(ms, MS7210_DVIN_HVDET_REG, ((ch << 4) | 0x01) & 0xf1);
++	ms7210_write(ms, MS7210_DVIN_RD_TRIG_REG, 0x01);
++	mdelay(2);
++
++	return ms7210_read16(ms, MS7210_DVIN_HVDET_RD0_REG);
++}
++
++static void ms7210_dvin_measure_dump(struct ms7210 *ms, const char *tag)
++{
++	struct device *dev = &ms->i2c->dev;
++	unsigned int v0, v1, v2, fraw = 0, freq, stable;
++
++	v0 = ms7210_dvin_measure_ch(ms, 0);
++	v1 = ms7210_dvin_measure_ch(ms, 1);
++	v2 = ms7210_dvin_measure_ch(ms, 2);
++	ms7210_read(ms, MS7210_MISC_FREQ_OUT_L_REG, &fraw);
++	fraw &= 0xff;
++	freq = (fraw * 2700) >> 12;
++	stable = (freq <= 500 && v2 > 0x31 && v1 > 0x31 && v0 >= v2) ? 1 : 0;
++
++	dev_info(dev, "ms7210: DVIN meas ch0=%u ch1=%u ch2=%u freq=%u stable=%d\n",
++		 v0, v1, v2, freq, stable);
++}
++
++static int ms7210_tx_chan_write(struct ms7210 *ms, unsigned int chan,
++				 unsigned int reg, unsigned int val)
++{
++	return ms7210_write(ms, reg +
++			    chan * MS7210_HDMI_TX_CHN_REG_ADDRESS_OFST,
++			    val);
++}
++
++static int ms7210_tx_chan_update_bits(struct ms7210 *ms, unsigned int chan,
++				      unsigned int reg,
++				      unsigned int mask, unsigned int val)
++{
++	return ms7210_update_bits(ms, reg +
++				  chan * MS7210_HDMI_TX_CHN_REG_ADDRESS_OFST,
++				  mask, val);
++}
++
++static int ms7210_tx_chan_read(struct ms7210 *ms, unsigned int chan,
++			       unsigned int reg,
++			       unsigned int *val)
++{
++	return ms7210_read(ms, reg +
++			   chan * MS7210_HDMI_TX_CHN_REG_ADDRESS_OFST,
++			   val);
++}
++
++/*
++ *
++ */
++static void ms7210_hdmi_tx_phy_output_enable(struct ms7210 *ms, bool enable)
++{
++	if (enable) {
++		/* output data drive control */
++		ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++					   MS7210_HDMI_TX_PHY_DATA_DRV_REG,
++					   0x07, 0x07);
++		/* output clk drive control */
++		ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++					   MS7210_HDMI_TX_PHY_POWER_REG,
++					   0x04, 0x04);
++	} else {
++		/* output clk drive control */
++		ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++					   MS7210_HDMI_TX_PHY_POWER_REG,
++					   0x04, 0);
++		/* output data drive control */
++		ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++					   MS7210_HDMI_TX_PHY_DATA_DRV_REG,
++					   0x07, 0);
++	}
++}
++
++static void ms7210_hdmi_tx_phy_power_enable(struct ms7210 *ms,
++					    bool enable)
++{
++	/* PLL power control */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PLL_POWER_REG, 0x07,
++			   (enable) ? 0 : 0x07);
++
++	/* PHY power control */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_POWER_REG, 0x0a,
++			   (enable) ? 0x0a : 0);
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_POWER_REG, 0x20,
++				   (enable) ? 0 : 0x20);
++}
++
++/*
++ * RC25M = 27M
++ */
++static void ms7210_rc_freq_set(struct ms7210 *ms)
++{
++	ms7210_write(ms, MS7210_RC_CTRL1_REG, 0x81);
++	ms7210_write(ms, MS7210_RC_CTRL1_REG, 0x54);
++}
++
++static void ms7210_csc_config_input(struct ms7210 *ms)
++{
++	ms7210_update_bits(ms, MS7210_CSC_CTRL1_REG, 0x03, 0x10 | ms->cs_mode);
++}
++
++static int ms7210drv_dvin_mode_config(struct ms7210 *ms)
++{
++	unsigned int clk_ratio = 0;
++
++	switch (ms->cs_mode) {
++		case DVIN_CS_MODE_RGB:
++		case DVIN_CS_MODE_YUV444:
++			ms7210_update_bits(ms, MS7210_DVIN_MODE_REG, 0x07, 0x00);
++			ms->sq_mode = DVIN_SQ_MODE_SEQ;
++			break;
++		case DVIN_CS_MODE_YUV422:
++			switch (ms->bw_mode) {
++				case DVIN_BW_MODE_16_20_24BIT:
++#if 0
++					/* 16 bits */
++					ms7210_update_bits(ms, MS7210_DVIN_MODE_REG, 0x07, 0x01);
++					/* 20 bits */
++					ms7210_update_bits(ms, MS7210_DVIN_MODE_REG, 0x07, 0x02);
++#endif
++					/* 24 bits */
++					ms7210_update_bits(ms, MS7210_DVIN_MODE_REG, 0x07, 0x03);
++					break;
++				case DVIN_BW_MODE_8_10_12BIT:
++#if 0
++					/* 8 bits */
++					ms7210_update_bits(ms, MS7210_DVIN_MODE_REG, 0x07, 0x04);
++					/* 10 bits */
++					ms7210_update_bits(ms, MS7210_DVIN_MODE_REG, 0x07, 0x05);
++#endif
++					/* 12 bits */
++					ms7210_update_bits(ms, MS7210_DVIN_MODE_REG, 0x07, 0x06);
++					break;
++			}
++			break;
++	}
++
++	/* dvin_data_sel */
++	ms7210_update_bits(ms, MS7210_DVIN_SWAP_REG, 0x10, (ms->sq_mode) ? 0x00 : 0x10);
++
++	/* dvin_ddr_mode */
++	switch (ms->dr_mode) {
++		case DVIN_DR_MODE_SDR:
++			/* sdr mode */
++			ms7210_update_bits(ms, MS7210_DVIN_MODE_REG, 0x08, 0x00);
++			/* clk div2 */
++			clk_ratio = (ms->bw_mode == DVIN_BW_MODE_8_10_12BIT) ? 2 : 0;
++			break;
++		case DVIN_DR_MODE_DDR:
++			if ((ms->cs_mode != DVIN_CS_MODE_YUV422) &&
++			    (ms->bw_mode == DVIN_BW_MODE_8_10_12BIT)) {
++				/* dvin_12b444 */
++				ms7210_update_bits(ms, MS7210_DVIN_12B444_REG, 0x01, 0x01);
++			} else {
++				/* ddr mode */
++				ms7210_update_bits(ms, MS7210_DVIN_MODE_REG, 0x08, 0x08);
++				if ((ms->cs_mode == DVIN_CS_MODE_YUV422) &&
++				    (ms->bw_mode == DVIN_BW_MODE_16_20_24BIT)) {
++					/* dvin_ddr_edge_inv */
++					ms7210_update_bits(ms, MS7210_DVIN_MODE_REG, 0x10, 0x10);
++				}
++			}
++			/* clk x2 */
++			clk_ratio = (ms->bw_mode == DVIN_BW_MODE_8_10_12BIT) ? 0 : 1;
++			break;
++	}
++	ms7210_update_bits(ms, MS7210_MISC_DIG_CLK_SEL_REG, 0x03, clk_ratio);
++
++	/* dvin_sync_fmt
++	 * dvin_ccir_cut_en, dvin_bt1120_mode, dvin_bt656_mode
++	 */
++	switch (ms->sy_mode) {
++		case DVIN_SY_MODE_HSVSDE:
++			ms7210_update_bits(ms, MS7210_DVIN_SRC_SEL_REG, 0x0c, 0x04);
++			ms7210_update_bits(ms, MS7210_DVIN_MODE_REG, 0xe0, 0x00);
++			break;
++		case DVIN_SY_MODE_HSVS:
++			ms7210_update_bits(ms, MS7210_DVIN_SRC_SEL_REG, 0x0c, 0x00);
++			ms7210_update_bits(ms, MS7210_DVIN_MODE_REG, 0xe0, 0x00);
++			break;
++		case DVIN_SY_MODE_VSDE:
++		case DVIN_SY_MODE_DEONLY:
++			ms7210_update_bits(ms, MS7210_DVIN_SRC_SEL_REG, 0x0c, 0x08);
++			ms7210_update_bits(ms, MS7210_DVIN_MODE_REG, 0xe0, 0x00);
++			break;
++		case DVIN_SY_MODE_EMBEDDED:
++		case DVIN_SY_MODE_BTAT1004:
++			ms7210_update_bits(ms, MS7210_DVIN_SRC_SEL_REG, 0x0c, 0x0c);
++			ms7210_update_bits(ms, MS7210_DVIN_MODE_REG, 0xe0, 0xa0);
++			break;
++		case DVIN_SY_MODE_2XEMBEDDED:
++			ms7210_update_bits(ms, MS7210_DVIN_SRC_SEL_REG, 0x0c, 0x0c);
++			ms7210_update_bits(ms, MS7210_DVIN_MODE_REG, 0xe0,
++					((ms->bw_mode == DVIN_BW_MODE_8_10_12BIT) &&
++					 (ms->dr_mode == DVIN_DR_MODE_DDR) &&
++					 (ms->sy_mode == DVIN_SY_MODE_2XEMBEDDED)) ? 0xa0 : 0xe0);
++			break;
++	}
++	/* r_de_only_mode */
++	ms7210_update_bits(ms, MS7210_DVIN_DEONLY_REG, 0x01,
++			   (ms->sy_mode == DVIN_SY_MODE_DEONLY) ? 0x01 : 0x00);
++	/* dvin_bt_1004_mode */
++	ms7210_update_bits(ms, MS7210_DVIN_BT1004_REG, 0x01,
++			   ((ms->sy_mode == DVIN_SY_MODE_BTAT1004) ||
++			    ((ms->cs_mode == DVIN_CS_MODE_YUV422) &&
++			     (ms->bw_mode == DVIN_BW_MODE_8_10_12BIT) &&
++			     (ms->dr_mode == DVIN_DR_MODE_DDR) &&
++			     (ms->sy_mode == DVIN_SY_MODE_EMBEDDED))) ? 0x01 : 0x00);
++
++	/* dvin_deregen_en */
++	ms7210_update_bits(ms, MS7210_DVIN_SYNCOUT_FLIP_REG, 0x01,
++			   (ms->sy_mode == DVIN_SY_MODE_HSVSDE) ? 0x00 : 0x01);
++
++	return (clk_ratio == 1);
++}
++
++static int ms7210_dvin_timing_config(struct ms7210 *ms,
++		struct dvin_config *dc, struct videotiming *vt,
++		enum HDMI_CLK_REPEAT *rpt)
++{
++	unsigned int val = 0, pix_shift = 3, line_shift = 2;
++	int clkx2 = 0;
++	struct videotiming svt;
++
++	ms7210_read(ms, MS7210_MISC_DIG_CLK_SEL_REG, &val);
++	if (val & 1) {
++		clkx2 = 1;
++		vt->htotal /= *rpt;
++		vt->hsyncwidth /= *rpt;
++		vt->hoffset /= *rpt;
++		vt->hactive /= *rpt;
++		vt->pixclk /= *rpt;
++		*rpt = 0;
++	}
++
++	svt = *vt;
++
++	if (*rpt) {
++		clkx2 = 1;
++		svt.htotal /= *rpt;
++		svt.hsyncwidth /= *rpt;
++		svt.hoffset /= *rpt;
++		svt.hactive /= *rpt;
++		svt.pixclk /= *rpt;
++		*rpt = 1;
++	}
++
++	if ((dc->bw_mode == DVIN_BW_MODE_8_10_12BIT) &&
++	    (dc->dr_mode == DVIN_DR_MODE_SDR)) {
++		svt.htotal *= 2;
++		svt.hsyncwidth *= 2;
++		svt.hoffset *= 2;
++		svt.hactive *= 2;
++	}
++
++	switch (dc->sy_mode) {
++		case DVIN_SY_MODE_HSVS:
++			break;
++		case DVIN_SY_MODE_HSVSDE:
++		case DVIN_SY_MODE_VSDE:
++			pix_shift += svt.hoffset;
++			break;
++		case DVIN_SY_MODE_DEONLY:
++			pix_shift += svt.hoffset;
++			line_shift += svt.voffset;
++			break;
++		case DVIN_SY_MODE_EMBEDDED:
++			pix_shift += svt.hoffset + svt.hactive;
++			line_shift += svt.voffset + svt.vactive / ((svt.polarity & 0x01) ? 1 : 2);
++			break;
++		case DVIN_SY_MODE_2XEMBEDDED:
++			pix_shift += svt.hoffset + svt.hactive + 4;
++			line_shift += svt.voffset + svt.vactive / ((svt.polarity & 0x01) ? 1 : 2);
++			break;
++		case DVIN_SY_MODE_BTAT1004:
++			pix_shift += svt.hoffset + svt.hactive - 2;
++			line_shift += svt.voffset + svt.vactive / ((svt.polarity & 0x01) ? 1 : 2);
++			break;
++	}
++
++	ms7210_write16(ms, MS7210_DVIN_HT_L_REG, svt.htotal);
++	ms7210_write16(ms, MS7210_DVIN_VT_L_REG, svt.vtotal);
++	ms7210_write16(ms, MS7210_DVIN_PXL_SHIFT_L_REG, pix_shift);
++	ms7210_write16(ms, MS7210_DVIN_LN_SHIFT_L_REG, line_shift);
++	ms7210_write16(ms, MS7210_DVIN_HSW_L_REG, svt.hsyncwidth);
++	ms7210_write16(ms, MS7210_DVIN_VSW_L_REG, svt.vsyncwidth);
++	ms7210_write16(ms, MS7210_DVIN_HDE_ST_L_REG, svt.hoffset);
++	ms7210_write16(ms, MS7210_DVIN_HDE_SP_L_REG, svt.hoffset + svt.hactive);
++	ms7210_write16(ms, MS7210_DVIN_VDE_OST_L_REG, svt.voffset);
++	ms7210_write16(ms, MS7210_DVIN_VDE_OSP_L_REG,
++		       svt.voffset + svt.vactive /
++		       ((svt.polarity & 0x01) ? 1 : 2));
++	ms7210_write16(ms, MS7210_DVIN_VDE_EST_L_REG,
++			svt.voffset + svt.vtotal / 2 + 1);
++	ms7210_write16(ms, MS7210_DVIN_VDE_ESP_L_REG,
++			svt.voffset + svt.vtotal / 2 + svt.vactive / 2 + 1);
++
++	ms7210_update_bits(ms, MS7210_DVIN_SYNCIN_FLIP_REG,
++			0x01, (svt.polarity & 0x02) ? 0x00 : 0x01); /* hsync */
++	ms7210_update_bits(ms, MS7210_DVIN_SYNCIN_FLIP_REG,
++			0x02, (svt.polarity & 0x04) ? 0x00 : 0x02); /* vsync */
++	ms7210_update_bits(ms, MS7210_DVIN_SYNCOUT_FLIP_REG,
++			0x10, (svt.polarity & 0x02) ? 0x00 : 0x10); /* hsync */
++	ms7210_update_bits(ms, MS7210_DVIN_SYNCOUT_FLIP_REG,
++			0x20, (svt.polarity & 0x04) ? 0x00 : 0x20); /* vsync */
++	ms7210_update_bits(ms, MS7210_DVIN_SYNCOUT_FLIP_REG,
++			0x04, (svt.polarity & 0x01) ? 0x04 : 0x00); /* de */
++
++	return clkx2;
++}
++
++static void ms7210_hdmi_tx_phy_set_clk_ratio(struct ms7210 *ms, int ratio)
++{
++	unsigned int v = 0;
++
++	switch (ratio) {
++		case 0:
++			v = 0;
++			break;
++		case 1:   /* x2 clk */
++			v = 0x04;
++			break;
++		case 2:   /* 1/2 clk */
++			v = 0x40;
++			break;
++	}
++	ms7210_update_bits(ms, MS7210_HDMI_TX_PLL_CTRL11_REG, 0x44, v);
++}
++
++/*
++ * 0 = floating
++ * 1 = pull up
++ * 2 = pull down
++ */
++static void ms7210_dig_pads_pull_set(struct ms7210 *ms, unsigned int pull)
++{
++	ms7210_update_bits(ms, MS7210_IO_CTRL3_REG, 0x30, (pull & 3) << 4);
++}
++
++/*
++ * 0 = i2s
++ * 1 = spdif & mclk
++ * 2 = spdif
++ */
++static void ms7210_misc_audio_pad_in_spdif(struct ms7210 *ms, unsigned int spdif)
++{
++	if (spdif == 2) {
++		/* aupll sel xtal */
++		ms7210_update_bits(ms, MS7210_RX_PLL_SEL_REG, 0x0c, 0x0c);
++		ms7210_update_bits(ms, MS7210_AUPLL_CTRL2_REG, 0x10, 0x10);
++		/* audio clk enable */
++		ms7210_update_bits(ms, MS7210_CLK_CTRL1_REG, 0x01, 0x01);
++		/* aupll */
++		/* power down */
++		ms7210_update_bits(ms, MS7210_AUPLL_PWR_REG, 0x02, 0x00);
++		ms7210_update_bits(ms, MS7210_AUPLL_PWR_REG, 0x01, 0x01);
++		/* M */
++		ms7210_update_bits(ms, MS7210_AUPLL_M_REG, 0xff, 0x1c);
++		/* spdiv div */
++		ms7210_update_bits(ms, MS7210_AUPLL_CFG_CTRL_REG, 0xc0, 0x40);
++		/* power on */
++		ms7210_update_bits(ms, MS7210_AUPLL_PWR_REG, 0x01, 0x00);
++
++		udelay(100);
++
++		ms7210_update_bits(ms, MS7210_AUPLL_PWR_REG, 0x02, 0x02);
++		/* clk sel cdr */
++		ms7210_update_bits(ms, MS7210_CLK_CTRL5_REG, 0x03, 0x03);
++	} else {
++		/* clk sel pad */
++		ms7210_update_bits(ms, MS7210_CLK_CTRL5_REG, 0x03, 0x00);
++		if (spdif)
++			ms7210_update_bits(ms, MS7210_CLK_CTRL5_REG, 0x04, 0x04);
++	}
++	ms7210_update_bits(ms, MS7210_PINMUX_REG, 0x18, spdif << 3);
++}
++
++static void ms7210_hdmi_tx_shell_set_audio_mode(struct ms7210 *ms, int audio_mode)
++{
++	switch (audio_mode) {
++		case HDMI_AUD_MODE_AUDIO_SAMPLE:
++			ms7210_update_bits(ms,
++					MS7210_HDMI_TX_AUDIO_CFG_REG +
++					ms->hdmi_tx_chan * MS7210_HDMI_TX_CHN_REG_ADDRESS_OFST,
++					0x01, 0x00);
++			break;
++		case HDMI_AUD_MODE_HBR:
++			/* spdif_cdr_sw_rstb */
++			ms7210_update_bits(ms, MS7210_HDMI_TX_MISC_RST_CTRL1_REG, 0x02, 0x02);
++
++			ms7210_update_bits(ms,
++					MS7210_HDMI_TX_AUDIO_CFG_REG +
++					ms->hdmi_tx_chan * MS7210_HDMI_TX_CHN_REG_ADDRESS_OFST,
++					0x01, 0x01);
++			break;
++		case HDMI_AUD_MODE_DSD:
++			/* dsd_sw_rstb */
++			ms7210_update_bits(ms, MS7210_HDMI_TX_MISC_RST_CTRL1_REG, 0x01, 0x01);
++
++			ms7210_update_bits(ms,
++					MS7210_HDMI_TX_AUDIO_CFG_REG +
++					ms->hdmi_tx_chan * MS7210_HDMI_TX_CHN_REG_ADDRESS_OFST,
++					0x01, 0x00);
++			break;
++		case HDMI_AUD_MODE_DST:
++			ms7210_update_bits(ms,
++					MS7210_HDMI_TX_AUDIO_CFG_REG +
++					ms->hdmi_tx_chan * MS7210_HDMI_TX_CHN_REG_ADDRESS_OFST,
++					0x01, 0x01);
++			break;
++
++		default:
++			break;
++	}
++}
++
++static void ms7210_hdmi_tx_clk_sel(struct ms7210 *ms, unsigned int sel)
++{
++	switch (sel) {
++		case 0:
++			/* clk from rx */
++			ms7210_update_bits(ms, MS7210_MISC_CLK_CTRL4_REG,
++					   0x0c, 1 << 2);
++			break;
++		case 1:
++			/* clk form dvin */
++			ms7210_update_bits(ms, MS7210_MISC_CLK_CTRL4_REG,
++					   0x0d, (2 << 2) | 0x01);
++			ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++						   MS7210_HDMI_TX_PLL_CTRL1_REG,
++						   0x18, 0 << 3);
++			break;
++	}
++}
++
++static void ms7210_hdmi_tx_phy_set_clk(struct ms7210 *ms, unsigned int clk)
++{
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PLL_TRIG_REG, 0x01);
++	/* delay > 100us for PLLV clk stable */
++	mdelay(10);
++}
++
++static void ms7210_hdmi_tx_phy_init(struct ms7210 *ms, unsigned int tmds)
++{
++	unsigned int main_po, post_po;
++
++	/* tmds_clk > 200MHz */
++	main_po = (tmds > 20000) ? 9 : 4;
++	post_po = (tmds > 20000) ? 9 : 7;
++
++	/* PLL init, use Hardware auto mode. */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PLL_CFG_SEL_REG, 0x07, 0x00);
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PLL_CTRL1_REG, 0x01, 0x01);
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PLL_CTRL4_REG, 0x08, 0x08);
++	/* misc clk and reset */
++	ms7210_update_bits(ms, MS7210_HDMI_TX_MISC_ACLK_SEL_REG, 0xf0, 0xf0);
++	ms7210_update_bits(ms, MS7210_HDMI_TX_MISC_RST_CTRL1_REG, 0xf0, 0xf0);
++
++	/* clk drive */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_MAIN_PREC_2_REG,
++				   0x70, 4 << 4); /* clk main pre */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_MAIN_POC_2_REG,
++				   0xf0, 2 << 4); /* clk main po */
++
++	/* data0 drive */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_MAIN_PRE0_1_REG,
++				   0x07, 4 << 0); /* data main pre */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_MAIN_PO0_1_REG,
++				   0x0f, main_po << 0); /* data main po,  9 */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_POST_PRE_REG,
++				   0x01, 1 << 0); /* data post pre */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_POST_PO0_1_REG,
++				   0x0f, post_po << 0); /* data post po, 9 */
++
++	/* data1 drive */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_MAIN_PRE0_1_REG,
++				   0x70, 4 << 4); /* data main pre */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_MAIN_PO0_1_REG,
++				   0xf0, main_po << 4); /* data main po */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_POST_PRE_REG,
++				   0x02, 1 << 1); /* data post pre */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_POST_PO0_1_REG,
++				   0xf0, post_po << 4); /* data post po */
++
++	/* data2 drive */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_MAIN_PREC_2_REG,
++				   0x07, 4 << 0); /* data main pre */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_MAIN_POC_2_REG,
++				   0x07, main_po << 0); /* data main po */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_POST_PRE_REG,
++				   0x04, 1 << 2); /* data post pre */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_POST_PO2_REG,
++				   0x0f, post_po << 0); /* data post po */
++
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++			MS7210_HDMI_TX_PLL_POWER_REG, 0x20);
++
++	if ((tmds / 100) > 100) {
++		ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PLL_CTRL6_REG,
++				0x04, 0x04);
++		ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PHY_POWER_REG,
++				0x40, 0x40);
++		ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PHY_MAIN_PO0_1_REG, 0xdd);
++		ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PHY_MAIN_POC_2_REG, 0x0d);
++		ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PHY_POST_PO0_1_REG, 0x88);
++		ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PHY_POST_PO2_REG, 0x08);
++	} else {
++		ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PLL_CTRL6_REG, 0x04, 0x00);
++		ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PHY_POWER_REG, 0x40, 0x00);
++		ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PHY_MAIN_PO0_1_REG, 0x11);
++		ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PHY_MAIN_POC_2_REG, 0x01);
++		ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PHY_POST_PO0_1_REG, 0x11);
++		ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_PHY_POST_PO2_REG, 0x01);
++	}
++
++	/* HBR audio mode clk config, spdif div clk, expected value.
++	 * The bigger the better.
++	 * But do not greater than 350MHz
++	 */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PLL_CTRL5_REG,
++				   0x03, 0x02);
++}
++
++static void ms7210_misc_freqm_pclk_enable(struct ms7210 *ms)
++{
++	ms7210_write(ms, MS7210_MISC_FREQ_CTRL_REG, 0x07);
++}
++
++static int ms7210_hdmi_tx_shell_timing_stable(struct ms7210 *ms)
++{
++	unsigned int val;
++
++	ms7210_tx_chan_read(ms, ms->hdmi_tx_chan,
++			    MS7210_HDMI_TX_SHELL_CTS_STABLE_REG, &val);
++	return val & 0x10;
++}
++
++/*
++ * 等 CTS stable 的上升沿，语义照原厂轮询线程（0xc06c31e0）：
++ *   stable 从 0 变 1 的那一刻，才整段再拉一次 program。
++ * 原厂是线程里一直轮询，不是开机后固定采一两个点；本驱动早期只采两次，
++ * 实机出现过两种相反的情况：
++ *   A. 第一次采到 stable、550ms 后再采却掉了 —— 采样时机错过上升沿；
++ *   B. 第一次没 stable、之后一直没 stable —— 再也没有人做第二遍 program，屏一直黑。
++ * 这里改成有界轮询：命中上升沿就返回"已等了多少毫秒"，始终没稳返回 -1。
++ */
++static int ms7210_wait_cts_stable(struct ms7210 *ms, unsigned int step_ms,
++				  unsigned int max_ms)
++{
++	unsigned int waited = 0;
++
++	while (waited <= max_ms) {
++		if (ms7210_hdmi_tx_shell_timing_stable(ms))
++			return (int)waited;
++		msleep(step_ms);
++		waited += step_ms;
++	}
++	return -1;
++}
++
++static void ms7210_hdmi_tx_hdcp_enable(struct ms7210 *ms, bool enable)
++{
++	if (enable) {
++		ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				      MS7210_HDMI_TX_HDCP_CONTROL_REG, 0x0b);
++	} else {
++		ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				      MS7210_HDMI_TX_HDCP_CONTROL_REG, 0x04);
++		ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				      MS7210_HDMI_TX_HDCP_CONTROL_REG, 0x00);
++	}
++}
++
++static void ms7210_hdmi_tx_shell_set_gcp_packet_avmute(struct ms7210 *ms,
++						       bool mute)
++{
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_SHELL_CTRL_REG, 0x80,
++				   (mute) ? 0x80 : 0x00);
++}
++
++static void ms7210_csc_config_output(struct ms7210 *ms, enum HDMI_CS cs)
++{
++	unsigned int c;
++
++	switch (cs) {
++		case HDMI_RGB:
++			c = 0;
++			break;
++		case HDMI_YCBCR444:
++			c = 1;
++			break;
++		case HDMI_YCBCR422:
++			c = 2;
++			break;
++		default:
++			c = 3;
++			break;
++	}
++	ms7210_update_bits(ms, MS7210_CSC_CTRL1_REG, 0x0c, c << 2);
++}
++
++static void ms7210_hdmi_tx_shell_reset_enable(struct ms7210 *ms, bool en)
++{
++	/* video and audio reset */
++	ms7210_update_bits(ms, MS7210_HDMI_TX_MISC_HDMI_RST_REG,
++			   0x11 << ms->hdmi_tx_chan,
++			   (en) ? 0x00 : (0x11 << ms->hdmi_tx_chan));
++}
++
++static void ms7210_hdmi_tx_shell_init(struct ms7210 *ms)
++{
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_VOLUME_CFG0_REG, 0x01, 0x01);
++
++	/* video and audio clk enable */
++	ms7210_update_bits(ms, MS7210_HDMI_TX_MISC_HDMI_CLK_REG,
++			   0x11 << ms->hdmi_tx_chan,
++			   0x11 << ms->hdmi_tx_chan);
++
++	/*  audio */
++	ms7210_update_bits(ms, MS7210_HDMI_TX_MISC_AUD_CTRL, 0x0f, 0x00);
++	/*  audio enable */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_AUDIO_RATE_REG, 0x80, 0x80);
++}
++
++static void ms7210_hdmi_tx_shell_set_hdmi_out(struct ms7210 *ms, bool hdmi_out)
++{
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_SHELL_DVI_REG,
++				   0x01, (hdmi_out) ? 0x00 : 0x01);
++}
++
++static void ms7210_hdmi_tx_shell_set_clk_repeat(struct ms7210 *ms, unsigned int rpt)
++{
++	if (rpt > HDMI_X10CLK)
++		rpt = HDMI_X1CLK;
++
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_SHELL_MODE_REG,
++				   0x30, rpt << 4);
++}
++
++static void ms7210_hdmi_tx_shell_set_color_space(struct ms7210 *ms, unsigned int cs)
++{
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_SHELL_MODE_REG,
++				   0xc0, cs << 6);
++}
++
++static void ms7210_hdmi_tx_shell_set_color_depth(struct ms7210 *ms, unsigned int depth)
++{
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_SHELL_MODE_REG,
++				   0x04, (depth > 0) ? 0x04 : 0x00);
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_SHELL_MODE_REG,
++				   0x03, depth);
++}
++
++static void ms7210_hdmi_tx_shell_set_audio_rate(struct ms7210 *ms, unsigned int audio_rate)
++{
++	switch (audio_rate) {
++		case HDMI_AUD_RATE_96K:
++			ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++						   MS7210_HDMI_TX_AUDIO_RATE_REG, 0x7F, 0x02);
++			break;
++
++		case HDMI_AUD_RATE_32K:
++			ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++						   MS7210_HDMI_TX_AUDIO_RATE_REG, 0x7F, 0x40);
++			break;
++
++		case HDMI_AUD_RATE_88K2:
++			ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++						   MS7210_HDMI_TX_AUDIO_RATE_REG, 0x7F, 0x10);
++			break;
++
++		case HDMI_AUD_RATE_176K4: 
++			ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++						   MS7210_HDMI_TX_AUDIO_RATE_REG, 0x7F, 0x08);
++			break;
++
++		case HDMI_AUD_RATE_192K:
++			ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++						   MS7210_HDMI_TX_AUDIO_RATE_REG, 0x7F, 0x01);
++			break;        
++
++		case HDMI_AUD_RATE_44K1:
++		case HDMI_AUD_RATE_48K:
++		default:
++			ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++						   MS7210_HDMI_TX_AUDIO_RATE_REG, 0x7F, 0x04);
++			break; 
++	}
++}
++
++static void ms7210_hdmi_tx_shell_set_audio_bits(struct ms7210 *ms,
++					        unsigned int audio_bits)
++{
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_AUDIO_CFG_I2S_REG,
++				   0x30, audio_bits ? 0x00 : 0x10);
++}
++
++static void ms7210_hdmi_tx_shell_set_audio_channels(struct ms7210 *ms,
++						    unsigned int audio_channels)
++{
++	if (audio_channels <= HDMI_AUD_2CH)
++		audio_channels = 0x01;
++	else if (audio_channels <= HDMI_AUD_4CH)
++		audio_channels = 0x03;
++	else if (audio_channels <= HDMI_AUD_6CH)
++		audio_channels = 0x07;
++	else
++		audio_channels = 0x0f;
++
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_AUDIO_CH_EN_REG,
++				   0x0f, audio_channels);
++}
++
++static void ms7210_hdmi_tx_shell_set_video_infoframe(struct ms7210 *ms,
++						     struct hdmi_config *hc)
++{
++	int i;
++	u8 frame[14];
++
++	/* "AVI packet is enabled, active is high" */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_SHELL_CTRL_REG, 0x40, 0x00);
++
++	memset(frame, 0, sizeof(frame));
++
++	frame[1] = ((hc->color_space << 5) & 0x60) |
++		   0x10 | /* Active Format Information Present, Active */
++		   (hc->scan_info & 0x03);
++
++	if (hc->colorimetry == HDMI_COLORIMETRY_601) {
++		frame[2] = 0x40;
++	} else if ((hc->colorimetry == HDMI_COLORIMETRY_709) || (hc->colorimetry == HDMI_COLORIMETRY_1120)) {
++		frame[2] = 0x80;
++	} else if (hc->colorimetry == HDMI_COLORIMETRY_XVYCC601) {
++		frame[2] = 0xc0;
++		frame[3] &= ~0x70;
++	} else if (hc->colorimetry == HDMI_COLORIMETRY_XVYCC709) {
++		frame[2] = 0xc0;
++		frame[3] = 0x10;
++	} else {
++		frame[2] &= ~0xc0;
++		frame[3] &= ~0x70;
++	}
++
++	if (hc->aspect_ratio == HDMI_4X3)
++		frame[2] |= 0x10;
++	else if (hc->aspect_ratio == HDMI_16X9)
++		frame[2] |= 0x20;
++
++	/* R3...R0, default to 0x08
++	   Same as coded frame aspect ratio.*/
++	frame[2] |= 0x08;
++
++	/* According to HDMI1.3 spec. VESA mode should be set to 0 */
++	if (hc->vic >= 64)
++		frame[4] = 0;
++	else
++		frame[4] = hc->vic;
++
++	frame[5] = hc->clk_rpt;
++
++	/* Calculate the check-sum */
++	frame[0] = 0x82 + 0x02 + 0x0D;
++	for (i = 1; i < 14; i++)
++		frame[0] += frame[i];
++
++	frame[0] = 0x100 - frame[0];
++	/* Write data into hdmi shell. */
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_INFO_TYPE_REG, 0x82);
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_INFO_VER_REG, 0x02);
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_INFO_LEN_REG, 0x0D);
++
++	for (i = 0; i < 14; i++)
++		ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_INFO_PACK_REG, frame[i]);
++
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_CTRL_REG, 0x40, 0x40);
++}
++
++static void ms7210_hdmi_tx_shell_set_audio_infoframe(struct ms7210 *ms,
++						     struct hdmi_config *hc)
++{
++	int i;
++	u8 frame[14];
++
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_SHELL_CTRL_REG, 0x20, 0x00);
++
++	memset(frame, 0, sizeof(frame));
++	frame[0] = 0x84;
++	frame[1] = 0x01;
++	frame[2] = 0x0A;
++	frame[3] = 0x84 + 0x01 + 0x0A;
++	frame[4] = hc->audio_channels;
++	frame[5] = 0;
++	frame[7] = hc->audio_speaker_locations;
++	/* Calculate the checksum */
++	for (i = 4; i < 14; i ++)
++		frame[3] += frame[i];
++
++	frame[3] = 0x100 - frame[3];
++	/* Write packet info. */
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_INFO_TYPE_REG, frame[0]);
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_INFO_VER_REG, frame[1]);
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_INFO_LEN_REG, frame[2]);
++
++	for (i = 3; i < 14; i ++)
++		ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_INFO_PACK_REG, frame[i]);
++
++	/* open the 'cfg_audio_en_o", tell the hw infoframe is ready. */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_CTRL_REG, 0x20, 0x20);
++}
++
++static void ms7210_hdmi_tx_shell_set_vendor_specific_infoframe(struct ms7210 *ms,
++							       struct hdmi_config *hc)
++{
++	int i;
++	u8 frame[32];
++
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_CFG_REG, 0x01, 0x00);
++
++	memset(frame, 0, sizeof(frame));
++
++	frame[0] = 0x81;
++	frame[1] = 0x01;
++	frame[2] = 0x1B;
++	frame[3] = 0x81 + 0x01 + 0x1B;
++	/* 24bit IEEE */
++	frame[4] = 0x03;
++	frame[5] = 0x0C;
++	frame[6] = 0x00;
++	/* HDMI_VIDEO_FORMAT */
++	frame[7] = hc->video_format << 5;
++	/* HDMI_VIC */
++	frame[8] = hc->h4Kx2K_vic;
++
++	/* Calculate the checksum */
++	for (i = 4; i < 31; i ++)
++		frame[3] += frame[i];
++
++	frame[3] = 0x100 - frame[3];
++
++	/* Write packet info. */
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_INFO_TYPE_REG, frame[0]);
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_INFO_VER_REG, frame[1]);
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_INFO_LEN_REG, frame[2]);
++
++	for (i = 3; i < 31; i ++)
++		ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_INFO_PACK_REG, frame[i]);
++
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				MS7210_HDMI_TX_SHELL_CFG_REG, 0x01, 0x01);
++}
++
++static void ms7210_hdmi_tx_shell_video_mute_enable(struct ms7210 *ms,
++						   bool en)
++{
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				  MS7210_HDMI_TX_SHELL_AVMUTE_REG,
++				  0x02, en ? 0x02 : 0x00);
++}
++
++static void ms7210_hdmi_tx_shell_audio_mute_enable(struct ms7210 *ms,
++						   bool en)
++{
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_SHELL_AVMUTE_REG,
++				   0x04, en ? 0x04 : 0x00);
++}
++
++static void ms7210_dvin_clk_reset_release(struct ms7210 *ms, bool release)
++{
++	if (release) {
++		ms7210_update_bits(ms, MS7210_MISC_DVIN_ENABLE_REG, 0x04, 0x04);
++		ms7210_update_bits(ms, MS7210_MISC_DVIN_RESET_REG, 0x01, 0x01);
++	} else {
++		ms7210_update_bits(ms, MS7210_MISC_DVIN_RESET_REG, 0x01, 0x00);
++		ms7210_update_bits(ms, MS7210_MISC_DVIN_ENABLE_REG, 0x04, 0x00);
++	}
++}
++
++static void ms7210_hdmi_tx_phy_config(struct ms7210 *ms, unsigned int video_clk)
++{
++	ms7210_hdmi_tx_clk_sel(ms, 1);
++
++	ms7210_hdmi_tx_phy_init(ms, video_clk);
++	ms7210_hdmi_tx_phy_power_enable(ms, true);
++	/* delay > 100us for PLLV power stable */
++	mdelay(10);
++	ms7210_hdmi_tx_phy_set_clk(ms, video_clk);
++}
++
++static void ms7210_hdmi_tx_shell_config(struct ms7210 *ms,
++					struct hdmi_config *hc)
++{
++	ms7210_hdmi_tx_shell_reset_enable(ms, true);
++	ms7210_hdmi_tx_shell_init(ms);
++	ms7210_hdmi_tx_shell_set_hdmi_out(ms, hc->hdmi_flag);
++	ms7210_hdmi_tx_shell_set_clk_repeat(ms, hc->clk_rpt);
++
++	/* if input is YUV422 and deep color mode, color space must set to RGB */
++	if (hc->color_space == HDMI_YCBCR422 && hc->color_depth != HDMI_COLOR_DEPTH_8BIT)
++		ms7210_hdmi_tx_shell_set_color_space(ms, HDMI_RGB);
++	else
++		ms7210_hdmi_tx_shell_set_color_space(ms, hc->color_space);
++
++	ms7210_hdmi_tx_shell_set_color_depth(ms, hc->color_depth);
++
++	ms7210_hdmi_tx_shell_set_audio_rate(ms, hc->audio_rate);
++	ms7210_hdmi_tx_shell_set_audio_bits(ms, hc->audio_bits);
++	ms7210_hdmi_tx_shell_set_audio_channels(ms, hc->audio_channels);
++
++	ms7210_hdmi_tx_shell_reset_enable(ms, false);
++
++	ms7210_hdmi_tx_shell_set_video_infoframe(ms, hc);
++	ms7210_hdmi_tx_shell_set_audio_infoframe(ms, hc);
++	if (hc->video_format)
++		ms7210_hdmi_tx_shell_set_vendor_specific_infoframe(ms, hc);
++}
++
++static void ms7210_dvin_init(struct ms7210 *ms)
++{
++	ms->cs_mode = DVIN_CS_MODE_RGB;
++	ms->bw_mode = DVIN_BW_MODE_16_20_24BIT;
++	ms->sq_mode = DVIN_SQ_MODE_NONSEQ;
++	ms->dr_mode = DVIN_DR_MODE_SDR;
++	ms->sy_mode = DVIN_SY_MODE_HSVSDE;
++
++	ms7210_rc_freq_set(ms);
++	ms7210_csc_config_input(ms);
++
++	if (ms7210drv_dvin_mode_config(ms))
++		ms7210_hdmi_tx_phy_set_clk_ratio(ms, 1);
++
++	/* all digital pads set to pull down */
++	ms7210_dig_pads_pull_set(ms, 2);
++	ms7210_misc_audio_pad_in_spdif(ms, ms->spdif);
++	ms7210_hdmi_tx_shell_set_audio_mode(ms, ms->spdif ? 1 : 0);
++	ms7210_misc_freqm_pclk_enable(ms);
++}
++
++static void ms7210_timing_config(struct ms7210 *ms,
++				 struct dvin_config *dc,
++				 struct videotiming *vt,
++				 struct hdmi_config *hc)
++{
++	int clkx2;
++
++	clkx2 = ms7210_dvin_timing_config(ms, dc, vt, &hc->clk_rpt);
++	ms7210_hdmi_tx_phy_set_clk_ratio(ms, clkx2);
++	hc->video_clk = vt->pixclk;
++}
++
++static void ms7210_hdmi_tx_output_config(struct ms7210 *ms,
++					 struct hdmi_config *hc)
++{
++	ms7210_hdmi_tx_phy_output_enable(ms, false);
++	ms7210_hdmi_tx_hdcp_enable(ms, false);
++	ms7210_hdmi_tx_shell_set_gcp_packet_avmute(ms, false);
++
++	ms7210_csc_config_output(ms, hc->color_space);
++
++	ms7210_hdmi_tx_phy_config(ms, hc->video_clk);
++	ms7210_hdmi_tx_shell_config(ms, hc);
++
++	ms7210_hdmi_tx_shell_video_mute_enable(ms, false);
++	ms7210_hdmi_tx_shell_audio_mute_enable(ms, false);
++	ms7210_hdmi_tx_phy_output_enable(ms, true);
++}
++
++static void ms7210_dvin_video_config(struct ms7210 *ms, bool release)
++{
++	ms7210_dvin_clk_reset_release(ms, release);
++}
++
++static void ms7210_power_on(struct ms7210 *ms)
++{
++	if (ms->powered)
++		return;
++
++	ms7210_dvin_init(ms);
++	ms->powered = true;
++	ms->current_edid_segment = -1;
++}
++
++static void ms7210_power_off(struct ms7210 *ms, bool force)
++{
++	if (!ms->powered && !force)
++		return;
++
++	ms7210_hdmi_tx_phy_output_enable(ms, false);
++	ms7210_hdmi_tx_phy_power_enable(ms, false);
++	ms7210_hdmi_tx_hdcp_enable(ms, false);
++	ms->powered = false;
++}
++/* ------------------------------------------------------------------ */
++/* 时序：从 DTS 读，缺省就是原厂那档 1280x720@60（dclk 74.25MHz）        */
++/* ------------------------------------------------------------------ */
++
++/*
++ * 缺省时序：1920x1080@60（CEA-861 VIC 16），与 DTS 里 panel-timing 一致。
++ * 反汇编 machine_rk30_board_init 侧的时间线里，原厂在 5.519s 定的是 1920x1080p60，
++ * dclk 148.5MHz（= GPLL 594MHz ÷ 4，RK3188 上正好能整除，不需要小数分频）。
++ * 这九个值只是 DTS 缺这一项时的兜底；正常情况由下面 ms7210_parse_dt 从 DTS 读。
++ *   htotal 2200 = 1920 + 前 88 + 同步 44 + 后 148
++ *   vtotal 1125 = 1080 + 前   4 + 同步  5 + 后  36
++ */
++#define MS7210_DEF_CLK		148500000
++#define MS7210_DEF_HTOTAL	2200
++#define MS7210_DEF_VTOTAL	1125
++#define MS7210_DEF_HACTIVE	1920
++#define MS7210_DEF_VACTIVE	1080
++#define MS7210_DEF_HS_START	2008
++#define MS7210_DEF_HS_END	2052
++#define MS7210_DEF_VS_START	1084
++#define MS7210_DEF_VS_END	1089
++
++static void ms7210_parse_dt(struct ms7210 *ms)
++{
++	struct device *dev = &ms->i2c->dev;
++	struct device_node *np = dev->of_node;
++	u32 clk = MS7210_DEF_CLK;
++	u32 htotal = MS7210_DEF_HTOTAL, vtotal = MS7210_DEF_VTOTAL;
++	u32 ha = MS7210_DEF_HACTIVE, va = MS7210_DEF_VACTIVE;
++	u32 hs = MS7210_DEF_HS_START, he = MS7210_DEF_HS_END;
++	u32 vs = MS7210_DEF_VS_START, ve = MS7210_DEF_VS_END;
++	u32 vic = 4;
++	u32 div;
++
++	of_property_read_u32(np, "ms,pixel-clock", &clk);
++	of_property_read_u32(np, "ms,htotal", &htotal);
++	of_property_read_u32(np, "ms,vtotal", &vtotal);
++	of_property_read_u32(np, "ms,hactive", &ha);
++	of_property_read_u32(np, "ms,vactive", &va);
++	of_property_read_u32(np, "ms,hsync-start", &hs);
++	of_property_read_u32(np, "ms,hsync-end", &he);
++	of_property_read_u32(np, "ms,vsync-start", &vs);
++	of_property_read_u32(np, "ms,vsync-end", &ve);
++	of_property_read_u32(np, "ms,vic", &vic);
++
++	ms->vic = vic;
++
++	ms->vt.hactive = ha;
++	ms->vt.vactive = va;
++	ms->vt.htotal = htotal;
++	ms->vt.vtotal = vtotal;
++	ms->vt.pixclk = clk / 10000;			/* 单位 10kHz */
++	ms->vt.hoffset = hs - ha;
++	ms->vt.voffset = vs - va;
++	ms->vt.hsyncwidth = he - hs;
++	ms->vt.vsyncwidth = ve - vs;
++
++	div = htotal * vtotal;
++	ms->vt.vfreq = div ? (u32)div_u64((u64)clk * 100, div) : 0;	/* 0.01Hz */
++
++	ms->vt.polarity = 0;
++	if (of_property_read_bool(np, "ms,hsync-negative"))
++		ms->vt.polarity |= 2;
++	if (of_property_read_bool(np, "ms,vsync-negative"))
++		ms->vt.polarity |= 4;
++
++	dev_info(dev,
++		 "timing in: %ux%u@%u.%02u clock %uHz total %ux%u hoff %u voff %u hsw %u vsw %u pol 0x%02x vic %u\n",
++		 ha, va, ms->vt.vfreq / 100, ms->vt.vfreq % 100, clk,
++		 htotal, vtotal, ms->vt.hoffset, ms->vt.voffset,
++		 ms->vt.hsyncwidth, ms->vt.vsyncwidth, ms->vt.polarity, vic);
++}
++
++static void ms7210_colorimetry(struct ms7210 *ms, struct hdmi_config *hc)
++{
++	switch (ms->vic) {
++	case 2: case 3: case 6: case 7:
++	case 17: case 18: case 21: case 22:
++		hc->colorimetry = HDMI_COLORIMETRY_601;
++		break;
++	default:
++		hc->colorimetry = HDMI_COLORIMETRY_709;
++		break;
++	}
++}
++
++/* 把芯片配成：24bit RGB 输入 / SDR / H+V+DE 分离同步，输出对应时序的 HDMI */
++/* 原厂 Android 的 custom_boot.sh 里有一句
++ *     ms7210_hdmi_set_swing, enable = 1!!!
++ * 说明这块板子的 TMDS 输出必须用「强档」才够幅度。厂商 phy_init 只在
++ * pixclk > 100MHz 时才自动用这组值，720p(74.25MHz) 走的是弱档
++ * （MAIN_PO=0x11/POST_PO=0x11、PLL_CTRL6 bit2=0、PHY_POWER bit6=0）。
++ * 这里把高频档那组幅度/预加重/带宽位无条件写进去，等价于 Android 的 set_swing(1)。 */
++static void ms7210_hdmi_tx_set_swing(struct ms7210 *ms)
++{
++	/* 预加重：post pre 三位全开，main pre 4/4 */
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_POST_PRE_REG, 0x07, 0x07);
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_MAIN_PRE0_1_REG, 0x77, 0x44);
++	ms7210_tx_chan_update_bits(ms, ms->hdmi_tx_chan,
++				   MS7210_HDMI_TX_PHY_MAIN_PREC_2_REG, 0x77, 0x44);
++	/* 主级/后级 PO（驱动幅度）——厂商高频档就是这四组值 */
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++			     MS7210_HDMI_TX_PHY_MAIN_PO0_1_REG, 0xdd);
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++			     MS7210_HDMI_TX_PHY_MAIN_POC_2_REG, 0x0d);
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++			     MS7210_HDMI_TX_PHY_POST_PO0_1_REG, 0x88);
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan,
++			     MS7210_HDMI_TX_PHY_POST_PO2_REG, 0x08);
++}
++
++/*
++ * 原厂 Android 内核（boot.img 里的 Image，基址 0xc0408000）做过、而厂商 Linux
++ * 驱动一条都没做的写入。逐条对应指令地址：
++ *   0xc09f2c4c  写 0x0003 = 0x5a   → 0xc09f2c5c 读回（原厂 max7210_hdmi_probe）
++ *   0xc09f2c74  写 0x1000 = 0x5a   → 0xc09f2c84 读回（0x1000 原本是 0x27）
++ *   0xc06c05bc  ms7210_dvin_phase_adjust(a,b) = update_bits(0x1281, 0x07, (a<<2)|(b&3))
++ *               全镜像里 0x1281 只有这一个写入点；原厂唯一实参 (1,1) ⇒ bit[2:0]=0b101
++ *               调用现场 0xc09f2c9c / 0xc09f2cd8：先关 DVIN、写相位、再开 DVIN
++ *   0xc09f2ce0  0x0934 = 0x29
++ *   0xc09f2cf0  0x0913 = 0x03
++ *   0xc09f2d4c  0x0930 = 0x23
++ *   0xc09f2d5c  0x0932 = 0x11
++ * 这四组写完全部照抄原厂顺序，只在 program() 最前面执行一次，不额外增加刷机次数。
++ */
++static void ms7210_android_extra_init(struct ms7210 *ms)
++{
++	struct device *dev = &ms->i2c->dev;
++	unsigned int a = 0, b = 0, c = 0, d = 0, e = 0, f = 0, g = 0;
++
++	ms7210_read(ms, 0x0003, &a);
++	ms7210_read(ms, 0x1000, &b);
++	ms7210_read(ms, 0x1281, &c);
++	dev_err(dev, "149 write-before: 0003=%02x 1000=%02x 1281=%02x (vendor 1000 was 27)\n",
++		a, b, c);
++
++	ms7210_write(ms, 0x0003, 0x5a);
++	ms7210_write(ms, 0x1000, 0x5a);
++	ms7210_read(ms, 0x0003, &a);
++	ms7210_read(ms, 0x1000, &b);
++	dev_err(dev, "149 write-after: 0003=%02x 1000=%02x (both should read 5a)\n",
++		a, b);
++
++	/* 相位必须在 DVIN 关闭窗口里改，改完立刻打开（照原厂 0xc09f2c9c/cd8 的顺序） */
++	ms7210_dvin_clk_reset_release(ms, false);
++	ms7210_update_bits(ms, 0x1281, 0x07, 0x05);
++	ms7210_read(ms, 0x1281, &c);
++	ms7210_dvin_clk_reset_release(ms, true);
++	dev_err(dev, "149 phase: 1281 bit[2:0]=%02x (vendor dvin_phase_adjust(1,1) = 0b101)\n",
++		c & 0x07);
++
++	ms7210_write(ms, 0x0934, 0x29);
++	ms7210_write(ms, 0x0930, 0x23);
++	ms7210_write(ms, 0x0932, 0x11);
++	ms7210_write(ms, 0x0913, 0x03);
++	ms7210_read(ms, 0x0934, &d);
++	ms7210_read(ms, 0x0930, &e);
++	ms7210_read(ms, 0x0932, &f);
++	ms7210_read(ms, 0x0913, &g);
++	dev_err(dev, "149 PHY patch: 0934=%02x 0930=%02x 0932=%02x 0913=%02x (expect 29/23/11/03)\n",
++		d, e, f, g);
++}
++
++
++static int ms7210_program(struct ms7210 *ms)
++{
++	struct dvin_config dc = {
++		.cs_mode = DVIN_CS_MODE_RGB,
++		.bw_mode = DVIN_BW_MODE_16_20_24BIT,
++		.sq_mode = DVIN_SQ_MODE_NONSEQ,
++		.dr_mode = DVIN_DR_MODE_SDR,
++		.sy_mode = DVIN_SY_MODE_HSVSDE,
++	};
++	struct hdmi_config hc = {
++		.hdmi_flag = true,
++		.vic = ms->vic,
++		.clk_rpt = HDMI_X1CLK,
++		.scan_info = HDMI_OVERSCAN,
++		.aspect_ratio = HDMI_16X9,
++		.color_space = HDMI_RGB,
++		.color_depth = HDMI_COLOR_DEPTH_8BIT,
++		.colorimetry = HDMI_COLORIMETRY_709,
++		.video_format = HDMI_NO_ADD_FORMAT,
++		.h4Kx2K_vic = HDMI_4Kx2K_30HZ,
++		.h3D_structure = HDMI_FRAME_PACKING,
++
++		.audio_mode = HDMI_AUD_MODE_AUDIO_SAMPLE,
++		.audio_rate = HDMI_AUD_RATE_48K,
++		.audio_bits = HDMI_AUD_LENGTH_16BITS,
++		.audio_channels = HDMI_AUD_2CH,
++		.audio_speaker_locations = 0,
++	};
++
++	ms7210_android_extra_init(ms);
++
++	ms7210_colorimetry(ms, &hc);
++
++	ms7210_timing_config(ms, &dc, &ms->vt, &hc);
++	ms7210_dvin_video_config(ms, true);
++
++	/*
++	 * 0x1207 的 bit0 是输入检测使能，原厂恒写 bit0=1（写 0x10 等于关掉检测引擎，
++	 * RD 读回永远是 0）。下面这个测量函数照原厂写法置 bit0。
++	 */
++	ms7210_dvin_measure_dump(ms, "end of program");
++	ms7210_hdmi_tx_output_config(ms, &hc);
++	/*
++	 * TMDS 幅度不在这里抬：原厂时间线是 config_video(1.101s) → 定模式(5.519s)
++	 * → set_swing(15.720s)，幅度要等输出稳住后再抬，已挪到 swing_work。
++	 */
++
++	/* 原厂在 config_video 之后拉一次 PLL 触发 */
++	ms7210_tx_chan_write(ms, ms->hdmi_tx_chan, MS7210_HDMI_TX_PLL_TRIG_REG, 0x01);
++	mdelay(12);
++
++	return 0;
++}
++
++/* 定义在文件后段，先声明 */
++static void ms7210_fb_paint_all(struct ms7210 *ms);
++static void ms7210_board_pins_init(struct ms7210 *ms);
++
++/*
++ * 原厂 set_swing 发生在 uptime 15.720s（反汇编时间线第二段末尾）。
++ * 用 boottime 换算成"还要等多少毫秒"，让这一步与 Android 落在同一时刻；
++ * 若 probe 本身已经过了那一刻（正常不会），返回 0 立即执行。
++ */
++static unsigned int ms7210_ms_to_swing(void)
++{
++	s64 now_ms = ktime_to_ms(ktime_get_boottime());
++	const s64 vendor_ms = 15720;
++
++	if (now_ms >= vendor_ms)
++		return 0;
++	return (unsigned int)(vendor_ms - now_ms);
++}
++
++/*
++ * 原厂时间线第三段：uptime 15.720s 才调 set_swing(1)。
++ * 一上电就抬会和 PHY 的稳定过程抢时间，所以按原厂那个绝对时刻来：
++ * 早于 15.720s 就等到那一刻，晚于就直接抬。
++ */
++static void ms7210_swing_work(struct work_struct *work)
++{
++	struct ms7210 *ms = container_of(to_delayed_work(work),
++					 struct ms7210, swing_work);
++	struct device *dev = &ms->i2c->dev;
++	unsigned int sw[8];
++	int i;
++
++	ms7210_hdmi_tx_set_swing(ms);
++
++	for (i = 0; i < 8; i++) {
++		if (ms7210_tx_chan_read(ms, ms->hdmi_tx_chan, 0x0923 + i, &sw[i]))
++			sw[i] = 0xee;
++	}
++	dev_info(dev, "ms7210: TMDS swing to strong (0923~092a=%02x %02x %02x %02x %02x %02x %02x %02x)\n",
++		 sw[0], sw[1], sw[2], sw[3], sw[4], sw[5], sw[6], sw[7]);
++}
++
++/*
++ * 点亮显示通路，顺序照原厂：power_on（GPIO3_B2 复位脉冲）
++ * → 板级脚 44(vga_ctl)/96 拉低 → program（I2C 配 DVIN 与 TMDS）。
++ * 之后照原厂时间线排三个动作：15.7s 抬 TMDS 幅度（原厂 15.720s）、
++ * 5s 画一次开机画面、20s 做一次显示自检。
++ */
++static void ms7210_bringup_work(struct work_struct *work)
++{
++	struct ms7210 *ms = container_of(to_delayed_work(work),
++					 struct ms7210, bringup_work);
++	struct device *dev = &ms->i2c->dev;
++	int stable_ms;
++
++	dev_info(dev, "ms7210: display pipeline up (power_on -> board pins -> program)\n");
++	ms7210_power_on(ms);
++	ms7210_board_pins_init(ms);
++	ms7210_program(ms);
++
++	/*
++	 * 判稳：CTS stable 的上升沿才做第二遍 program（原厂轮询线程的语义）。
++	 * 2s 内没等到上升沿，就把 PHY 断电重来一次再等 2s；仍然没有，
++	 * 最后无条件再拉一遍 program —— 屏亮不亮取决于输入时钟，
++	 * 但至少不会像早期那样"没人再动它、屏永远黑"。
++	 */
++	stable_ms = ms7210_wait_cts_stable(ms, 50, 2000);
++	if (stable_ms < 0) {
++		dev_warn(dev, "ms7210: TX CTS not stable in 2000ms, power-cycle PHY, reprogram\n");
++		ms7210_hdmi_tx_phy_power_enable(ms, false);
++		msleep(30);
++		ms7210_program(ms);
++		stable_ms = ms7210_wait_cts_stable(ms, 50, 2000);
++	}
++	if (stable_ms >= 0) {
++		dev_info(dev, "ms7210: TX CTS stable after %dms, program once more\n",
++			 stable_ms);
++		ms7210_program(ms);
++		msleep(50);
++		dev_info(dev, "ms7210: TX CTS after second program=%s\n",
++			 ms7210_hdmi_tx_shell_timing_stable(ms) ? "stable" : "not-stable");
++	} else {
++		dev_err(dev, "ms7210: TX CTS never stable, program as-is and give up waiting\n");
++		ms7210_program(ms);
++	}
++
++	schedule_delayed_work(&ms->swing_work, msecs_to_jiffies(ms7210_ms_to_swing()));
++#ifdef CONFIG_FRAMEBUFFER_CONSOLE
++	/*
++	 * fbcon 打开时，控制台自己就在写 VOP 的扫描区，HDMI 上看到的是启动日志
++	 * 和登录提示；驱动再画一次彩条只会把日志盖掉，所以这一版不排程。
++	 * 画帧函数保留给 fbcon 关掉的构建用（#else 分支）。
++	 */
++#else
++	schedule_delayed_work(&ms->paint_work, msecs_to_jiffies(5000));
++#endif
++	schedule_delayed_work(&ms->health_work, msecs_to_jiffies(20000));
++}
++
++/* VOP0 寄存器（TRM 22.5：窗口起点、行跨度、窗口尺寸、输出格式） */
++#define RK3188_VOP0_BASE	0x1010c000
++#define VOP_SYS_CTRL		0x00
++#define VOP_DSP_CTRL0		0x04
++#define VOP_WIN0_YRGB_MST0	0x20
++#define VOP_WIN_VIR		0x30
++#define VOP_WIN0_DSP_INFO	0x38
++
++/*
++ * 板级两只控制脚（原厂号 = mainline 号 + 160）：
++ *   44 = GPIO1_B4  vga_ctl   低 = 关 VGA 显示
++ *   96 = GPIO3_A0  hdmi_pwr  低 = 显示通路走 HDMI（原厂开机即拉低）
++ */
++static bool vga_ctl_owned;
++static bool hdmi_pwr_owned;
++#define MS7210_PIN_VGA_CTL	44
++#define MS7210_PIN_HDMI_PWR	96
++
++static int ms7210_pin_out(struct ms7210 *ms, int gpio, bool *owned,
++			  const char *name, int val)
++{
++	struct device *dev = &ms->i2c->dev;
++	int ret;
++
++	if (!*owned) {
++		ret = gpio_request(gpio, name);
++		if (ret) {
++			dev_err(dev, "ms7210: gpio%d request failed %d\n", gpio, ret);
++			return ret;
++		}
++		*owned = true;
++	}
++	ret = gpio_direction_output(gpio, val);
++	if (ret) {
++		dev_err(dev, "ms7210: gpio%d set %d failed %d\n", gpio, val, ret);
++		return ret;
++	}
++	return 0;
++}
++
++/* probe 里调用：照抄原厂，44 = 0、96 = 0 */
++static void ms7210_board_pins_init(struct ms7210 *ms)
++{
++	struct device *dev = &ms->i2c->dev;
++	int r1, r2, g1 = -1, g2 = -1;
++
++	r1 = ms7210_pin_out(ms, MS7210_PIN_VGA_CTL, &vga_ctl_owned,
++			    "ms7210-vga-ctl", 0);
++	r2 = ms7210_pin_out(ms, MS7210_PIN_HDMI_PWR, &hdmi_pwr_owned,
++			    "ms7210-hdmi-pwr", 0);
++	if (vga_ctl_owned)
++		g1 = gpio_get_value(MS7210_PIN_VGA_CTL);
++	if (hdmi_pwr_owned)
++		g2 = gpio_get_value(MS7210_PIN_HDMI_PWR);
++	dev_info(dev, "ms7210: board pins vga_ctl=low(%d,%d) hdmi_pwr=low(%d,%d)\n",
++		 r1, g1, r2, g2);
++}
++
++
++
++/*
++ * 黑屏到底是「没内容」还是「像素没到芯片」？
++ *
++ * 输入侧已经活了：DVIN 读到 ch0=1650(=htotal)、ch2=1280(=hactive)，
++ * 把 VOP 的 HTOTAL 改成 1800 时 ch0 也跟着变 ⇒ 芯片确实在量我们这一路。
++ * 电视也认到了信号（说明 TMDS 时钟与同步都在发），但画面全黑。
++ * 「时序对、画面黑」最典型的原因就是帧缓冲里一个像素都没被写过（全 0 = 黑）。
++ * 所以这里按 VOP 的窗口寄存器找到「它此刻正在扫的那块物理内存」，刷 8 条彩条，用眼睛判决：
++ *   出彩条 ⇒ 数据通路通，黑屏只是没人画那块内存，接下来只需给它填内容（fbcon/logo）
++ *   仍全黑 ⇒ 像素没到芯片，问题在数据线 / DE / 输入格式，再去查 0x00c0 与 D[23:0] 映射
++ */
++static const u32 ms7210_bars32[8] = {
++	0x00ff0000, 0x0000ff00, 0x000000ff, 0x00ffffff,
++	0x00ffff00, 0x0000ffff, 0x00ff00ff, 0x00000000,
++};
++
++static const u16 ms7210_bars16[8] = {
++	0xf800, 0x07e0, 0x001f, 0xffff, 0xffe0, 0x07ff, 0xf81f, 0x0000,
++};
++
++
++/*
++ * 往 VOP 正在扫的那块内存里刷 8 条彩条。
++ *
++ * WC 映射为什么一个字节都没画上去memremap(..., MEMREMAP_WC) 这条路：
++ *   ARM 的 arch/arm/mm/ioremap.c 里 __arm_ioremap_pfn_caller() 有一道硬闸：
++ *       if (WARN_ON(memblock_is_map_memory(PFN_PHYS(pfn)) && mtype != MT_MEMORY_RW))
++ *               return NULL;
++ *   ⇒ 只要物理地址落在 System RAM 里，ioremap / ioremap_wc 一律返回 NULL；
++ *     memremap 走 RAM 分支时 WC 也没有对应的 arch 实现，同样返回 NULL。
++ *   实机日志就是这一行：memremap 物理地址 90100000（3686400 字节）失败。
++ *   扫描地址 0x90100000 = DRAM 里 DRM 分配的那块 framebuffer，属于 RAM 段。
++ *
++ * 唯一合法的那条路memremap(..., MEMREMAP_WB) → arch_memremap_wb()
++ *   → arch_ioremap_caller(..., MT_MEMORY_RW, ...) → 唯一能过上面那道闸的 mem_type，
++ *   返回一块可缓存的 vmap 别名。
++ *   代价：映射可缓存 ⇒ 脏行停在 L1/L2 里，而 VOP 是非一致性 master，直接从 DRAM 取。
++ *   所以写完必须清一次：__cpuc_flush_dcache_area() 清内层，outer_clean_range()
++ *   清 L2（本板 CONFIG_OUTER_CACHE=y + CONFIG_CACHE_L2X0=y，出来的是 PL310）。
++ *   不清的话屏幕上还是原来的黑，而且会让人误判成「像素没到芯片」。
++ */
++static void ms7210_fb_paint_all(struct ms7210 *ms)
++{
++	struct device *dev = &ms->i2c->dev;
++	void __iomem *vop;
++	void *mem;
++	unsigned int sys, mst, vir, info, outmode;
++	unsigned int w, h, x, y, rows = 0;
++	unsigned long stride, len;
++
++	vop = ioremap(RK3188_VOP0_BASE, 0x100);
++	if (!vop)
++		return;
++	sys = readl(vop + VOP_SYS_CTRL);
++	mst = readl(vop + VOP_WIN0_YRGB_MST0);
++	vir = readl(vop + VOP_WIN_VIR) & 0xffff;
++	info = readl(vop + VOP_WIN0_DSP_INFO);
++	outmode = readl(vop + VOP_DSP_CTRL0) & 0xf;
++	iounmap(vop);
++
++	w = (info & 0xfff) + 1;
++	h = ((info >> 16) & 0xfff) + 1;
++	stride = (unsigned long)vir * 4;
++	if (!(sys & 1) || !mst || stride < 4 || w < 8 || h < 8) {
++		dev_warn(dev, "ms7210: VOP0 not scanning (SYS=%08x mst=%08x), skip splash\n",
++			 sys, mst);
++		return;
++	}
++
++	len = stride * h;
++	mem = memremap((phys_addr_t)mst, len, MEMREMAP_WB);
++	if (!mem) {
++		dev_warn(dev, "ms7210: memremap(%08x, %lu) failed, skip splash\n",
++			 mst, len);
++		return;
++	}
++
++	if (outmode == 0) {
++		u32 *p32 = mem;
++
++		for (y = 0; y < h; y++) {
++			u32 *row = p32 + (unsigned long)y * (stride >> 2);
++
++			for (x = 0; x < w; x++) {
++				unsigned int bar = (x * 8) / w;
++
++				row[x] = ms7210_bars32[bar > 7 ? 7 : bar];
++			}
++			rows++;
++		}
++	} else {
++		u16 *p16 = mem;
++
++		for (y = 0; y < h; y++) {
++			u16 *row = p16 + (unsigned long)y * (stride >> 1);
++
++			for (x = 0; x < w; x++) {
++				unsigned int bar = (x * 8) / w;
++
++				row[x] = ms7210_bars16[bar > 7 ? 7 : bar];
++			}
++			rows++;
++		}
++	}
++
++	/* 可缓存映射：把脏行清到 DRAM，VOP 才能读到（内层 D-cache + 外层 L2） */
++	__cpuc_flush_dcache_area(mem, len);
++	outer_clean_range((phys_addr_t)mst, (phys_addr_t)mst + len);
++	memunmap(mem);
++
++	dev_info(dev, "ms7210: splash painted %u x %u (%u rows)\n", w, h, rows);
++}
++
++static void ms7210_paint_work(struct work_struct *work)
++{
++	struct ms7210 *ms = container_of(to_delayed_work(work),
++					 struct ms7210, paint_work);
++
++	ms7210_fb_paint_all(ms);
++}
++
++/*
++ * 显示自检（点亮后 20s）：读一次芯片状态，确认 DVIN 量到了行总与行有效。
++ * 读数健康就只打一行、一个寄存器都不写；
++ * 异常时按两级阶梯拉回：① 原样再 program 一次；② 0x1281 写原厂整字节 0x15。
++ * 两级都失败会明确打出来，提示去查 VOP/色域而不是继续在这两处打转。
++ */
++static void ms7210_health_work(struct work_struct *work)
++{
++	struct ms7210 *ms = container_of(to_delayed_work(work),
++					 struct ms7210, health_work);
++	struct device *dev = &ms->i2c->dev;
++	unsigned int r3 = 0, r1000 = 0, r1281 = 0, r51d = 0, r502 = 0;
++	unsigned int v0, v1, v2, fraw = 0, freq, ok;
++
++	/*
++	 * TX 侧 CTS 没锁就没有 TMDS 输出，屏是全黑的 —— 这种"黑"和"输入时序错"
++	 * 在 DVIN 读数上几乎一样（ch0/ch2 都对），所以自检必须先看 CTS，
++	 * 掉了就断电重来 PHY 并重拉 program，而不是只判 DVIN。
++	 */
++	if (!ms7210_hdmi_tx_shell_timing_stable(ms)) {
++		dev_warn(dev, "ms7210: selfcheck sees TX CTS lost, power-cycle PHY\n");
++		ms7210_hdmi_tx_phy_power_enable(ms, false);
++		msleep(30);
++		ms7210_program(ms);
++		dev_info(dev, "ms7210: selfcheck TX CTS after recovery=%s\n",
++			 ms7210_wait_cts_stable(ms, 50, 1000) >= 0 ? "stable" :
++			 "not-stable");
++	}
++
++	ms7210_read(ms, 0x0003, &r3);
++	ms7210_read(ms, 0x1000, &r1000);
++	ms7210_read(ms, 0x1281, &r1281);
++	ms7210_read(ms, 0x051d, &r51d);
++	ms7210_read(ms, 0x0502, &r502);
++	dev_info(dev, "ms7210: selfcheck 0003=%02x 1000=%02x 1281=%02x CTS=%02x STATUS=%02x\n",
++		 r3, r1000, r1281, r51d, r502);
++
++	/* 判据只用 ch0(行总)/ch2(行有效)：ch1(场总) 读数不稳，不能当判据 */
++	v0 = ms7210_dvin_measure_ch(ms, 0);
++	v1 = ms7210_dvin_measure_ch(ms, 1);
++	v2 = ms7210_dvin_measure_ch(ms, 2);
++	ms7210_read(ms, MS7210_MISC_FREQ_OUT_L_REG, &fraw);
++	fraw &= 0xff;
++	freq = (fraw * 2700) >> 12;
++	ok = (v2 > 0x31 && v0 >= v2 && v0 > 0x31) ? 1 : 0;
++	dev_info(dev, "ms7210: selfcheck ch0=%u ch1=%u ch2=%u freq=%u => %s\n",
++		 v0, v1, v2, freq, ok ? "input ok" : "input bad");
++
++	if (ok)
++		return;
++
++	dev_warn(dev, "ms7210: DVIN invalid, reprogram once as-is\n");
++	ms7210_program(ms);
++	msleep(200);
++	v0 = ms7210_dvin_measure_ch(ms, 0);
++	v1 = ms7210_dvin_measure_ch(ms, 1);
++	v2 = ms7210_dvin_measure_ch(ms, 2);
++	ok = (v2 > 0x31 && v0 >= v2 && v0 > 0x31) ? 1 : 0;
++	dev_info(dev, "ms7210: after reprogram ch0=%u ch1=%u ch2=%u => %s\n",
++		 v0, v1, v2, ok ? "recovered" : "still bad, retry sample phase");
++
++	if (!ok) {
++		ms7210_write(ms, 0x1281, 0x15);
++		ms7210_program(ms);
++		msleep(200);
++		v0 = ms7210_dvin_measure_ch(ms, 0);
++		v1 = ms7210_dvin_measure_ch(ms, 1);
++		v2 = ms7210_dvin_measure_ch(ms, 2);
++		ok = (v2 > 0x31 && v0 >= v2 && v0 > 0x31) ? 1 : 0;
++		dev_warn(dev, "ms7210: after phase fix ch0=%u ch1=%u ch2=%u => %s\n",
++			 v0, v1, v2, ok ? "recovered" : "both steps failed, check VOP output and color range");
++	}
++
++	ms7210_fb_paint_all(ms);
++}
++
++
++
++
++
++
++
++
++
++
++
++static int ms7210_probe(struct i2c_client *i2c)
++{
++	struct device *dev = &i2c->dev;
++	struct ms7210 *ms;
++	struct gpio_desc *en;
++	unsigned int id0 = 0, id1 = 0, id2 = 0;
++	int ret, tries;
++
++	ms = devm_kzalloc(dev, sizeof(*ms), GFP_KERNEL);
++	if (!ms)
++		return -ENOMEM;
++
++	dev_info(dev, "ms7210: driver loaded (1080p60 / 24bit RGB / HSVSDE / SDR)\n");
++
++	ms->i2c = i2c;
++	ms->hdmi_tx_chan = 0;
++	ms->spdif = 0;
++	ms->rgb = true;
++	ms->current_edid_segment = -1;
++	ms->powered = false;
++
++	ms->regmap = devm_regmap_init_i2c(i2c, &ms7210_regmap_config);
++	if (IS_ERR(ms->regmap))
++		return PTR_ERR(ms->regmap);
++
++	/*
++	 * gpio106（GPIO3_B2）是这颗芯片的复位释放脚，高电平有效且必须持续保持。
++	 * loader 不点亮它，板上这根线平时浮空，所以内核侧必须自己拉高并保持，
++	 * 否则 i2c 会一直 NAK。用 gpiod 取（顺带把该脚 mux 成 GPIO；
++	 * gpiochip 没就绪时自动 -EPROBE_DEFER，不依赖 probe 先后）。
++	 */
++	en = devm_gpiod_get_optional(dev, "enable", GPIOD_OUT_HIGH);
++	if (IS_ERR(en)) {
++		ret = PTR_ERR(en);
++		dev_err(dev, "ms7210: get enable-gpios failed (%d)\n", ret);
++		return ret;
++	}
++	if (en) {
++		/*
++		 * 原厂 ms7210_hdmi_probe(c09f2994) 对这只脚做的是复位脉冲而不是一直拉高：
++		 *   gpio_direction_output(x, 1) → __const_udelay(...) →
++		 *   gpio_direction_output(x, 0) → __const_udelay(...) →
++		 *   gpio_direction_output(x, 1)
++		 * 所以这里也照做一遍 1 → 0 → 1，每段留 25ms。
++		 */
++		gpiod_set_value_cansleep(en, 1);
++		msleep(25);
++		gpiod_set_value_cansleep(en, 0);
++		msleep(25);
++		gpiod_set_value_cansleep(en, 1);
++		/* MS7210 上电时序 T1<10ms / T2>10ms，给足 120ms 再读 ID */
++		msleep(120);
++		dev_info(dev, "ms7210: enable-gpios reset pulse 1 0 1 done, read ID after 120ms\n");
++	} else {
++		dev_warn(dev, "ms7210: no enable-gpios in dts, chip may still be held in reset\n");
++	}
++
++	/*
++	 * 读 chip id 连读 5 次、每次隔 100ms：复位刚放开时芯片可能还没就绪。
++	 * 正常应答是 a2 / 20 / 0a。
++	 */
++	for (tries = 1; tries <= 5; tries++) {
++		ret = ms7210_read(ms, MS7210_CHIPID0_REG, &id0);
++		if (!ret)
++			break;
++		msleep(100);
++	}
++	if (ret) {
++		dev_err(dev, "ms7210: read CHIPID failed (%d), i2c-2@0x%02x no ack %d times. Check:\n"
++			"  (1) enable-gpios(GPIO3_B2) high? cat /sys/kernel/debug/gpio | grep gpio-106\n"
++			"  (2) DVDD 3.3V and DVDD12 1.2V at the decoupling caps next to MS7210\n"
++			"  (3) SDA/SCL idle 3.3V (0V means bus/pullups dead)\n"
++			"  (4) no ack on any address of i2c-2 means the chip is not on this bus\n"
++			, ret, i2c->addr, tries - 1);
++		return ret;
++	}
++	ms7210_read(ms, MS7210_CHIPID1_REG, &id1);
++	ms7210_read(ms, MS7210_CHIPID2_REG, &id2);
++
++	if (id0 == 0x00 && id1 == 0x00 && id2 == 0x00) {
++		dev_err(dev, "ms7210: chip id all zero (not powered or wrong address)\n");
++		return -ENODEV;
++	}
++
++	dev_info(dev, "MS7210 found, chip id %02x %02x %02x\n", id0, id1, id2);
++
++	ms7210_parse_dt(ms);
++
++	ms->inited = true;
++	i2c_set_clientdata(i2c, ms);
++
++	INIT_DELAYED_WORK(&ms->bringup_work, ms7210_bringup_work);
++	/* 这三个 work 由 bringup 的尾巴排程，必须先 INIT 再排队 */
++	INIT_DELAYED_WORK(&ms->swing_work, ms7210_swing_work);
++	INIT_DELAYED_WORK(&ms->paint_work, ms7210_paint_work);
++	INIT_DELAYED_WORK(&ms->health_work, ms7210_health_work);
++
++	schedule_delayed_work(&ms->bringup_work, msecs_to_jiffies(disp_delay_ms));
++	dev_info(dev, "ms7210: chip found (24bit RGB / HSVSDE / SDR), bring-up in %u ms\n",
++		 disp_delay_ms);
++	return 0;
++}
++
++static void ms7210_remove(struct i2c_client *i2c)
++{
++	struct ms7210 *ms = i2c_get_clientdata(i2c);
++
++	cancel_delayed_work_sync(&ms->bringup_work);
++	cancel_delayed_work_sync(&ms->swing_work);
++	cancel_delayed_work_sync(&ms->paint_work);
++	cancel_delayed_work_sync(&ms->health_work);
++	ms7210_power_off(ms, true);
++}
++
++static const struct i2c_device_id ms7210_i2c_ids[] = {
++	{ "ms7210", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, ms7210_i2c_ids);
++
++static const struct of_device_id ms7210_of_ids[] = {
++	{ .compatible = "macrosilicon,ms7210" },
++	{ .compatible = "ms,ms7210" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ms7210_of_ids);
++
++static struct i2c_driver ms7210_driver = {
++	.driver = {
++		.name = "ms7210",
++		.of_match_table = ms7210_of_ids,
++	},
++	.id_table = ms7210_i2c_ids,
++	.probe = ms7210_probe,
++	.remove = ms7210_remove,
++};
++module_i2c_driver(ms7210_driver);
++
++MODULE_AUTHOR("Andrey Mitrofanov <avmwww@gmail.com>");
++MODULE_AUTHOR("rk3188-adesk-std board port");
++MODULE_DESCRIPTION("MacroSilicon MS7210 HDMI transmitter (I2C config only)");
++MODULE_LICENSE("GPL");
+--- a/drivers/video/ms7210/ms7210.h	1970-01-01 07:30:00.000000000 +0730
++++ b/drivers/video/ms7210/ms7210.h	2026-12-16 14:00:00.000000000 +0800
+@@ -0,0 +1,263 @@
++/*
++ * MacroSilicon MS7210 HDMI transmitter driver
++ *
++ * Copyright 2023 Andrey Mitrofanov avmwww@gmail.com
++ *
++ * Licensed under the GPL-2.
++ */
++
++#ifndef __MS7210_H__
++#define __MS7210_H__
++
++#define MS7210_EDID_I2C_ADDR			0x50
++
++#define MS7210_CHIP_ID1				0x20
++
++#define MS7210_HDMI_TX_CHN_REG_ADDRESS_OFST	(0x100)
++
++/* hdmi tx phy module register address map */
++#define MS7210_HDMI_TX_PHY_REGBASE		(0x0900)
++
++#define MS7210_HDMI_TX_PLL_POWER_REG		(MS7210_HDMI_TX_PHY_REGBASE + 0x0)
++#define MS7210_HDMI_TX_PLL_CTRL1_REG		(MS7210_HDMI_TX_PHY_REGBASE + 0x1)
++#define MS7210_HDMI_TX_PLL_CTRL3_REG		(MS7210_HDMI_TX_PHY_REGBASE + 0x3)
++#define MS7210_HDMI_TX_PLL_CTRL4_REG		(MS7210_HDMI_TX_PHY_REGBASE + 0x4)
++#define MS7210_HDMI_TX_PLL_CTRL5_REG		(MS7210_HDMI_TX_PHY_REGBASE + 0x5)
++#define MS7210_HDMI_TX_PLL_CTRL6_REG		(MS7210_HDMI_TX_PHY_REGBASE + 0x6)
++#define MS7210_HDMI_TX_PLL_CFG_SEL_REG		(MS7210_HDMI_TX_PHY_REGBASE + 0xF)
++#define MS7210_HDMI_TX_PLL_TRIG_REG		(MS7210_HDMI_TX_PHY_REGBASE + 0x10)
++#define MS7210_HDMI_TX_PLL_CAL_RESULT1		(MS7210_HDMI_TX_PHY_REGBASE + 0x1C)
++#define MS7210_HDMI_TX_PHY_DATA_DRV_REG		(MS7210_HDMI_TX_PHY_REGBASE + 0x1F)
++#define MS7210_HDMI_TX_PHY_POWER_REG		(MS7210_HDMI_TX_PHY_REGBASE + 0x20)
++//HDMI drive
++#define MS7210_HDMI_TX_PHY_POST_PRE_REG         (MS7210_HDMI_TX_PHY_REGBASE + 0x23)
++
++#define MS7210_HDMI_TX_PHY_MAIN_PRE0_1_REG      (MS7210_HDMI_TX_PHY_REGBASE + 0x24)
++#define MS7210_HDMI_TX_PHY_MAIN_PREC_2_REG      (MS7210_HDMI_TX_PHY_REGBASE + 0x25)
++
++#define MS7210_HDMI_TX_PHY_MAIN_PO0_1_REG       (MS7210_HDMI_TX_PHY_REGBASE + 0x26)
++#define MS7210_HDMI_TX_PHY_MAIN_POC_2_REG       (MS7210_HDMI_TX_PHY_REGBASE + 0x27)
++
++#define MS7210_HDMI_TX_PHY_POST_PO0_1_REG       (MS7210_HDMI_TX_PHY_REGBASE + 0x28)
++#define MS7210_HDMI_TX_PHY_POST_PO2_REG         (MS7210_HDMI_TX_PHY_REGBASE + 0x29)
++
++#define MS7210_HDMI_TX_PLL_CTRL11_REG           (MS7210_HDMI_TX_PHY_REGBASE + 0x2A)
++
++/* TOP MISC register address map */
++#define MS7210_MISC_REGBASE			(0x0000)
++
++#define MS7210_CHIPID0_REG			(MS7210_MISC_REGBASE + 0x0000)
++#define MS7210_CHIPID1_REG			(MS7210_MISC_REGBASE + 0x0001)
++#define MS7210_CHIPID2_REG			(MS7210_MISC_REGBASE + 0x0002)
++#define MS7210_CLK_CTRL1_REG			(MS7210_MISC_REGBASE + 0x0004)
++#define MS7210_CLK_CTRL5_REG			(MS7210_MISC_REGBASE + 0x0008)
++#define MS7210_RX_PLL_SEL_REG			(MS7210_MISC_REGBASE + 0x000c)
++#define MS7210_MISC_FREQ_CTRL_REG		(MS7210_MISC_REGBASE + 0x0019)
++#define MS7210_MISC_FREQ_OUT_L_REG		(MS7210_MISC_REGBASE + 0x001e)
++#define MS7210_RC_CTRL1_REG			(MS7210_MISC_REGBASE + 0x0060)
++#define MS7210_RC_CTRL2_REG			(MS7210_MISC_REGBASE + 0x0061)
++#define MS7210_BDOP_REG				(MS7210_MISC_REGBASE + 0x00a3)
++#define MS7210_DIG_CLK_SEL_REG			(MS7210_MISC_REGBASE + 0x00c1)
++#define MS7210_PINMUX_REG			(MS7210_MISC_REGBASE + 0x00a5)
++#define MS7210_IO_CTRL3_REG			(MS7210_MISC_REGBASE + 0x0079)
++
++#define MS7210_MISC_DVIN_RESET_REG		(MS7210_MISC_REGBASE + 0x09)
++#define MS7210_MISC_DVIN_ENABLE_REG		(MS7210_MISC_REGBASE + 0x16)
++#define MS7210_MISC_DIG_CLK_SEL_REG		(MS7210_MISC_REGBASE + 0xC0)
++
++#define MS7210_MISC_CLK_CTRL4_REG		(0x07)
++
++#define MS7210_HDMI_TX_MISC_ACLK_SEL_REG	(0x0008)
++#define MS7210_HDMI_TX_MISC_HDMI_CLK_REG	(0x0006)
++#define MS7210_HDMI_TX_MISC_HDMI_CTS_CLK_REG	(0x0006)
++#define MS7210_HDMI_TX_MISC_RST_CTRL1_REG	(0x000a)
++#define MS7210_HDMI_TX_MISC_HDMI_RST_REG	(0x000b)
++
++#define MS7210_HDMI_TX_MISC_DDC_ENABLE_REG	(0x0012)
++#define MS7210_HDMI_TX_MISC_DDC_CTRL_REG	(0x0013)
++#define MS7210_HDMI_TX_MISC_DDC_DEBUG_REG	(0x0070)
++#define MS7210_HDMI_TX_MISC_DDC_RO_REG		(0x0071)
++
++
++/* CSC register address map */
++#define MS7210_CSC_REGBASE			(0x0080)
++
++#define MS7210_CSC_CTRL1_REG			(MS7210_CSC_REGBASE + 0x00)
++
++/* DVIN register address map */
++#define MS7210_DVIN_REGBASE			(0x1200)
++
++#define MS7210_DVIN_SRC_SEL_REG			(MS7210_DVIN_REGBASE + 0x00)
++#define MS7210_DVIN_SWAP_REG			(MS7210_DVIN_REGBASE + 0x01)
++#define MS7210_DVIN_MODE_REG			(MS7210_DVIN_REGBASE + 0x02)
++#define MS7210_DVIN_SYNCIN_FLIP_REG		(MS7210_DVIN_REGBASE + 0x06)
++#define MS7210_DVIN_HVDET_REG			(MS7210_DVIN_REGBASE + 0x07)
++#define MS7210_DVIN_HVDET_RD0_REG		(MS7210_DVIN_REGBASE + 0x08)
++#define MS7210_DVIN_HVDET_RD1_REG		(MS7210_DVIN_REGBASE + 0x09)
++#define MS7210_DVIN_HVDET_RD2_REG		(MS7210_DVIN_REGBASE + 0x0A)
++#define MS7210_DVIN_SYNCOUT_FLIP_REG		(MS7210_DVIN_REGBASE + 0x0B)
++#define MS7210_DVIN_HT_L_REG			(MS7210_DVIN_REGBASE + 0x0C)
++#define MS7210_DVIN_HT_H_REG			(MS7210_DVIN_REGBASE + 0x0D)
++#define MS7210_DVIN_VT_L_REG			(MS7210_DVIN_REGBASE + 0x0E)
++#define MS7210_DVIN_VT_H_REG			(MS7210_DVIN_REGBASE + 0x0F)
++#define MS7210_DVIN_PXL_SHIFT_L_REG		(MS7210_DVIN_REGBASE + 0x10)
++#define MS7210_DVIN_PXL_SHIFT_H_REG		(MS7210_DVIN_REGBASE + 0x11)
++#define MS7210_DVIN_LN_SHIFT_L_REG		(MS7210_DVIN_REGBASE + 0x12)
++#define MS7210_DVIN_LN_SHIFT_H_REG		(MS7210_DVIN_REGBASE + 0x13)
++#define MS7210_DVIN_HSW_L_REG			(MS7210_DVIN_REGBASE + 0x14)
++#define MS7210_DVIN_HSW_H_REG			(MS7210_DVIN_REGBASE + 0x15)
++#define MS7210_DVIN_VSW_L_REG			(MS7210_DVIN_REGBASE + 0x16)
++#define MS7210_DVIN_VSW_H_REG			(MS7210_DVIN_REGBASE + 0x17)
++#define MS7210_DVIN_HDE_ST_L_REG		(MS7210_DVIN_REGBASE + 0x18)
++#define MS7210_DVIN_HDE_ST_H_REG		(MS7210_DVIN_REGBASE + 0x19)
++#define MS7210_DVIN_HDE_SP_L_REG		(MS7210_DVIN_REGBASE + 0x1A)
++#define MS7210_DVIN_HDE_SP_H_REG		(MS7210_DVIN_REGBASE + 0x1B)
++#define MS7210_DVIN_VDE_OST_L_REG		(MS7210_DVIN_REGBASE + 0x1C)
++#define MS7210_DVIN_VDE_OST_H_REG		(MS7210_DVIN_REGBASE + 0x1D)
++#define MS7210_DVIN_VDE_OSP_L_REG		(MS7210_DVIN_REGBASE + 0x1E)
++#define MS7210_DVIN_VDE_OSP_H_REG		(MS7210_DVIN_REGBASE + 0x1F)
++#define MS7210_DVIN_VDE_EST_L_REG		(MS7210_DVIN_REGBASE + 0x20)
++#define MS7210_DVIN_VDE_EST_H_REG		(MS7210_DVIN_REGBASE + 0x21)
++#define MS7210_DVIN_VDE_ESP_L_REG		(MS7210_DVIN_REGBASE + 0x22)
++#define MS7210_DVIN_VDE_ESP_H_REG		(MS7210_DVIN_REGBASE + 0x23)
++#define MS7210_DVIN_RD_TRIG_REG			(MS7210_DVIN_REGBASE + 0x37)
++#define MS7210_DVIN_BT1004_REG			(MS7210_DVIN_REGBASE + 0x62)
++#define MS7210_DVIN_12B444_REG			(MS7210_DVIN_REGBASE + 0x63)
++#define MS7210_DVIN_IO_MAP_REG			(MS7210_DVIN_REGBASE + 0x64)
++#define MS7210_DVIN_DEONLY_REG			(MS7210_DVIN_REGBASE + 0x65)
++
++/* hdmi rx controller register address map */
++#define MS7210_AUPLL_REGBASE			(0x0400)
++
++#define MS7210_AUPLL_PWR_REG			(MS7210_AUPLL_REGBASE + 0x00)
++#define MS7210_AUPLL_M_REG			(MS7210_AUPLL_REGBASE + 0x01)
++#define MS7210_AUPLL_FN_L_REG			(MS7210_AUPLL_REGBASE + 0x02)
++#define MS7210_AUPLL_FN_M_REG			(MS7210_AUPLL_REGBASE + 0x03)
++#define MS7210_AUPLL_FN_H_REG			(MS7210_AUPLL_REGBASE + 0x04)
++#define MS7210_AUPLL_CTRL1_REG			(MS7210_AUPLL_REGBASE + 0x05)
++#define MS7210_AUPLL_CTRL2_REG			(MS7210_AUPLL_REGBASE + 0x06)
++#define MS7210_AUPLL_POS_DVI_REG		(MS7210_AUPLL_REGBASE + 0x07)
++#define MS7210_AUPLL_TEST_CTRL_REG		(MS7210_AUPLL_REGBASE + 0x08)
++#define MS7210_AUPLL_CFG_CTRL_REG		(MS7210_AUPLL_REGBASE + 0x09)
++#define MS7210_AUPLL_CFG_COEF_REG		(MS7210_AUPLL_REGBASE + 0x0A)
++#define MS7210_AUPLL_UPD_TIMER_L_REG		(MS7210_AUPLL_REGBASE + 0x0B)
++#define MS7210_AUPLL_UPD_TIMER_M_REG		(MS7210_AUPLL_REGBASE + 0x0C)
++#define MS7210_AUPLL_UPD_TIMER_H_REG		(MS7210_AUPLL_REGBASE + 0x0D)
++#define MS7210_AUPLL_FIFO_TH1_L_REG		(MS7210_AUPLL_REGBASE + 0x0E)
++#define MS7210_AUPLL_FIFO_TH1_H_REG		(MS7210_AUPLL_REGBASE + 0x0F)
++#define MS7210_AUPLL_FIFO_TH2_L_REG		(MS7210_AUPLL_REGBASE + 0x10)
++#define MS7210_AUPLL_FIFO_TH2_H_REG		(MS7210_AUPLL_REGBASE + 0x11)
++#define MS7210_AUPLL_FIFO_TH3_L_REG		(MS7210_AUPLL_REGBASE + 0x12)
++#define MS7210_AUPLL_FIFO_TH3_H_REG		(MS7210_AUPLL_REGBASE + 0x13)
++#define MS7210_AUPLL_FIFO_TH4_L_REG		(MS7210_AUPLL_REGBASE + 0x14)
++#define MS7210_AUPLL_FIFO_TH4_H_REG		(MS7210_AUPLL_REGBASE + 0x15)
++#define MS7210_AUPLL_FIFO_TH5_L_REG		(MS7210_AUPLL_REGBASE + 0x16)
++#define MS7210_AUPLL_FIFO_TH5_H_REG		(MS7210_AUPLL_REGBASE + 0x17)
++#define MS7210_AUPLL_FIFO_TH6_L_REG		(MS7210_AUPLL_REGBASE + 0x18)
++#define MS7210_AUPLL_FIFO_TH6_H_REG		(MS7210_AUPLL_REGBASE + 0x19)
++#define MS7210_AUPLL_FIFO_TH7_L_REG		(MS7210_AUPLL_REGBASE + 0x1A)
++#define MS7210_AUPLL_FIFO_TH7_H_REG		(MS7210_AUPLL_REGBASE + 0x1B)
++#define MS7210_AUPLL_FREQ_INC_STEP4_REG		(MS7210_AUPLL_REGBASE + 0x1C)
++#define MS7210_AUPLL_FREQ_INC_STEP3_REG		(MS7210_AUPLL_REGBASE + 0x1D)
++#define MS7210_AUPLL_FREQ_INC_STEP2_REG		(MS7210_AUPLL_REGBASE + 0x1E)
++#define MS7210_AUPLL_FREQ_INC_STEP1_REG		(MS7210_AUPLL_REGBASE + 0x1F)
++#define MS7210_AUPLL_FREQ_DEC_STEP1_REG		(MS7210_AUPLL_REGBASE + 0x20)
++#define MS7210_AUPLL_FREQ_DEC_STEP2_REG		(MS7210_AUPLL_REGBASE + 0x21)
++#define MS7210_AUPLL_FREQ_DEC_STEP3_REG		(MS7210_AUPLL_REGBASE + 0x22)
++#define MS7210_AUPLL_FREQ_DEC_STEP4_REG		(MS7210_AUPLL_REGBASE + 0x23)
++#define MS7210_AUPLL_M_VAL_REG			(MS7210_AUPLL_REGBASE + 0x24)
++#define MS7210_AUPLL_FN_VAL_L_REG		(MS7210_AUPLL_REGBASE + 0x25)
++#define MS7210_AUPLL_FN_VAL_M_REG		(MS7210_AUPLL_REGBASE + 0x26)
++#define MS7210_AUPLL_FN_VAL_H_REG		(MS7210_AUPLL_REGBASE + 0x27)
++#define MS7210_AUPLL_LOCK_REG			(MS7210_AUPLL_REGBASE + 0x28)
++#define MS7210_AUPLL_FREQ_RANGE_REG		(MS7210_AUPLL_REGBASE + 0x29)
++#define MS7210_AUPLL_FIFO_DIFF_TH_REG		(MS7210_AUPLL_REGBASE + 0x2A)
++
++/* hdmi tx shell module register address map */ 
++#define MS7210_HDMI_TX_SHELL_REGBASE		(0x0500)
++
++#define MS7210_HDMI_TX_SHELL_INTERRUPT_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x0)
++#define MS7210_HDMI_TX_SHELL_INT_MASK_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x01)
++#define MS7210_HDMI_TX_SHELL_STATUS_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x02)
++#define MS7210_HDMI_TX_SHELL_DVI_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x03)
++#define MS7210_HDMI_TX_SHELL_DC_DBG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x05)
++#define MS7210_HDMI_TX_SHELL_SWRST_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x06)
++#define MS7210_HDMI_TX_SHELL_AVMUTE_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x07)
++#define MS7210_HDMI_TX_SHELL_MODE_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x08)
++#define MS7210_HDMI_TX_SHELL_INFO_VER_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x09)
++#define MS7210_HDMI_TX_SHELL_INFO_TYPE_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x0A)
++#define MS7210_HDMI_TX_SHELL_INFO_LEN_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x0B)
++#define MS7210_HDMI_TX_SHELL_NCTS_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x0C)
++#define MS7210_HDMI_TX_SHELL_INFO_PACK_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x0D)
++#define MS7210_HDMI_TX_SHELL_CTRL_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x0E)
++#define MS7210_HDMI_TX_SHELL_CFG_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x0F)
++#define MS7210_HDMI_TX_SHELL_R_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x10)
++#define MS7210_HDMI_TX_SHELL_G_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x11)
++#define MS7210_HDMI_TX_SHELL_B_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x12)
++#define MS7210_HDMI_TX_SHELL_RGBEN_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x13)
++#define MS7210_HDMI_TX_SHELL_BURST_PREAM_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x14)
++#define MS7210_HDMI_TX_SHELL_PARRAY_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x15)
++#define MS7210_HDMI_TX_SHELL_CFG_FLT_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x16)
++#define MS7210_HDMI_TX_SHELL_INFO_STATUS_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x17)
++#define MS7210_HDMI_TX_SHELL_SHIFT1_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x18)
++#define MS7210_HDMI_TX_SHELL_CTS_CTRL_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x19)
++#define MS7210_HDMI_TX_SHELL_CTS_SHIFT_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x1A)
++#define MS7210_HDMI_TX_SHELL_CTS_OLD1_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x1B)
++#define MS7210_HDMI_TX_SHELL_CTS_OLD2_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x1C)
++#define MS7210_HDMI_TX_SHELL_CTS_STABLE_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x1D)
++#define MS7210_HDMI_TX_SHELL_CNT16MS_L_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x1E)
++#define MS7210_HDMI_TX_SHELL_CNT16MS_M_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x1F)
++#define MS7210_HDMI_TX_SHELL_CNT16MS_H_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x20)
++#define MS7210_HDMI_TX_SHELL_LR_FREQ_DET_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x21)
++#define MS7210_HDMI_TX_SHELL_LR_BIT_NUM_DET_REG (MS7210_HDMI_TX_SHELL_REGBASE + 0x22)
++#define MS7210_HDMI_TX_SHELL_TBUS_SEL_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x24)
++#define MS7210_HDMI_TX_SHELL_DOUT_SEL_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x25)
++#define MS7210_HDMI_TX_SHELL_CNTRL_DATA_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x26)
++#define MS7210_HDMI_TX_SHELL_LFSR0_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x27)
++#define MS7210_HDMI_TX_SHELL_LFSR1_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x28)
++#define MS7210_HDMI_TX_SHELL_LFSR2_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x29)
++#define MS7210_HDMI_TX_SHELL_LFSR3_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x2A)
++#define MS7210_HDMI_TX_SHELL_VOLUME_CFG0_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x70)
++#define MS7210_HDMI_TX_SHELL_I2S_LR_RATE_REG	(MS7210_HDMI_TX_SHELL_REGBASE + 0x21)
++
++/* audio ctrl */
++#define MS7210_HDMI_TX_MISC_AUD_CTRL		(0x48)
++#define MS7210_HDMI_TX_MISC_C_BYTE0		(0x50)
++
++/* HDCP */
++#define MS7210_HDMI_TX_HDCP_STATUS_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x80)
++#define MS7210_HDMI_TX_HDCP_CONTROL_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x81)
++#define MS7210_HDMI_TX_HDCP_BKSV0_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x82)
++#define MS7210_HDMI_TX_HDCP_AN0_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x87)
++#define MS7210_HDMI_TX_HDCP_RI0_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x94)
++#define MS7210_HDMI_TX_HDCP_RI1_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x95)
++#define MS7210_HDMI_TX_HDCP_KEY_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0x96)
++#define MS7210_HDMI_TX_HDCP_CFG1_REG		(MS7210_HDMI_TX_SHELL_REGBASE + 0xB7)
++
++/* audio module register address map */ 
++#define MS7210_HDMI_TX_AUDIO_REGBASE		(0x0530)
++
++#define MS7210_HDMI_TX_AUDIO_CFG_REG		(MS7210_HDMI_TX_AUDIO_REGBASE + 0x0)
++#define MS7210_HDMI_TX_AUDIO_RATE_REG		(MS7210_HDMI_TX_AUDIO_REGBASE + 0x1)
++#define MS7210_HDMI_TX_AUDIO_CH_EN_REG		(MS7210_HDMI_TX_AUDIO_REGBASE + 0x2)
++#define MS7210_HDMI_TX_AUDIO_BURST_PREAMBLE_REG	(MS7210_HDMI_TX_AUDIO_REGBASE + 0x3)
++#define MS7210_HDMI_TX_AUDIO_OUTSYNC_REG	(MS7210_HDMI_TX_AUDIO_REGBASE + 0x4)
++#define MS7210_HDMI_TX_AUDIO_CFG_I2S_REG	(MS7210_HDMI_TX_AUDIO_REGBASE + 0x5)
++#define MS7210_HDMI_TX_AUDIO_MODESEL_REG	(MS7210_HDMI_TX_AUDIO_REGBASE + 0x6)
++#define MS7210_HDMI_TX_AUDIO_CH_SWITCH_0_REG	(MS7210_HDMI_TX_AUDIO_REGBASE + 0x7)
++#define MS7210_HDMI_TX_AUDIO_CH_SWITCH_1_REG	(MS7210_HDMI_TX_AUDIO_REGBASE + 0x8)
++#define MS7210_HDMI_TX_AUDIO_CH_SWITCH_2_REG	(MS7210_HDMI_TX_AUDIO_REGBASE + 0x9)
++#define MS7210_HDMI_TX_AUDIO_LR_SWTICH_REG	(MS7210_HDMI_TX_AUDIO_REGBASE + 0xA)
++#define MS7210_HDMI_TX_AUDIO_SPDIF_SEL_REG	(MS7210_HDMI_TX_AUDIO_REGBASE + 0xB)
++#define MS7210_HDMI_TX_AUDIO_SPDIF_DIV_REG	(MS7210_HDMI_TX_AUDIO_REGBASE + 0xC)
++
++#define MS7210_HDMI_TX_AUDIO_BYPASSVOL_REG	(MS7210_HDMI_TX_AUDIO_REGBASE + 0x40)
++#define MS7210_HDMI_TX_AUDIO_VOL_0_REG		(MS7210_HDMI_TX_AUDIO_REGBASE + 0x41)
++#define MS7210_HDMI_TX_AUDIO_VOL_1_REG		(MS7210_HDMI_TX_AUDIO_REGBASE + 0x42)
++#define MS7210_HDMI_TX_AUDIO_VOL_2_REG		(MS7210_HDMI_TX_AUDIO_REGBASE + 0x43)
++#define MS7210_HDMI_TX_AUDIO_VS_0_REG		(MS7210_HDMI_TX_AUDIO_REGBASE + 0x44)
++#define MS7210_HDMI_TX_AUDIO_VS_1_REG		(MS7210_HDMI_TX_AUDIO_REGBASE + 0x45)
++#define MS7210_HDMI_TX_AUDIO_ASYNC_REG		(MS7210_HDMI_TX_AUDIO_REGBASE + 0x46)
++
++
++#endif /* __MS7210_H__ */

@@ -1,0 +1,52 @@
+FIRMWARE_VER:4.2.2
+MACHINE_MODEL:rk3188-adesk-std
+MACHINE_ID:007
+MANUFACTURER:rk3188
+MAGIC:0x5041524B
+ATAG:0x60000800
+MACHINE:3066
+CHECK_MASK:0x80
+KERNEL_IMG:0x60408000
+
+# =====================================================================
+# 主刷参数（boot.img + rootfs.img，init=/sbin/init）
+# =====================================================================
+#
+# 分区（eMMC 上没有 MBR/GPT，loader 按绝对扇区裸写，分区只能靠内核自建）：
+#   boot    扇区 0x2000 起，长 0x8000（4MiB 起，20MiB 止，16MiB 容量）
+#   rootfs  声明 0x0000A000（20MiB），工具实际落到 24MiB（固定 +0x2000 扇区）
+#   内核 blkdevparts 取 @24M，p1 起点与数据落点严格对齐（唯一实机挂载成功的偏移）
+#
+#   mtdparts 给 loader/RKDevTool 用（标称地址），blkdevparts 给内核用（实际落点），
+#   两者相差 4MiB 是这套 loader 的固定规律：0xA000×512 + 0x2000×512 = 24MiB。
+#
+# initrd=：主刷 CMDLINE 里不能有。主刷 boot.img 是纯内核（不带 ramdisk），
+#   留着 initrd= 只会让 loader 在 0x62000000 交一段残留垃圾，内核"解 initramfs
+#   失败 + 跳过挂根"，直接 exec /init → /sbin/init（都不存在）→ panic。
+#   只有刷 boot-rescue.img 时才需要 initrd=，用配套的救援参数。
+#
+# USB：usbcore.autosuspend=-1 + dwc2.power_down=0 两条必须带。
+#   端口一次失败的连接会让根 hub 自动挂起，dwc2 进 hibernation 后整块寄存器
+#   读回 0、5 个口全灭；这两条在 probe 前就生效，事后改 sysfs 无效。
+#
+# dwc_driver=2 是老 BSP 参数，6.12 忽略，日志里"Unknown kernel command line
+#   parameters"属正常。
+# clk_ignore_unused / pd_ignore_unused：RK3188 主线时钟/电源域默认会关掉
+#   原厂 loader 打开但内核暂未接管的门，留着会让显示/网口起不来。
+# panic=10：内核 panic 后 10 秒自动重启，配合 dw_wdt 做最后兜底。
+#
+# 刷完 TTL 应看到：
+#   mmcblk1: p1(rootfs) / EXT4-fs (mmcblk1p1): mounted / Run /sbin/init as init
+#   且不再出现 "Trying to unpack rootfs image as initramfs"
+# ---------------------------------------------------------------------
+# 串口为什么会缺字符、少行（v19 修）
+#   1) keep_bootcon 让"早期控制台(earlyprintk)"和"正式控制台(ttyS2)"
+#      在启动中期同时存在，同一行会被两套驱动交错写出去，115200 下
+#      一挤就串码、掉字。去掉它，控制台只留一套。
+#   2) loglevel=4 —— v19 加过，v20b 已永久撤掉。
+#      它只让 err 及更严重的行出控制台，而 0.554 秒之后的 eMMC / emac / DRM /
+#      systemd / getty 全是 INFO 级 → 串口一片空白、fbcon 也没内容可画，
+#      人看着就是"卡死"，其实是照样在启动。实机验证：只把这项去掉，立刻正常启动。
+#      结论：宁可串口掉字，也不能让"看不见"冒充"死了"。要看全量日志用 dmesg。
+# ---------------------------------------------------------------------
+CMDLINE:earlyprintk console=ttyS2,115200 console=tty0 fbcon=nodefer root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait init=/sbin/init blkdevparts=mmcblk1:-@24M(rootfs) mtdparts=rk29xxnand:0x00008000@0x00002000(boot),-@0x0000A000(rootfs) dwc_driver=2 usbcore.autosuspend=-1 dwc2.power_down=0 clk_ignore_unused pd_ignore_unused panic=10 cma=64M

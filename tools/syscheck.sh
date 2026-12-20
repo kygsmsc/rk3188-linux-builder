@@ -1,0 +1,588 @@
+#!/bin/sh
+# ============================================================================
+# syscheck.sh  --  kygs-RK3188_V 4.0.0 系统验收脚本
+#
+# 用途：刷完系统后，在盒子上跑一遍，逐项确认"硬件都在、驱动都绑上了、
+#       用户态都起来了"。只读检查 + 一个 /root 下的临时写测试，不改任何配置。
+#
+# 用法：
+#   sh /root/syscheck.sh             正常跑，结果打屏
+#   sh /root/syscheck.sh --save      同时落一份到 /root/syscheck-<时间>.txt
+#
+# 输出全 ASCII：这块板的 tty1 控制台字体是 8x16、没有中文字形，
+# 中文会变成一格一格的方块。所以运行输出只走英文；本文件的注释是中文，
+# 只在你 cat 它的时候才看见，不影响判读。
+#
+# 判读：每行开头是 [PASS] / [FAIL] / [WARN] / [info]
+#   [PASS] 符合预期
+#   [FAIL] 不符合预期，需要处理（末尾会汇总，有 FAIL 时退出码为 1）
+#   [WARN] 不是故障，但和默认配置不一样，值得看一眼
+#   [info] 只是把现场值打出来，供你比对，不参与判定
+# ============================================================================
+
+if [ "${1:-}" = "--save" ] && [ "${SYSCHK_REEXEC:-}" != "1" ]; then
+    LOG="/root/syscheck-$(date +%Y%m%d-%H%M%S).txt"
+    SYSCHK_REEXEC=1
+    export SYSCHK_REEXEC
+    exec sh "$0" 2>&1 | tee "$LOG"
+fi
+
+PASS=0
+FAIL=0
+WARN=0
+
+sec()  { printf '\n== %s ==\n' "$*"; }
+ok()   { PASS=$((PASS + 1)); printf '  [PASS] %s\n' "$*"; }
+bad()  { FAIL=$((FAIL + 1)); printf '  [FAIL] %s\n' "$*"; }
+warn() { WARN=$((WARN + 1)); printf '  [WARN] %s\n' "$*"; }
+inf()  { printf '  [info] %s\n' "$*"; }
+
+has() { command -v "$1" >/dev/null 2>&1; }
+
+# 判断某项是否存在且为真
+eq() { [ "$1" = "$2" ] && ok "$3 (=$1)" || bad "$3 (got '$1', want '$2')"; }
+
+rdn() { [ -r "$1" ] && tr -d '\0' < "$1" 2>/dev/null; }
+
+# ---------------------------------------------------------------- 0. 身份
+sec "0. identity"
+if [ "$(id -u)" = "0" ]; then ok "running as root"; else bad "not root - many checks will be empty"; fi
+
+KR=$(uname -r)
+inf "kernel: $KR"
+case "$KR" in
+    *rk3188*) ok "kernel tag contains rk3188" ;;
+    *)        warn "kernel tag has no rk3188 marker: $KR" ;;
+esac
+
+inf "uptime: $(uptime | sed 's/^ *//')"
+inf "date: $(date '+%Y-%m-%d %H:%M:%S %Z')"
+MODEL=$(rdn /proc/device-tree/model)
+[ -n "$MODEL" ] && inf "model: $MODEL"
+
+# ---------------------------------------------------------------- 0b. 镜像身份
+sec "0b. image identity (is this really the 4.0.0 rootfs?)"
+CE=$(cat /usr/lib/clock-epoch 2>/dev/null)
+[ -n "$CE" ] && inf "clock-epoch: $CE   (rootfs build reference date)"
+if [ -f /etc/rk3188-release ]; then
+    VF=$(sed -n 's/^VERSION_FULL="\(.*\)"$/\1/p' /etc/rk3188-release)
+    [ -n "$VF" ] && inf "VERSION_FULL: $VF"
+    case "$VF" in
+        "kygs-RK3188_V 4.0.0") ok "system version is kygs-RK3188_V 4.0.0" ;;
+        "")                    bad "/etc/rk3188-release has no VERSION_FULL" ;;
+        *)                     warn "system version is <$VF>, expected <kygs-RK3188_V 4.0.0>" ;;
+    esac
+    BT=$(sed -n 's/^BUILD_TIME="\(.*\)"$/\1/p' /etc/rk3188-release)
+    [ -n "$BT" ] && inf "build time (UTC): $BT"
+else
+    bad "/etc/rk3188-release missing - this is not a 4.0.0 image"
+    inf "every 4.0.0 build writes that file; its absence means an older image"
+fi
+MISS=""
+[ -x /usr/local/sbin/rtc-hym8563.sh ]            || MISS="$MISS rtc-hym8563.sh"
+[ -f /etc/systemd/system/rtc-load.service ]      || MISS="$MISS rtc-load.service"
+[ -f /etc/systemd/system/rtc-save.service ]      || MISS="$MISS rtc-save.service"
+[ -x /usr/local/sbin/rk3188-usb-mount.sh ]       || MISS="$MISS rk3188-usb-mount.sh"
+[ -f /etc/udev/rules.d/99-usb-automount.rules ]  || MISS="$MISS 99-usb-automount.rules"
+[ -x /usr/local/sbin/eth0-recover.sh ]           || MISS="$MISS eth0-recover.sh"
+if [ -z "$MISS" ]; then
+    ok "rootfs carries all six 4.0.0 user-space markers"
+else
+    bad "rootfs is NOT 4.0.0, missing:$MISS"
+    inf "a clean 4.0.0 image must contain every one of those six files"
+    inf "if only some are missing, the image is older or was patched by hand"
+fi
+
+# ---------------------------------------------------------------- 1. cmdline
+sec "1. cmdline (must match flash/parameter.txt)"
+CL=$(rdn /proc/cmdline)
+inf "cmdline: $CL"
+for p in earlyprintk console=ttyS2,115200 console=tty0 fbcon=nodefer \
+         root=/dev/mmcblk1p1 rootfstype=ext4 rw rootwait panic=10 cma=64M \
+         blkdevparts=mmcblk1: dwc_driver=2 dwc2.power_down=0 clk_ignore_unused; do
+    case "$CL" in
+        *"$p"*) ok "cmdline has $p" ;;
+        *)      bad "cmdline missing $p" ;;
+    esac
+done
+case "$CL" in
+    *loglevel=*) bad "cmdline contains loglevel= (forbidden: it hides boot output and looks like a hang)" ;;
+    *)           ok "no loglevel= in cmdline" ;;
+esac
+case "$CL" in
+    *oops=panic*) bad "cmdline contains oops=panic (withdrawn: it turns a recoverable oops into a reboot)" ;;
+    *)            ok "no oops=panic in cmdline" ;;
+esac
+case "$CL" in
+    *keep_bootcon*) bad "cmdline contains keep_bootcon (removed: it garbles the serial console)" ;;
+    *)              ok "no keep_bootcon in cmdline" ;;
+esac
+
+# ---------------------------------------------------------------- 2. CPU
+sec "2. CPU (4x Cortex-A9)"
+N=$(nproc 2>/dev/null || echo 0)
+eq "$N" "4" "cpu count"
+inf "model: $(awk -F: '/^model name|^Processor|^Hardware/{gsub(/^ +/,"",$2); print $2; exit}' /proc/cpuinfo)"
+ONLINE=$(cat /sys/devices/system/cpu/online 2>/dev/null)
+inf "cpu online list: $ONLINE"
+
+if [ -d /sys/devices/system/cpu/cpu0/cpufreq ]; then
+    warn "cpufreq registered -> DVFS is ON, but v20 default is OFF (cpu_dvfs unchecked)"
+    inf "governor=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)"
+    inf "cur_freq=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null)"
+    inf "avail=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_frequencies 2>/dev/null)"
+else
+    ok "cpufreq not registered -> DVFS off as designed (cpu_dvfs unchecked)"
+    inf "armclk is fixed by loader; see clock section for the actual rate"
+fi
+
+# ---------------------------------------------------------------- 3. 内存 / zram
+sec "3. memory / zram swap"
+MT=$(awk '/^MemTotal/{print $2}' /proc/meminfo)
+if [ "$MT" -gt 900000 ] 2>/dev/null && [ "$MT" -lt 1100000 ] 2>/dev/null; then
+    ok "MemTotal ${MT} kB (~1GB DDR3)"
+else
+    warn "MemTotal ${MT} kB, expected about 1GB"
+fi
+
+if [ -e /sys/block/zram0/disksize ]; then
+    ok "zram0 present, disksize=$(cat /sys/block/zram0/disksize) bytes"
+else
+    bad "zram0 missing"
+fi
+
+if grep -q '^/dev/zram0' /proc/swaps 2>/dev/null; then
+    ok "zram0 is an active swap device"
+    inf "$(grep '^/dev/zram0' /proc/swaps)"
+else
+    bad "zram0 is not in /proc/swaps (no swap)"
+fi
+
+if [ -r /sys/block/zram0/comp_algorithm ]; then
+    inf "zram algo: $(cat /sys/block/zram0/comp_algorithm)"
+fi
+
+eq "$(cat /proc/sys/vm/swappiness)" "10" "vm.swappiness"
+inf "dirty_background_ratio=$(cat /proc/sys/vm/dirty_background_ratio) dirty_ratio=$(cat /proc/sys/vm/dirty_ratio) vfs_cache_pressure=$(cat /proc/sys/vm/vfs_cache_pressure)"
+
+# ---------------------------------------------------------------- 4. eMMC
+sec "4. eMMC (48MHz SDR, no-sd/no-sdio, no vmmc regulator)"
+[ -b /dev/mmcblk1 ]   && ok "/dev/mmcblk1 exists"   || bad "/dev/mmcblk1 missing"
+[ -b /dev/mmcblk1p1 ] && ok "/dev/mmcblk1p1 exists" || bad "/dev/mmcblk1p1 missing"
+
+ROOTSRC=$(findmnt -n -o SOURCE / 2>/dev/null)
+ROOTFS=$(findmnt -n -o FSTYPE / 2>/dev/null)
+ROOTOPT=$(findmnt -n -o OPTIONS / 2>/dev/null)
+inf "root: source=$ROOTSRC fstype=$ROOTFS options=$ROOTOPT"
+case "$ROOTSRC" in
+    /dev/mmcblk1p1|/dev/root) ok "root device is the eMMC rootfs" ;;
+    *)                        bad "root device unexpected: $ROOTSRC" ;;
+esac
+eq "$ROOTFS" "ext4" "root fstype"
+case "$ROOTOPT" in
+    *rw*) ok "root mounted read-write" ;;
+    *)    bad "root is read-only" ;;
+esac
+inf "$(df -h / | tail -1)"
+
+BS=$(dmesg 2>/dev/null | grep -o 'Bus speed (slot [0-9]*) = [0-9]*' | tail -1 | sed 's/.*= //')
+if [ "$BS" = "48000000" ]; then
+    ok "eMMC bus speed 48MHz SDR"
+else
+    warn "eMMC bus speed = ${BS:-unknown} (expect 48000000)"
+fi
+
+if dmesg 2>/dev/null | grep -qE 'mmc1:.*(SD card|SDIO)'; then
+    bad "SD/SDIO enumeration seen on the eMMC host (no-sd/no-sdio not effective)"
+else
+    ok "no SD/SDIO enumeration on the eMMC host"
+fi
+
+if [ "$(id -u)" != "0" ]; then
+    inf "write test skipped (not root)"
+elif touch /root/.syscheck.tmp 2>/dev/null && rm -f /root/.syscheck.tmp; then
+    ok "root filesystem is writable"
+else
+    bad "root filesystem is NOT writable"
+fi
+
+# ---------------------------------------------------------------- 5. PMIC
+sec "5. PMIC rk808 (i2c1 @0x1b)"
+if [ -d /sys/bus/i2c/devices/1-001b ]; then
+    ok "i2c device 1-001b (rk808) bound"
+    [ -d /sys/bus/i2c/devices/1-001b/regulator ] && inf "rk808 regulator child directory present"
+else
+    bad "i2c device 1-001b (rk808) not bound"
+fi
+
+REG=""
+for f in /sys/class/regulator/regulator.*/name; do
+    [ -r "$f" ] && REG="$REG $(cat "$f" 2>/dev/null)"
+done
+inf "regulators:$REG"
+case "$REG" in
+    *vdd_arm*)  ok "regulator vdd_arm (DCDC1, cpu supply) registered" ;;
+    *)          bad "regulator vdd_arm missing" ;;
+esac
+case "$REG" in
+    *vdd_core*) ok "regulator vdd_core registered" ;;
+    *)          bad "regulator vdd_core missing" ;;
+esac
+case "$REG" in
+    *vcc_io*)   ok "regulator vcc_io registered" ;;
+    *)          bad "regulator vcc_io missing" ;;
+esac
+case "$REG" in
+    *usb-5v*)   ok "regulator usb-5v (VBUS enable) registered" ;;
+    *)          bad "regulator usb-5v missing - USB ports may have no 5V" ;;
+esac
+
+if has i2cdetect; then
+    inf "i2cdetect -y 1:"
+    i2cdetect -y -r 1 2>/dev/null | sed -n '1,9p' | sed 's/^/         /'
+fi
+
+# ---------------------------------------------------------------- 6. RTC
+sec "6. RTC (AT8563S / hym8563, rk808 RTC must be absent)"
+RTCS=""
+HY=""
+RKD=""
+for d in /sys/class/rtc/rtc*; do
+    [ -e "$d/name" ] || continue
+    n=$(cat "$d/name" 2>/dev/null)
+    b=$(basename "$d")
+    inf "$b = $n"
+    RTCS="$RTCS $n"
+    case "$n" in
+        *hym8563*|*HYM8563*) HY="$b" ;;
+        *rk808*)             RKD="$b" ;;
+    esac
+done
+
+if [ -n "$HY" ]; then
+    ok "AT8563S registered as $HY"
+else
+    bad "no hym8563 RTC registered - battery-backed clock unavailable"
+fi
+if [ -n "$RKD" ]; then
+    bad "rk808 RTC registered as $RKD - it steals rtc0 and reports 2013"
+    inf "kernel was built with CONFIG_RTC_DRV_RK808 on; 4.0.0 turns it off"
+else
+    ok "rk808 internal RTC not registered (as designed)"
+fi
+case "$(cat /sys/class/rtc/rtc0/name 2>/dev/null)" in
+    *hym8563*) ok "rtc0 is the AT8563S (the battery-backed one)" ;;
+    *rk808*)   bad "rtc0 is the rk808 RTC (no coin cell on this board: gives 2013)" ;;
+    "")        bad "no rtc0 at all" ;;
+    *)         warn "rtc0 is $(cat /sys/class/rtc/rtc0/name 2>/dev/null), expected hym8563" ;;
+esac
+
+if [ -n "$HY" ] && has hwclock; then
+    RT=$(hwclock -r -f "/dev/$HY" 2>/dev/null)
+    if [ -n "$RT" ]; then
+        inf "hwclock -r -f /dev/$HY : $RT"
+        RTS=$(date -d "$RT" +%s 2>/dev/null)
+        SYS=$(date +%s)
+        if [ -n "$RTS" ]; then
+            D=$((RTS - SYS))
+            [ "$D" -lt 0 ] && D=$((-D))
+            if [ "$D" -le 5 ]; then
+                ok "RTC and system clock agree within ${D}s"
+            else
+                bad "RTC and system clock differ by ${D}s"
+                inf "the RTC chip itself is fine; nothing loaded it into the system clock"
+                inf "check rtc-load.service and /usr/local/sbin/rtc-hym8563.sh"
+                [ -f /usr/lib/clock-epoch ] && inf "systemd fell back to clock-epoch: $(cat /usr/lib/clock-epoch)"
+            fi
+        fi
+        Y=$(date -d "$RT" +%Y 2>/dev/null)
+        if [ "${Y:-0}" -ge 2020 ] 2>/dev/null; then
+            ok "RTC year looks sane: $Y"
+        else
+            bad "RTC year is $Y - chip lost power or never set"
+        fi
+    else
+        bad "cannot read /dev/$HY with hwclock"
+    fi
+fi
+
+for u in rtc-load.service rtc-save.service; do
+    if systemctl is-enabled --quiet "$u" 2>/dev/null; then
+        ok "$u is enabled"
+    else
+        bad "$u is not enabled"
+    fi
+done
+systemctl is-active --quiet rtc-load.service 2>/dev/null && ok "rtc-load.service active" \
+    || warn "rtc-load.service not active right now (oneshot, may have exited)"
+[ -x /usr/local/sbin/rtc-hym8563.sh ] && ok "rtc-hym8563.sh present" || bad "rtc-hym8563.sh missing"
+
+# ---------------------------------------------------------------- 7. 网络
+sec "7. ethernet (RTL8201F + arc_emac)"
+if [ -e /sys/class/net/eth0 ]; then
+    ok "eth0 exists"
+    CAR=$(cat /sys/class/net/eth0/carrier 2>/dev/null)
+    if [ "$CAR" = "1" ]; then ok "carrier=1 (cable link up)"; else bad "carrier=$CAR (no cable link)"; fi
+    inf "operstate=$(cat /sys/class/net/eth0/operstate 2>/dev/null)"
+    if has ethtool; then
+        ES=$(ethtool eth0 2>/dev/null | grep -E 'Speed|Duplex|Link detected' | tr '\n' ' ')
+        case "$ES" in
+            *"Link detected: yes"*) ok "ethtool: $ES" ;;
+            *)                      bad "ethtool: $ES" ;;
+        esac
+    fi
+    IP4=$(ip -4 -o addr show dev eth0 2>/dev/null | awk '{print $4}' | head -1)
+    if [ -n "$IP4" ]; then ok "eth0 has IPv4 $IP4"; else bad "eth0 has no IPv4 address"; fi
+    GW=$(ip route 2>/dev/null | awk '/^default/{print $3; exit}')
+    if [ -n "$GW" ]; then
+        ok "default gateway $GW"
+        if ping -c 3 -W 2 "$GW" >/dev/null 2>&1; then
+            ok "ping gateway OK"
+        else
+            bad "ping gateway failed"
+        fi
+    else
+        bad "no default route"
+    fi
+else
+    bad "eth0 does not exist"
+fi
+
+inf "resolv.conf: $(tr '\n' ' ' < /etc/resolv.conf 2>/dev/null)"
+if getent hosts mirrors.aliyun.com >/dev/null 2>&1; then
+    ok "DNS resolution works"
+else
+    warn "DNS resolution failed (external network or DNS server issue)"
+fi
+
+for u in rk3188-dns-sync.timer eth0-recover.timer; do
+    systemctl is-active --quiet "$u" 2>/dev/null && ok "$u active" || warn "$u not active"
+done
+
+# ---------------------------------------------------------------- 8. USB
+sec "8. USB (dwc2 + FE2.1 hub + automount)"
+if has lsusb; then
+    USB=$(lsusb 2>/dev/null)
+    if [ -n "$USB" ]; then
+        inf "lsusb:"
+        printf '%s\n' "$USB" | sed 's/^/         /'
+        case "$USB" in
+            *Hub*|*hub*) ok "a USB hub is enumerated (FE2.1)" ;;
+            *)           warn "no hub found on the USB bus" ;;
+        esac
+    else
+        bad "lsusb returned nothing (no USB bus at all)"
+    fi
+else
+    warn "lsusb not installed, skipping device list"
+fi
+
+if [ -e /sys/bus/usb/devices/usb1 ]; then ok "usb1 root hub present"; else warn "usb1 root hub missing"; fi
+inf "dmesg dwc2: $(dmesg 2>/dev/null | grep -i dwc2 | tail -3 | tr '\n' '|')"
+
+[ -x /usr/local/sbin/rk3188-usb-mount.sh ] && ok "rk3188-usb-mount.sh present and executable" \
+    || bad "rk3188-usb-mount.sh missing or not executable"
+[ -f /etc/udev/rules.d/99-usb-automount.rules ] && ok "99-usb-automount.rules present" \
+    || bad "99-usb-automount.rules missing"
+[ -f /etc/systemd/system/rk3188-usb-mount@.service ] && ok "rk3188-usb-mount@.service present" \
+    || bad "rk3188-usb-mount@.service missing"
+
+if [ -f /etc/rk3188-usb-force-rw ]; then
+    inf "/etc/rk3188-usb-force-rw EXISTS -> dirty NTFS volumes get forced rw mount"
+else
+    inf "/etc/rk3188-usb-force-rw absent -> dirty NTFS volumes mount read-only (safe default)"
+fi
+
+inf "mounted removable: $(mount 2>/dev/null | awk '$2 ~ /^\/media\//{printf "%s(%s) ", $2, $5}')"
+inf "/media content: $(ls /media 2>/dev/null | tr '\n' ' ')"
+
+# ---------------------------------------------------------------- 9. 显示
+sec "9. display (VOP0 -> panel-dpi -> MS7210)"
+if [ -e /dev/fb0 ]; then
+    ok "/dev/fb0 exists"
+    inf "fb0 virtual_size=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null) stride=$(cat /sys/class/graphics/fb0/stride 2>/dev/null)"
+    VS=$(cat /sys/class/graphics/fb0/virtual_size 2>/dev/null)
+    case "$VS" in
+        1920,1080) ok "framebuffer is 1920x1080 (1080p60 pack)" ;;
+        1280,720)  warn "framebuffer is 1280x720 (720p pack)" ;;
+        *)         warn "framebuffer size unexpected: $VS" ;;
+    esac
+else
+    bad "/dev/fb0 missing"
+fi
+
+inf "dri nodes: $(ls /dev/dri 2>/dev/null | tr '\n' ' ')"
+
+if [ -d /sys/bus/i2c/devices/2-002b ]; then
+    ok "MS7210 bound on i2c2 @0x2b"
+else
+    bad "MS7210 (i2c2 @0x2b) not bound"
+fi
+inf "dmesg ms7210: $(dmesg 2>/dev/null | grep -i ms7210 | tail -3 | tr '\n' '|')"
+
+if has i2cdetect; then
+    inf "i2c-2 scan (a bound chip shows as UU, that is the healthy case):"
+    i2cdetect -y -r 2 2>/dev/null | sed -n '1,9p' | sed 's/^/         /'
+fi
+
+if [ -e /dev/fb0 ] && [ -w /dev/fb0 ]; then
+    inf "screen content: run   cat /dev/urandom > /dev/fb0   to force visible noise"
+fi
+
+# ---------------------------------------------------------------- 10. 音频
+sec "10. audio (ES8316 codec + i2s0)"
+if [ -d /sys/bus/i2c/devices/4-0010 ]; then
+    ok "ES8316 bound on i2c4 @0x10"
+else
+    bad "ES8316 (i2c4 @0x10) not bound"
+fi
+[ -e /proc/asound/card0 ] && ok "/proc/asound/card0 exists" || bad "/proc/asound/card0 missing"
+if has aplay; then
+    inf "aplay -l:"
+    aplay -l 2>/dev/null | sed -n '1,6p' | sed 's/^/         /'
+fi
+if has amixer; then
+    CNT=$(amixer -c 0 scontrols 2>/dev/null | wc -l)
+    if [ "$CNT" -gt 0 ] 2>/dev/null; then ok "mixer has $CNT controls"; else bad "mixer has no controls"; fi
+fi
+[ -f /var/lib/alsa/asound.state ] && ok "asound.state present (volume will be restored at boot)" \
+    || warn "asound.state absent (first boot writes it)"
+systemctl is-active --quiet rk3188-audio-init.service 2>/dev/null && ok "rk3188-audio-init.service active" \
+    || warn "rk3188-audio-init.service not active"
+
+# ---------------------------------------------------------------- 11. GPU
+sec "11. GPU (Mali-400 / lima)"
+if [ -e /dev/dri/renderD128 ]; then ok "/dev/dri/renderD128 present"; else bad "renderD128 missing - lima not enabled in this build"; fi
+if dmesg 2>/dev/null | grep -qi 'lima 10090000'; then
+    ok "lima probed (10090000.gpu)"
+    inf "$(dmesg 2>/dev/null | grep -i lima | tail -3 | tr '\n' '|')"
+else
+    bad "no 'lima 10090000' in dmesg"
+fi
+DRI=$(ls -d /usr/lib/*-linux-gnueabihf/dri 2>/dev/null | head -1)
+if [ -n "$DRI" ] && [ -e "$DRI/lima_dri.so" ]; then
+    ok "Mesa lima driver present: $DRI/lima_dri.so"
+else
+    bad "lima_dri.so missing (Mesa lima not installed)"
+fi
+if has kmscube; then
+    ok "kmscube present - run it to see the spinning cube"
+else
+    warn "kmscube missing - cannot do visual GL test"
+fi
+
+# ---------------------------------------------------------------- 12. VPU
+sec "12. VPU (hantro H.264 decode)"
+if ls /dev/video* >/dev/null 2>&1; then
+    ok "/dev/video* present: $(ls /dev/video* | tr '\n' ' ')"
+    for d in /sys/class/video4linux/video*; do
+        [ -e "$d/name" ] && inf "$(basename "$d") = $(cat "$d/name")"
+    done
+else
+    bad "no /dev/video* - hantro not enabled in this build"
+fi
+if dmesg 2>/dev/null | grep -qiE 'hantro|verisilicon|rk3066-vpu'; then
+    ok "hantro/vpu driver probed"
+    inf "$(dmesg 2>/dev/null | grep -iE 'hantro|verisilicon' | tail -3 | tr '\n' '|')"
+else
+    bad "no hantro probe message in dmesg"
+fi
+if lsmod 2>/dev/null | grep -q hantro; then
+    inf "module: $(lsmod | grep hantro)"
+else
+    inf "hantro is built into the kernel (no module entry) or not loaded"
+fi
+
+# ---------------------------------------------------------------- 13. LED
+sec "13. LEDs"
+for l in 'adesk:red:power' 'adesk:blue:status'; do
+    if [ -d "/sys/class/leds/$l" ]; then
+        ok "led $l registered, brightness=$(cat "/sys/class/leds/$l/brightness" 2>/dev/null)"
+    else
+        bad "led $l missing"
+    fi
+done
+
+# ---------------------------------------------------------------- 14. 看门狗 / 取证
+sec "14. watchdog / pstore / forensics"
+[ -e /dev/watchdog ] && ok "/dev/watchdog present" || bad "/dev/watchdog missing"
+WD=$(grep -rhs '^RuntimeWatchdogSec=' /etc/systemd/system.conf /etc/systemd/system.conf.d/ 2>/dev/null | head -1)
+if [ -n "$WD" ]; then
+    ok "systemd $WD"
+else
+    bad "RuntimeWatchdogSec not set (looked in system.conf and system.conf.d)"
+fi
+inf "effective: $(systemctl show -p RuntimeWatchdogUSec 2>/dev/null)"
+[ -d /sys/fs/pstore ] && ok "/sys/fs/pstore exists" || warn "/sys/fs/pstore missing"
+if [ -d /proc/device-tree/reserved-memory ]; then
+    R=$(ls /proc/device-tree/reserved-memory 2>/dev/null | tr '\n' ' ')
+    inf "reserved-memory nodes: $R"
+    case "$R" in
+        *ramoops*) ok "ramoops reserved-memory node present" ;;
+        *)         bad "ramoops node missing - no crash log after a hang" ;;
+    esac
+fi
+inf "pstore content: $(ls /sys/fs/pstore 2>/dev/null | tr '\n' ' ')"
+
+# ---------------------------------------------------------------- 15. 服务
+sec "15. systemd services"
+UNITS="systemd-networkd.service ssh.service rk3188-modorder.service rk3188-growfs.service rk3188-dns-sync.timer eth0-recover.timer irq-affinity.service rk3188-audio-restore.service systemd-timesyncd.service"
+[ -d /sys/devices/system/cpu/cpu0/cpufreq ] && UNITS="$UNITS cpu-governor.service"
+for u in $UNITS; do
+    if systemctl is-enabled --quiet "$u" 2>/dev/null; then EN="enabled"; else EN="disabled"; fi
+    if systemctl is-active  --quiet "$u" 2>/dev/null; then AC="active";  else AC="inactive"; fi
+    case "$AC" in
+        active) ok "$u $AC / $EN" ;;
+        *)      warn "$u $AC / $EN" ;;
+    esac
+done
+FAILED=$(systemctl --failed --no-legend --no-pager 2>/dev/null | wc -l)
+if [ "$FAILED" -eq 0 ] 2>/dev/null; then ok "no failed units"; else warn "$FAILED failed unit(s):"; systemctl --failed --no-legend --no-pager 2>/dev/null | sed 's/^/         /'; fi
+
+# ---------------------------------------------------------------- 16. 时钟 / 中断
+sec "16. clocks and interrupts"
+# clk_summary 依赖 debugfs；没挂就挂一下（只读操作，不改任何配置）
+if [ ! -d /sys/kernel/debug/clk ] && [ "$(id -u)" = "0" ]; then
+    mount -t debugfs none /sys/kernel/debug 2>/dev/null
+fi
+clk() { awk -v n="$1" '$0 ~ n {for(i=2;i<=NF;i++) if ($i+0>1000000){print $i; exit}}' /sys/kernel/debug/clk/clk_summary 2>/dev/null; }
+if [ -d /sys/kernel/debug/clk ]; then
+    DC=$(clk dclk_lcdc0)
+    if [ "$DC" = "148500000" ]; then ok "dclk_lcdc0 = 148.5MHz (1080p60)"; else warn "dclk_lcdc0 = ${DC:-unreadable} (expect 148500000)"; fi
+    inf "aclk_gpu = $(clk aclk_gpu)"
+    inf "sclk_emmc = $(clk sclk_emmc)"
+    inf "armclk = $(clk armclk)"
+else
+    warn "/sys/kernel/debug/clk unreadable - is debugfs mounted?"
+fi
+
+inf "interrupts (mmc / eth):"
+grep -iE 'mmc|eth|dw-mci' /proc/interrupts 2>/dev/null | sed 's/^/         /' | head -6
+
+# ---------------------------------------------------------------- 17. 温度
+sec "17. thermal"
+for z in /sys/class/thermal/thermal_zone*; do
+    [ -e "$z/temp" ] || continue
+    T=$(cat "$z/temp" 2>/dev/null)
+    case "$T" in
+        ''|*[!0-9-]*) continue ;;
+    esac
+    C=$((T / 1000))
+    if [ "$C" -gt 0 ] 2>/dev/null; then
+        N=$(cat "$z/type" 2>/dev/null)
+        if [ "$C" -ge 65 ]; then warn "thermal $N = ${C}C (hot)"; else ok "thermal $N = ${C}C"; fi
+    fi
+done
+
+# ---------------------------------------------------------------- 汇总
+sec "summary"
+printf '  PASS=%s  FAIL=%s  WARN=%s\n' "$PASS" "$FAIL" "$WARN"
+if [ "$FAIL" -eq 0 ]; then
+    printf '  RESULT: hardware acceptance PASSED\n'
+else
+    printf '  RESULT: %s check(s) FAILED - see [FAIL] lines above\n' "$FAIL"
+fi
+printf '  note: a single green run does not prove long-term stability\n'
+printf '        (intermittent hangs need hours of uptime, check: uptime)\n\n'
+
+[ "$FAIL" -eq 0 ] && exit 0 || exit 1

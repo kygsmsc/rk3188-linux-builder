@@ -1,0 +1,66 @@
+v19 网络：ARC EMAC 接收路径加固
+
+--- a/drivers/net/ethernet/arc/emac.h	2026-12-19 12:50:02.288169395 +0800
++++ b/drivers/net/ethernet/arc/emac.h	2026-12-19 12:50:08.869062136 +0800
+@@ -84,8 +84,16 @@
+ 	dma_addr_t data;
+ };
+ 
+-/* Number of Rx/Tx BD's */
+-#define RX_BD_NUM	128
++/* Number of Rx/Tx BD's
++ *
++ * RX_BD_NUM 从 128 提到 192：R_CTRL 里 RXBDNUM 只有 8 位
++ * （arc_emac_open 里写的是 "RX_BD_NUM << 24"），上限 255。
++ * 所以不能照搬主流驱动的 512 —— 512<<24 在 32 位里溢出成 0，
++ * 等于告诉硬件"接收环长度为 0"。192 是 8 位上限内能取的最大整倍档。
++ * 接收缓冲从 128x1536=192KB 提到 192x1536=288KB，
++ * 按 100Mbps 满速折算，抗中断延迟从约 15ms 提到约 22ms。
++ */
++#define RX_BD_NUM	192
+ #define TX_BD_NUM	128
+ 
+ #define RX_RING_SZ	(RX_BD_NUM * sizeof(struct arc_emac_bd))
+--- a/drivers/net/ethernet/arc/emac_main.c	2026-12-19 12:50:02.281169509 +0800
++++ b/drivers/net/ethernet/arc/emac_main.c	2026-12-19 12:50:08.870062120 +0800
+@@ -195,6 +195,23 @@
+ 		 */
+ 		*last_rx_bd = (*last_rx_bd + 1) % RX_BD_NUM;
+ 
++		/* 先校验长度再往下走：BD 里的长度字段由硬件写，RX 卡死或
++		 * MAC 重启那一瞬间可能是个坏值。若放任它走到 skb_put()，
++		 * skb->tail 会越过缓冲区末尾，而 DMA 其实已经把超长数据
++		 * 写进内存了 —— 那是一次实打实的越界写。丢掉这一帧最安全。
++		 */
++		pktlen = info & LEN_MASK;
++		if (unlikely(pktlen > EMAC_BUFFER_SIZE)) {
++			if (net_ratelimit())
++				netdev_err(ndev, "oversized frame (%u > %u), dropped\n",
++					   pktlen, EMAC_BUFFER_SIZE);
++			rxbd->info = cpu_to_le32(FOR_EMAC | EMAC_BUFFER_SIZE);
++			stats->rx_errors++;
++			stats->rx_length_errors++;
++			stats->rx_dropped++;
++			continue;
++		}
++
+ 		if (unlikely((info & FIRST_OR_LAST_MASK) !=
+ 			     FIRST_OR_LAST_MASK)) {
+ 			/* We pre-allocate buffers of MTU size so incoming
+@@ -830,6 +847,16 @@
+ 	}
+ 	priv->last_rx_bd = 0;
+ 
++	/* 把描述符基址重写一遍，让硬件的 BD 游标也从环首开始。
++	 * 关 MAC 不保证硬件内部游标回到 0，而上面已经把软件游标
++	 * last_rx_bd 归零了。两者一错开，驱动下一轮从 0 号 BD 开始扫，
++	 * 看到"还是 EMAC 所有"就 break，要等硬件绕整整一圈才恢复 ——
++	 * 表现就是重启之后收包几乎停滞（实测吞吐掉到 1%）。
++	 * R_RX_RING/R_TX_RING 是基址寄存器，MAC 处于关闭态时重写最保险。
++	 */
++	arc_reg_set(priv, R_RX_RING, (unsigned int)priv->rxbd_dma);
++	arc_reg_set(priv, R_TX_RING, (unsigned int)priv->txbd_dma);
++
+ 	/* Make sure info is visible to EMAC before enable */
+ 	wmb();
+ 
