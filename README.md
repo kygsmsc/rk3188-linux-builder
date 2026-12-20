@@ -1,4 +1,4 @@
-# kygs-RK3188_V 4.2.0
+# kygs-RK3188_V 4.2.1
 
 给 **aDesk-STD-200H-s**（RK3188 瘦终端，板号 WI3310A_V20）移植的**主线 Linux** 系统。
 在 GitHub Actions 上在线编译，产出可直接刷进机器的 `boot.img` / `rootfs.img`。
@@ -39,7 +39,7 @@
    | CPU 运行策略 | performance | 只在勾了自动调频时生效 |
    | HDMI 兼容补丁 | 勾 | 老显示器/长线更稳，非排查问题不要关 |
 
-4. 跑完在 **Releases** 页拿包：`kygs-RK3188_V4.2.0-<系统>-<档位>-<策略>.zip`。
+4. 跑完在 **Releases** 页拿包：`kygs-RK3188_V4.2.1-<系统>-<档位>-<策略>.zip`。
    包里是 `boot.img`、`boot-720p.img`、`rootfs.img`、`dtb-*.dtb`、
    `parameter.txt`、`构建说明.txt`、`README.md`、`移植技术手册.md`。
 
@@ -78,7 +78,7 @@ ssh root@<板子IP> 'sh /root/syscheck.sh --save'
 `[PASS]` / `[FAIL]` / `[WARN]` / `[info]`，有 FAIL 时退出码 1。
 结果会存到 `/root/syscheck-<时间>.txt`。
 
-判读方法见手册第 10 章。**全新的 4.2.0 系统应当 0 FAIL。**
+判读方法见手册第 10 章。**全新的 4.2.1 系统应当 0 FAIL。**
 
 ---
 
@@ -122,7 +122,7 @@ CPU 从 891MHz 升到 1.608GHz（约 +80%）。`performance` 只在开机时切�
 
 **Q：开机时间停在 2013 年或某个 10 月？**
 `cat /sys/class/rtc/rtc0/name` 必须是 `rtc-hym8563`。若显示 `rk808-rtc`，
-说明跑的不是 4.2.0（内核里 `CONFIG_RTC_DRV_RK808` 没关掉）。见手册 7.3。
+说明跑的不是 4.2.1（内核里 `CONFIG_RTC_DRV_RK808` 没关掉）。见手册 7.3。
 
 **Q：U 盘插上没反应 / 只读？**
 `dmesg | grep rk3188-usb`。NTFS 卷带 dirty 标志（Windows 没安全弹出）时

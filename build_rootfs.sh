@@ -440,8 +440,8 @@ audit_rootfs() {
   grep -q '^MALLOC_ARENA_MAX=' "$MNT/etc/environment" || { echo "❌ MALLOC_ARENA_MAX 没写进 /etc/environment"; FAIL=1; }
   # TRIM：4.2.0 起靠每周 timer 保持 eMMC 写速，缺了不致命，但要报出来
   if [ -f "$MNT/etc/systemd/system/rk3188-fstrim.timer" ]; then
-    [ -e "$MNT/etc/systemd/system/timers.target.wants/rk3188-fstrim.timer" ] \
-      || { echo "❌ rk3188-fstrim.timer 没被 enable"; FAIL=1; }
+    [ -L "$MNT/etc/systemd/system/timers.target.wants/rk3188-fstrim.timer" ] \
+      || { echo "❌ rk3188-fstrim.timer 没被 enable（timers.target.wants 里没有链接）"; FAIL=1; }
   else
     echo "❌ 缺 rk3188-fstrim.timer"; FAIL=1
   fi
@@ -454,7 +454,7 @@ audit_rootfs() {
     || { echo "❌ rtc 脚本里没有按 hym8563 名字匹配"; FAIL=1; }
   # 版本文件：内容必须与 workflow 传进来的 SYSTEM_VERSION 一致
   if [ -f "$MNT/etc/rk3188-release" ]; then
-    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.2.0}\"" "$MNT/etc/rk3188-release" \
+    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.2.1}\"" "$MNT/etc/rk3188-release" \
       || { echo "❌ /etc/rk3188-release 里的版本号与构建传入的不一致"; FAIL=1; }
   else
     echo "❌ 缺 /etc/rk3188-release"; FAIL=1
@@ -1116,9 +1116,10 @@ Documentation=man:fstrim(8)
 
 [Service]
 Type=oneshot
-# -a 全部已挂载的文件系统；-v 结果写进 journal。
-# 前面的 "-" 表示"失败不算单元失败"：万一颗粒不支持 discard，不该每周亮一次红灯
-ExecStart=-/sbin/fstrim -av
+# 用 sh 包一层找 fstrim：Debian 12 / Ubuntu 22.04 把它从 util-linux 拆到了
+# util-linux-extra，路径可能是 /sbin 也可能是 /usr/sbin。开头的 "-" 表示
+# "失败不算单元失败"——颗粒不支持 discard 时不该每周亮一次红灯。
+ExecStart=-/bin/sh -c 'f=$(command -v fstrim); [ -n "$f" ] && exec "$f" -av'
 Nice=19
 IOSchedulingClass=idle
 EOF
@@ -1136,12 +1137,25 @@ AccuracySec=1h
 [Install]
 WantedBy=timers.target
 EOF
-if [ -x "$R/sbin/fstrim" ] || [ -x "$R/usr/sbin/fstrim" ]; then
-    run systemctl enable rk3188-fstrim.timer
-    echo "  → 已启用每周 TRIM（rk3188-fstrim.timer）"
-else
-    echo "  ⚠️ 镜像里没有 /sbin/fstrim（util-linux 被裁），TRIM 跳过"
+
+# fstrim 二进制：不在就补装 util-linux-extra（4.2.0 就是漏了这一步，
+# 导致"没有 fstrim 就跳过 enable"的分支把整个 timer 跳掉了）
+if [ ! -x "$R/sbin/fstrim" ] && [ ! -x "$R/usr/sbin/fstrim" ]; then
+    run apt-get install -y -qq --no-install-recommends util-linux-extra || true
 fi
+if [ -x "$R/sbin/fstrim" ] || [ -x "$R/usr/sbin/fstrim" ]; then
+    echo "  → fstrim 就位"
+else
+    echo "  ⚠️ 仍找不到 fstrim 二进制：timer 照装，执行时靠 '-' 前缀吞掉失败，不会刷红灯"
+fi
+
+# 挂到 timers.target：不依赖 chroot 里 systemctl enable 是否落地，直接建软链。
+# 链接目标写镜像内的绝对路径（/etc/...），在 chroot 与镜像里都成立。
+mkdir -p "$R/etc/systemd/system/timers.target.wants"
+ln -sfn /etc/systemd/system/rk3188-fstrim.timer \
+        "$R/etc/systemd/system/timers.target.wants/rk3188-fstrim.timer"
+run systemctl enable rk3188-fstrim.timer >/dev/null 2>&1 || true
+echo "  → 已启用每周 TRIM（rk3188-fstrim.timer）"
 
 echo "===== 9. 性能：中断亲和 ====="
 # 四个核共用一条 GIC，内核默认把所有 SPI 都投 CPU0：网口/eMMC/USB 的中断
@@ -1982,9 +1996,9 @@ fi
 # ---- 版本信息：/etc/rk3188-release（机器可读）+ /etc/issue（登录横幅）----
 # 三处版本必须一致：workflow 的 SYSTEM_VERSION、仓库 VERSION 首行、这里的文件内容。
 # 构建第一步已经核对过前两处，这里把第三个写进去。
-SYSTEM_VERSION="${SYSTEM_VERSION:-kygs-RK3188_V 4.2.0}"
-SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.2.0  →  kygs-RK3188
-SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.2.0  →  4.2.0
+SYSTEM_VERSION="${SYSTEM_VERSION:-kygs-RK3188_V 4.2.1}"
+SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.2.1  →  kygs-RK3188
+SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.2.1  →  4.2.0
 case "${INSTALL_MESA}" in yes|YES|true|1) GPU_ONOFF=on ;; *) GPU_ONOFF=off ;; esac
 case "${CPU_AUTO_FREQ:-false}" in true|on|yes|1) FREQ_ONOFF=on ;; *) FREQ_ONOFF=off ;; esac
 $SUDO tee "$MNT/etc/rk3188-release" >/dev/null <<REL
