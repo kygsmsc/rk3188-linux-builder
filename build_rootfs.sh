@@ -445,6 +445,20 @@ audit_rootfs() {
   else
     echo "❌ 缺 rk3188-fstrim.timer"; FAIL=1
   fi
+  # 无线（只有勾了才查）：wpa_supplicant 缺了无线就是废的，直接判失败；
+  # 固件靠联网下载，失败只警告不拦构建（离线环境照样要能出包）。
+  if [ "${WITH_WIFI:-no}" = "yes" ]; then
+    [ -x "$MNT/usr/sbin/wpa_supplicant" ] || [ -x "$MNT/sbin/wpa_supplicant" ] \
+      || { echo "❌ 勾了 USB 无线，但镜像里没有 wpa_supplicant"; FAIL=1; }
+    [ -f "$MNT/usr/local/sbin/wifi-connect.sh" ] \
+      || { echo "❌ 缺 /usr/local/sbin/wifi-connect.sh"; FAIL=1; }
+    if [ -d "$MNT/lib/firmware/rtw88" ] || [ -d "$MNT/lib/firmware/rtlwifi" ] \
+       || [ -f "$MNT/lib/firmware/mt7601u.bin" ]; then
+      echo "  无线固件：已在 /lib/firmware"
+    else
+      echo "  ⚠️ /lib/firmware 里没有无线固件（linux-firmware 没下到），插卡不会出 wlan0"
+    fi
+  fi
   # RTC：开机读、关机写两个单元必须都 enable，脚本必须按名字找 hym8563（不能写死 rtc1）
   for u in rtc-load.service rtc-save.service; do
     [ -L "$MNT/etc/systemd/system/multi-user.target.wants/$u" ] \
@@ -454,7 +468,7 @@ audit_rootfs() {
     || { echo "❌ rtc 脚本里没有按 hym8563 名字匹配"; FAIL=1; }
   # 版本文件：内容必须与 workflow 传进来的 SYSTEM_VERSION 一致
   if [ -f "$MNT/etc/rk3188-release" ]; then
-    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.2.1}\"" "$MNT/etc/rk3188-release" \
+    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.0}\"" "$MNT/etc/rk3188-release" \
       || { echo "❌ /etc/rk3188-release 里的版本号与构建传入的不一致"; FAIL=1; }
   else
     echo "❌ 缺 /etc/rk3188-release"; FAIL=1
@@ -503,6 +517,7 @@ INSTALL_SSH="${INSTALL_SSH:-yes}"
 CPU_MAX_MHZ="${CPU_MAX_MHZ:-}"      # 空 = full；非空则把 governor 的封顶对齐到该档
 ZRAM_SIZE="${ZRAM_SIZE:-768M}"
 GOVERNOR="${GOVERNOR:-performance}"
+WITH_WIFI="${WITH_WIFI:-no}"      # yes = 编无线驱动 + 装固件与 wpa_supplicant
 
 export DEBIAN_FRONTEND=noninteractive
 export LC_ALL=C
@@ -630,6 +645,107 @@ fi
 # 链路状态里读 DHCP 下发的 DNS 写进 /etc/resolv.conf，没拿到就落公共 DNS。
 # 好处是行为在 jammy / noble / bookworm / trixie 上完全一致，不依赖某个包存在与否。
 echo "  → DNS 走 dns-sync（不依赖 systemd-resolved）"
+
+echo "===== 2b. USB 无线网卡（WITH_WIFI=${WITH_WIFI}）====="
+if [ "$WITH_WIFI" = "yes" ]; then
+  # 驱动在内核里（build.yml 的 usb_wifi 开关负责编），这里只管三件事：
+  # 用户态工具、网卡固件、一个能一把连上的脚本。
+  for p in wpasupplicant iw rfkill; do
+      run apt-get install -y -qq --no-install-recommends "$p" \
+          || echo "  ⚠️ $p 没装上（无线会不可用）"
+  done
+
+  # 固件：不装整个 linux-firmware（Debian 上 400MB+，1G 的 rootfs 会撑爆），
+  # 只从包里抽出本板用得上的目录：rtlwifi/rtw88（Realtek）、mt76（MediaTek）、
+  # ath9k_htc 的两个 .fw、以及 regulatory.db（缺了它 cfg80211 没有法规域，
+  # 很多信道会被判非法，看起来像"能连但没网"）。
+  if [ "$DRY" = "1" ]; then
+      echo "  [dry] apt-get download linux-firmware 后抽 rtlwifi/rtw88/mt76/regulatory.db"
+  else
+      rm -f /tmp/linux-firmware_*.deb
+      ( cd /tmp && apt-get download linux-firmware >/dev/null 2>&1 ) || true
+      FWD=$(ls -1 /tmp/linux-firmware_*.deb 2>/dev/null | head -1)
+      if [ -n "$FWD" ]; then
+          rm -rf /tmp/fwx && mkdir -p /tmp/fwx
+          dpkg-deb -x "$FWD" /tmp/fwx
+          mkdir -p /lib/firmware
+          for k in rtlwifi rtw88 rtl_nic mt76 \
+                   regulatory.db regulatory.db.p7s \
+                   mt7601u.bin htc_7010.fw htc_9271.fw; do
+              [ -e "/tmp/fwx/lib/firmware/$k" ] && cp -a "/tmp/fwx/lib/firmware/$k" /lib/firmware/
+          done
+          rm -rf /tmp/fwx "$FWD"
+          echo "  → 固件已就位：$(du -sh /lib/firmware 2>/dev/null | cut -f1)"
+      else
+          echo "  ⚠️ 没下到 linux-firmware：驱动能加载，但网卡会卡在"
+          echo "     'Direct firmware load failed'，插上也不出 wlan0"
+      fi
+  fi
+
+  # DHCP：链路由 wpa_supplicant 拉起，地址由 networkd 要（与有线同一套机制）
+  mkdir -p "$R/etc/systemd/network" "$R/etc/wpa_supplicant"
+  cat > "$R/etc/systemd/network/25-wlan.network" <<'EOF'
+[Match]
+Name=wl*
+
+[Network]
+DHCP=yes
+EOF
+
+  cat > "$SH/wifi-connect.sh" <<'EOF'
+#!/bin/sh
+# 由 build_rootfs.sh 生成：连一个 WPA2/WPA3-PSK 无线网络
+# 用法：wifi-connect.sh <SSID> <密码> [网卡名，默认 wlan0]
+set -u
+SSID="${1:-}"; PSK="${2:-}"; IFACE="${3:-wlan0}"
+if [ -z "$SSID" ] || [ -z "$PSK" ]; then
+    echo "用法: wifi-connect.sh <SSID> <密码> [网卡名]"
+    echo "先看网卡名: ls /sys/class/net    （插上后应出现 wlan0）"
+    exit 2
+fi
+[ -e "/sys/class/net/$IFACE" ] || { echo "找不到网卡 $IFACE"; ls /sys/class/net; exit 1; }
+
+# 有的卡上电就是 rfkill soft-block，先解掉再谈连接
+rfkill unblock wifi 2>/dev/null || true
+
+CONF="/etc/wpa_supplicant/wpa_supplicant-$IFACE.conf"
+umask 077
+{
+    echo "country=CN"
+    echo "ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev"
+    echo "update_config=1"
+    wpa_passphrase "$SSID" "$PSK"
+} > "$CONF"
+
+systemctl enable "wpa_supplicant@$IFACE" >/dev/null 2>&1 || true
+systemctl restart "wpa_supplicant@$IFACE" || { echo "wpa_supplicant 起不来"; exit 1; }
+
+i=0
+while [ $i -lt 20 ]; do
+    iw dev "$IFACE" link 2>/dev/null | grep -q "^Connected to" && break
+    i=$((i+1)); sleep 0.5
+done
+
+if iw dev "$IFACE" link 2>/dev/null | grep -q "^Connected to"; then
+    echo "已连接：$(iw dev "$IFACE" link | awk '/SSID:/{print $2}')"
+    # networkd 在链路 up 后自动要地址，等它一会儿
+    i=0
+    while [ $i -lt 10 ]; do
+        ip -4 addr show "$IFACE" | grep -q "inet " && break
+        i=$((i+1)); sleep 1
+    done
+    ip -4 addr show "$IFACE" | sed 's/^/  /'
+else
+    echo "没连上。可能原因：密码错、5G 信道被法规域禁、信号太弱。"
+    echo "看日志：journalctl -u wpa_supplicant@$IFACE -n 30 --no-pager"
+    exit 1
+fi
+EOF
+  chmod 0755 "$SH/wifi-connect.sh"
+  echo "  → wifi-connect.sh 已就位（连网：wifi-connect.sh <SSID> <密码>）"
+else
+  echo "  → 未勾选，跳过（只有有线网络）"
+fi
 
 echo "===== 3. Mali-400 用户态（INSTALL_MESA=${INSTALL_MESA}）====="
 # 内核 lima 只给 /dev/dri/renderD128，真正画图要靠 Mesa 的 lima_dri.so，
@@ -1975,7 +2091,7 @@ $SUDO chroot "$MNT" /usr/bin/env \
     MIRROR="$MIRROR" MIRROR_FALLBACK="$MIRROR_FALLBACK" \
     HOSTNAME_T="$TARGET_HOSTNAME" TIMEZONE="$TIMEZONE" ROOT_PASSWORD="$ROOT_PASSWORD" \
     INSTALL_MESA="$INSTALL_MESA" INSTALL_SSH="$INSTALL_SSH" CPU_MAX_MHZ="$CPU_MAX_MHZ" \
-    GOVERNOR="$GOVERNOR" \
+    GOVERNOR="$GOVERNOR" WITH_WIFI="$WITH_WIFI" \
     /bin/bash /tmp/build_rootfs.sh --inner
 
 # ---- 内核模块（必须在 chroot 退出后、卸载之前）----
@@ -1996,11 +2112,12 @@ fi
 # ---- 版本信息：/etc/rk3188-release（机器可读）+ /etc/issue（登录横幅）----
 # 三处版本必须一致：workflow 的 SYSTEM_VERSION、仓库 VERSION 首行、这里的文件内容。
 # 构建第一步已经核对过前两处，这里把第三个写进去。
-SYSTEM_VERSION="${SYSTEM_VERSION:-kygs-RK3188_V 4.2.1}"
-SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.2.1  →  kygs-RK3188
-SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.2.1  →  4.2.0
+SYSTEM_VERSION="${SYSTEM_VERSION:-kygs-RK3188_V 4.3.0}"
+SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.3.0  →  kygs-RK3188
+SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.3.0  →  4.2.0
 case "${INSTALL_MESA}" in yes|YES|true|1) GPU_ONOFF=on ;; *) GPU_ONOFF=off ;; esac
 case "${CPU_AUTO_FREQ:-false}" in true|on|yes|1) FREQ_ONOFF=on ;; *) FREQ_ONOFF=off ;; esac
+case "${WITH_WIFI:-no}" in yes) WIFI_ONOFF=on ;; *) WIFI_ONOFF=off ;; esac
 $SUDO tee "$MNT/etc/rk3188-release" >/dev/null <<REL
 # 系统版本（构建时生成，勿手改）。查看：cat /etc/rk3188-release
 NAME="${SYS_NAME}"
@@ -2019,6 +2136,7 @@ GPU="${GPU_ONOFF}"
 CPU_AUTO_FREQ="${FREQ_ONOFF}"
 CPU_MAX="${CPU_MAX_MHZ:-full}"
 CPU_MODE="${GOVERNOR}"
+USB_WIFI="${WIFI_ONOFF}"
 REL
 $SUDO chmod 644 "$MNT/etc/rk3188-release"
 $SUDO tee "$MNT/etc/issue" >/dev/null <<ISSUE

@@ -1,4 +1,4 @@
-# kygs-RK3188_V 4.2.1
+# kygs-RK3188_V 4.3.0
 
 给 **aDesk-STD-200H-s**（RK3188 瘦终端，板号 WI3310A_V20）移植的**主线 Linux** 系统。
 在 GitHub Actions 上在线编译，产出可直接刷进机器的 `boot.img` / `rootfs.img`。
@@ -28,6 +28,7 @@
    | 内核版本 | 6.12.117 | kernel.org 正式版号 |
    | root 密码 | root123 | 4~32 位，不能含冒号/空格 |
    | 网口 MAC | 02:ad:3e:31:88:01 | 写进设备树；不是本地管理地址会给警告 |
+   | USB 无线网卡 | 不勾 | 勾上才编无线驱动、装固件与 wpa_supplicant；见手册 8.7 |
    | 系统盘大小 | 1G | 装太满构建会报错并提示调大 |
    | Ubuntu 软件源 | 华为云 ports | armhf 必须用 ports 类源 |
    | Ubuntu 备用源 | ports.ubuntu.com | 主源连不上自动换 |
@@ -39,7 +40,7 @@
    | CPU 运行策略 | performance | 只在勾了自动调频时生效 |
    | HDMI 兼容补丁 | 勾 | 老显示器/长线更稳，非排查问题不要关 |
 
-4. 跑完在 **Releases** 页拿包：`kygs-RK3188_V4.2.1-<系统>-<档位>-<策略>.zip`。
+4. 跑完在 **Releases** 页拿包：`kygs-RK3188_V4.3.0-<系统>-<档位>-<策略>.zip`。
    包里是 `boot.img`、`boot-720p.img`、`rootfs.img`、`dtb-*.dtb`、
    `parameter.txt`、`构建说明.txt`、`README.md`、`移植技术手册.md`。
 
@@ -104,6 +105,12 @@ ssh root@<板子IP> 'sh /root/syscheck.sh --save'
 ---
 
 ## 5. 常见问题
+
+**Q：插了 USB 无线网卡，没有 wlan0？**
+先确认构建时勾了「USB 无线网卡」（不勾则连驱动都没编）。勾了仍没有，看
+`dmesg | grep -i firmware`：出现 `Direct firmware load failed` 就是固件没落地，
+查 `/lib/firmware/rtw88` 或 `/lib/firmware/rtlwifi`。再看 `rfkill list` 是不是
+`Soft blocked: yes`。详见手册 8.7。
 
 **Q：想让它更快，要勾哪个？**
 eMMC 位宽/时钟和内存频率都已经到物理上限（手册 8.6 讲了为什么）。唯一还剩

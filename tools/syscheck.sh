@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================================
-# syscheck.sh  --  kygs-RK3188_V 4.2.1 系统验收脚本
+# syscheck.sh  --  kygs-RK3188_V 4.3.0 系统验收脚本
 #
 # 用途：刷完系统后，在盒子上跑一遍，逐项确认"硬件都在、驱动都绑上了、
 #       用户态都起来了"。只读检查 + 一个 /root 下的临时写测试，不改任何配置。
@@ -68,9 +68,9 @@ if [ -f /etc/rk3188-release ]; then
     VF=$(sed -n 's/^VERSION_FULL="\(.*\)"$/\1/p' /etc/rk3188-release)
     [ -n "$VF" ] && inf "VERSION_FULL: $VF"
     case "$VF" in
-        "kygs-RK3188_V 4.2.1") ok "system version is kygs-RK3188_V 4.2.1" ;;
+        "kygs-RK3188_V 4.3.0") ok "system version is kygs-RK3188_V 4.3.0" ;;
         "")                    bad "/etc/rk3188-release has no VERSION_FULL" ;;
-        *)                     warn "system version is <$VF>, expected <kygs-RK3188_V 4.2.1>" ;;
+        *)                     warn "system version is <$VF>, expected <kygs-RK3188_V 4.3.0>" ;;
     esac
     BT=$(sed -n 's/^BUILD_TIME="\(.*\)"$/\1/p' /etc/rk3188-release)
     [ -n "$BT" ] && inf "build time (UTC): $BT"
@@ -424,6 +424,20 @@ fi
 
 inf "mounted removable: $(mount 2>/dev/null | awk '$2 ~ /^\/media\//{printf "%s(%s) ", $2, $5}')"
 inf "/media content: $(ls /media 2>/dev/null | tr '\n' ' ')"
+
+# USB 无线网卡（可选）：装了工具就报接口与固件状态；没装就完全不出现，不干扰默认验收
+if command -v wpa_supplicant >/dev/null 2>&1; then
+    WL=$(ls -d /sys/class/net/wl* 2>/dev/null | wc -l)
+    if [ "$WL" -gt 0 ]; then
+        for w in /sys/class/net/wl*; do
+            inf "wireless $(basename "$w"): $(cat "$w/operstate" 2>/dev/null)"
+        done
+        inf "connect with: wifi-connect.sh <SSID> <password>"
+    else
+        inf "wpa_supplicant present but no wlan interface (dongle not plugged?)"
+    fi
+    inf "firmware: rtw88=$([ -d /lib/firmware/rtw88 ] && echo yes || echo no) rtlwifi=$([ -d /lib/firmware/rtlwifi ] && echo yes || echo no) regdb=$([ -f /lib/firmware/regulatory.db ] && echo yes || echo no)"
+fi
 
 # ---------------------------------------------------------------- 9. 显示
 sec "9. display (VOP0 -> panel-dpi -> MS7210)"
