@@ -212,6 +212,24 @@ if doc:
                     known.update(t for t in m3.group(1).split() if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', t))
     print("  → run 块里引用 shell 变量 %d 处，已比对 env / GITHUB_ENV / 本块赋值" % n_var)
 
+# ---------- ⑥ 版本三处是否一致 ----------
+# 发布页显示的是 workflow env 里的 SYSTEM_VERSION；它和 VERSION 首行不一致的话，
+# 构建第一步就会失败，先在这里看一眼更省事。
+try:
+    _mv = re.search(r'^\s*SYSTEM_VERSION:\s*"([^"]+)"', raw, re.M)
+    _ms = re.search(r'^\s*SYSTEM_SLUG:\s*"([^"]+)"', raw, re.M)
+    _root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(path))))
+    _mp = os.path.join(_root, "VERSION")
+    _vf = open(_mp, encoding='utf-8').readline().strip() if os.path.exists(_mp) else "(找不到 VERSION)"
+    if _mv:
+        print("  → 版本：workflow=<%s>  VERSION=<%s>" % (_mv.group(1), _vf))
+        if _mv.group(1) != _vf:
+            bad("SYSTEM_VERSION 与 VERSION 首行不一致（构建第一步就会失败）")
+        if _ms and _ms.group(1) != _mv.group(1).replace(" ", ""):
+            bad("SYSTEM_SLUG 与 SYSTEM_VERSION 应当只差一个空格")
+except Exception as _e:
+    print("  ⚠️ 版本一致性检查跳过：%s" % _e)
+
 print("------------------------------------------------------------")
 print("✅ 全部通过，可以推送" if fail == 0 else "❌ 有问题，先按上面提示改")
 sys.exit(1 if fail else 0)

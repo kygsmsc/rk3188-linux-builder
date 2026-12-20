@@ -1,8 +1,8 @@
-kygs-RK3188_V 4.3.12
+kygs-RK3188_V 4.3.13
 ====================
 
 系统名称 : kygs-RK3188
-版本号   : 4.3.12（正式版）
+版本号   : 4.3.13（正式版）
 发布日期 : 2026-12-20
 适用硬件 : aDesk-STD-200H-s（板号 WI3310A_V20，PCB 丝印 A6E051138A）
            RK3188 四核 Cortex-A9 / 1GB DDR3 / 4GB eMMC
@@ -26,11 +26,11 @@ kygs-RK3188_V 4.3.12
     2) .github/workflows/build.yml 的 SYSTEM_VERSION / SYSTEM_SLUG
     3) 系统内 /etc/rk3188-release 的 VERSION_FULL
 
-  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.3.7（少一个空格，
-  其余完全相同）。固件包名即 kygs-RK3188_V4.3.7-<系统>-<档位>-<策略>.zip。
+  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.3.13（少一个空格，
+  其余完全相同）。固件包名即 kygs-RK3188_V4.3.13-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip。
 
 ------------------------------------------------------------------
-二、4.3.7 包含什么
+二、4.3.13 包含什么
 ------------------------------------------------------------------
 内核与设备树
   · 完整板级设备树，逐节点对齐原厂 Android 3.0.36 的驱动加载顺序
@@ -84,6 +84,24 @@ kygs-RK3188_V 4.3.12
 ------------------------------------------------------------------
 五、变更记录
 ------------------------------------------------------------------
+4.3.13 版本口径收口：发布页为什么还停在 4.3.8 + 一处漏改的 FIRMWARE_VER。
+
+       · 现象：用 4.3.12 的文件构建，Releases 页最新仍显示 4.3.8。
+         查过全部文件：workflow env（第 127/128 行）、VERSION 首行、build_rootfs.sh 的
+         SYSTEM_VERSION、syscheck 头注释，全是 4.3.13/4.3.12 —— 没有任何一处能吐出 4.3.8。
+         并且「校验输入」那步有硬断言：VERSION 首行 ≠ SYSTEM_VERSION 直接失败；
+         SYSTEM_SLUG ≠ SYSTEM_VERSION 去空格也失败。所以 4.3.8 只能是"上一版成功发布的包"：
+         4.3.9～4.3.12 的 run 都死在建 rootfs（固件闸门）之前，"发布到 Releases" 那步
+         带 if: success()，根本没执行，页面上自然没有新东西。
+         → 判据：看 Actions 里那次 run 的第一行 "[log] 脚本 kygs-RK3188_V 4.3.x"。
+
+       · 真漏改的一处：flash/parameter.txt 的 FIRMWARE_VER 还是 4.3.9（上一版改成 4.3.9 后
+         忘了跟着版本走）。它会出现在板上 cmdline 末尾 firmware_ver=4.3.9，与版本不符。
+         现在改成 4.3.13。
+
+       · check-workflow.sh 新增第 ⑥ 项：打印 workflow 与 VERSION 的版本对照，
+         不一致直接报错。以后"改了代码没改版本"或"改了版本没改 workflow"在推送前就看得见。
+
 4.3.12 固件改在宿主机上取（deb 根本不进 rootfs）。
 
        · 现场数据：Ubuntu 22.04.5，源是 huaweicloud ubuntu-ports，jammy main 齐；
@@ -277,7 +295,7 @@ kygs-RK3188_V 4.3.12
          有 run 编号能区分，极容易拿错。
        · 改法：包名、artifact 名、Release 标签一律追加
            cpufreq（勾了自动调频） / fixed891（没勾，固定 891MHz）
-         例：kygs-RK3188_V4.3.7-debian-12-full-performance-cpufreq.zip
+         例：kygs-RK3188_V4.3.13-debian-12-full-performance-cpufreq.zip
        · 构建说明.txt 里新增"CPU 实际频率"一行，直接写结论
          （"固定 891MHz" 或 "按负载 312~1608MHz"），不再只写 true/false。
 
