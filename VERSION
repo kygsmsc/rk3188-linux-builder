@@ -1,8 +1,8 @@
-kygs-RK3188_V 4.3.14
+kygs-RK3188_V 4.3.15
 ====================
 
 系统名称 : kygs-RK3188
-版本号   : 4.3.14（正式版）
+版本号   : 4.3.15（正式版）
 发布日期 : 2026-12-20
 适用硬件 : aDesk-STD-200H-s（板号 WI3310A_V20，PCB 丝印 A6E051138A）
            RK3188 四核 Cortex-A9 / 1GB DDR3 / 4GB eMMC
@@ -26,11 +26,11 @@ kygs-RK3188_V 4.3.14
     2) .github/workflows/build.yml 的 SYSTEM_VERSION / SYSTEM_SLUG
     3) 系统内 /etc/rk3188-release 的 VERSION_FULL
 
-  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.3.14（少一个空格，
-  其余完全相同）。固件包名即 kygs-RK3188_V4.3.14-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip。
+  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.3.15（少一个空格，
+  其余完全相同）。固件包名即 kygs-RK3188_V4.3.15-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip。
 
 ------------------------------------------------------------------
-二、4.3.14 包含什么
+二、4.3.15 包含什么
 ------------------------------------------------------------------
 本版只做一件事：把 wireless-regdb 补进镜像（regulatory.db）。
   4.3.12 现场：77 个固件文件在位，rtw88/rtlwifi 都有，唯独 regdb=no。
@@ -91,6 +91,31 @@ kygs-RK3188_V 4.3.14
 ------------------------------------------------------------------
 五、变更记录
 ------------------------------------------------------------------
+4.3.15 无线网卡统一命名 wlan0 + 连接脚本去掉明文密码。
+
+       · 现象（4.3.14 现场）：RTL8188CUS 插上后接口叫 wlx44334c507ea1，
+         不是 wlan0。这名字是 systemd 按 MAC 自动生成的，换一张卡就换一个名字。
+         后果很隐蔽：wifi-connect.sh 默认找 wlan0、wpa_supplicant@wlx44334c507ea1
+         的实例名和配置文件也都绑在这个随机名上 —— 换卡后配置"还在"却不生效，
+         开机也不会自动连。
+       · 改法一：新增 /etc/udev/rules.d/99-wlan0.rules，
+         ACTION=="add", SUBSYSTEM=="net", KERNEL=="wl*", NAME="wlan0"
+         枚举阶段就压成 wlan0，不走到 systemd 的 MAC 命名。
+       · 改法二：wifi-connect.sh 不再写死 wlan0 —— 不给网卡名时自动挑
+         （优先 wlan0，否则取第一张 wl* 卡），并尝试 ip link ... name wlan0 兜底改名；
+         换名前先停掉旧名字的 wpa_supplicant 实例，避免两个进程抢同一张卡。
+       · 改法三：配置文件里不再留明文密码。原先是 wpa_passphrase 原样输出，
+         里面带一行 "#psk=明文"，等于把密码写进 /etc。现在过滤掉这行，只留
+         PBKDF2 出来的 64 位 psk（SSID 含引号/反斜杠这种算不出正确 PBKDF2 的情况
+         才退回明文 psk，文件权限 600）。
+       · 顺带修 syscheck：`mounted removable:` 一直为空，因为 mount 输出里
+         路径在第 3 列（"/dev/sda1 on /media/sda1 type ntfs3"），原来判的是第 2 列 "on"。
+         现在能正确显示只读挂载的 U 盘；并新增两条：网卡名不是 wlan0 时给 WARN、
+         缺 99-wlan0.rules 时给 WARN。
+       · 说明（不是 bug）：wifi 配置存在 /etc/wpa_supplicant/ 里，enable 了
+         wpa_supplicant@wlan0，所以重启会自动连；但重刷固件会覆盖 rootfs，配置随之丢失，
+         需要先备份该文件。
+
 4.3.14 补 regulatory.db：它不在 linux-firmware 里，是 wireless-regdb 的东西。
 
        · 4.3.12 现场验收（98 PASS / 0 FAIL / 6 WARN）暴露出：
@@ -318,7 +343,7 @@ kygs-RK3188_V 4.3.14
          有 run 编号能区分，极容易拿错。
        · 改法：包名、artifact 名、Release 标签一律追加
            cpufreq（勾了自动调频） / fixed891（没勾，固定 891MHz）
-         例：kygs-RK3188_V4.3.14-debian-12-full-performance-cpufreq.zip
+         例：kygs-RK3188_V4.3.15-debian-12-full-performance-cpufreq.zip
        · 构建说明.txt 里新增"CPU 实际频率"一行，直接写结论
          （"固定 891MHz" 或 "按负载 312~1608MHz"），不再只写 true/false。
 

@@ -527,7 +527,7 @@ audit_rootfs() {
     || { echo "❌ rtc 脚本里没有按 hym8563 名字匹配"; FAIL=1; }
   # 版本文件：内容必须与 workflow 传进来的 SYSTEM_VERSION 一致
   if [ -f "$MNT/etc/rk3188-release" ]; then
-    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.14}\"" "$MNT/etc/rk3188-release" \
+    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.15}\"" "$MNT/etc/rk3188-release" \
       || { echo "❌ /etc/rk3188-release 里的版本号与构建传入的不一致"; FAIL=1; }
   else
     echo "❌ 缺 /etc/rk3188-release"; FAIL=1
@@ -864,6 +864,17 @@ if [ "$WITH_WIFI" = "yes" ]; then
       fi
   fi
 
+  # 网卡命名：systemd 默认按 MAC 生成 wlx44334c507ea1 这类名字。
+  # 名字随卡片变，wpa_supplicant@<名字> 的实例名与 /etc/wpa_supplicant/<名字>.conf
+  # 就跟着变，换卡/重插后不会自动重连。这里统一压成 wlan0。
+  mkdir -p "$R/etc/udev/rules.d"
+  cat > "$R/etc/udev/rules.d/99-wlan0.rules" <<'EOF'
+# 所有无线网卡（USB 卡几乎都是 wl 开头）统一命名 wlan0，
+# 不让 systemd 按 MAC 起 wlxXXXXXXXXXXXX 这种名字。
+# 名字固定 = /etc/wpa_supplicant/wpa_supplicant-wlan0.conf 恒定有效 = 开机自动重连。
+ACTION=="add", SUBSYSTEM=="net", KERNEL=="wl*", NAME="wlan0"
+EOF
+
   # DHCP：链路由 wpa_supplicant 拉起，地址由 networkd 要（与有线同一套机制）
   mkdir -p "$R/etc/systemd/network" "$R/etc/wpa_supplicant"
   cat > "$R/etc/systemd/network/25-wlan.network" <<'EOF'
@@ -876,53 +887,124 @@ EOF
 
   cat > "$SH/wifi-connect.sh" <<'EOF'
 #!/bin/sh
-# 由 build_rootfs.sh 生成：连一个 WPA2/WPA3-PSK 无线网络
-# 用法：wifi-connect.sh <SSID> <密码> [网卡名，默认 wlan0]
+# 由 build_rootfs.sh 生成：连一个 WPA2-PSK 无线网络，并把配置留下来给下次开机用
+# 用法：wifi-connect.sh <SSID> <密码> [网卡名]
+#   网卡名可以省略：优先 wlan0，否则取插着的第一张无线卡，并尽量把它改名成 wlan0
 set -u
-SSID="${1:-}"; PSK="${2:-}"; IFACE="${3:-wlan0}"
+
+SSID="${1:-}"
+PSK="${2:-}"
+WANT="${3:-}"
+
 if [ -z "$SSID" ] || [ -z "$PSK" ]; then
     echo "用法: wifi-connect.sh <SSID> <密码> [网卡名]"
-    echo "先看网卡名: ls /sys/class/net    （插上后应出现 wlan0）"
+    echo "  网卡名可省略，脚本自动挑（优先 wlan0）"
+    echo "  例: wifi-connect.sh \"MyWiFi\" 'passw0rd'"
     exit 2
 fi
-[ -e "/sys/class/net/$IFACE" ] || { echo "找不到网卡 $IFACE"; ls /sys/class/net; exit 1; }
 
-# 有的卡上电就是 rfkill soft-block，先解掉再谈连接
+# ---- 选网卡 ----
+IFACE=""
+if [ -n "$WANT" ]; then
+    if [ -e "/sys/class/net/$WANT" ]; then IFACE="$WANT"; else
+        echo "没有 $WANT，现有接口：$(ls /sys/class/net | tr '\n' ' ')"; exit 1
+    fi
+elif [ -e /sys/class/net/wlan0 ]; then
+    IFACE=wlan0
+else
+    for d in /sys/class/net/wl*; do
+        [ -e "$d" ] || continue
+        IFACE="${d##*/}"
+        break
+    done
+fi
+if [ -z "$IFACE" ]; then
+    echo "没找到无线网卡。"
+    echo "  识别情况: lsusb | grep -i -E 'realtek|ralink|mediatek|atheros'"
+    echo "  驱动/固件: dmesg | grep -i -E 'firmware|rtw|rtl8|mt76' | tail -15"
+    echo "  现有接口: $(ls /sys/class/net | tr '\n' ' ')"
+    exit 1
+fi
+echo "网卡: $IFACE"
+
+# ---- 名字不是 wlan0 就改过来 ----
+# 固件的 udev 规则（/etc/udev/rules.d/99-wlan0.rules）在枚举时就命名 wlan0；
+# 这里是兜底，处理"规则没生效"或"镜像更老"的情况。
+if [ "$IFACE" != "wlan0" ] && [ ! -e /sys/class/net/wlan0 ]; then
+    systemctl stop "wpa_supplicant@$IFACE" 2>/dev/null || true
+    ip link set dev "$IFACE" down 2>/dev/null || true
+    if ip link set dev "$IFACE" name wlan0 2>/dev/null; then
+        echo "已把 $IFACE 改名为 wlan0"
+        IFACE=wlan0
+    else
+        echo "改名失败，继续用 $IFACE（配置会跟着这个名字走）"
+    fi
+fi
+
+ip link set dev "$IFACE" up 2>/dev/null || true
 rfkill unblock wifi 2>/dev/null || true
 
+# 旧名字留下的实例先停掉，免得两个 wpa_supplicant 抢同一张卡
+for u in /etc/systemd/system/multi-user.target.wants/wpa_supplicant@*.service; do
+    [ -e "$u" ] || continue
+    b="${u##*/}"
+    [ "$b" = "wpa_supplicant@${IFACE}.service" ] && continue
+    systemctl disable --now "$b" 2>/dev/null || true
+done
+
+# ---- 写配置 ----
+# 正常情况下用 wpa_passphrase 生成 PBKDF2 出来的 psk（64 位十六进制），
+# 并把它的 "#psk=明文" 注释行删掉 —— 那行等于把密码写在文件里。
 CONF="/etc/wpa_supplicant/wpa_supplicant-$IFACE.conf"
+ESC=$(printf '%s' "$SSID" | sed 's/[\\"]/\\&/g')
+PESC=$(printf '%s' "$PSK"  | sed 's/[\\"]/\\&/g')
+CAN_HASH=yes
+case "$SSID" in *\"*|*\\*) CAN_HASH=no ;; esac     # SSID 带引号/反斜杠时 PBKDF2 会算错，改用明文 psk
+
 umask 077
 {
     echo "country=CN"
     echo "ctrl_interface=DIR=/run/wpa_supplicant GROUP=netdev"
     echo "update_config=1"
-    wpa_passphrase "$SSID" "$PSK"
+    echo
+    if [ "$CAN_HASH" = yes ] && command -v wpa_passphrase >/dev/null 2>&1; then
+        wpa_passphrase "$SSID" "$PSK" \
+            | grep -v '^[[:space:]]*#psk=' \
+            | sed 's|^}$|\tkey_mgmt=WPA-PSK\n\tscan_ssid=1\n}|'
+    else
+        printf 'network={\n\tssid="%s"\n\tpsk="%s"\n\tkey_mgmt=WPA-PSK\n\tscan_ssid=1\n}\n' "$ESC" "$PESC"
+    fi
 } > "$CONF"
+chmod 600 "$CONF"
 
 systemctl enable "wpa_supplicant@$IFACE" >/dev/null 2>&1 || true
 systemctl restart "wpa_supplicant@$IFACE" || { echo "wpa_supplicant 起不来"; exit 1; }
 
 i=0
-while [ $i -lt 20 ]; do
+while [ "$i" -lt 24 ]; do
     iw dev "$IFACE" link 2>/dev/null | grep -q "^Connected to" && break
     i=$((i+1)); sleep 0.5
 done
 
 if iw dev "$IFACE" link 2>/dev/null | grep -q "^Connected to"; then
     echo "已连接：$(iw dev "$IFACE" link | awk '/SSID:/{print $2}')"
-    # networkd 在链路 up 后自动要地址，等它一会儿
     i=0
-    while [ $i -lt 10 ]; do
+    while [ "$i" -lt 12 ]; do
         ip -4 addr show "$IFACE" | grep -q "inet " && break
         i=$((i+1)); sleep 1
     done
     ip -4 addr show "$IFACE" | sed 's/^/  /'
+    echo
+    echo "配置已写入 $CONF（仅 root 可读），并已 enable wpa_supplicant@$IFACE —— 重启会自动连。"
+    echo "重刷固件会丢这份配置，先备份它；换别的无线网卡也能直接沿用（名字固定是 wlan0）。"
 else
-    echo "没连上。可能原因：密码错、5G 信道被法规域禁、信号太弱。"
-    echo "看日志：journalctl -u wpa_supplicant@$IFACE -n 30 --no-pager"
+    echo "没连上。常见原因：密码错、热点是 WPA3-only、5G 信道超出法规域、信号太弱。"
+    echo "  扫一下能看到什么: iw dev $IFACE scan | grep SSID"
+    echo "  看握手失败原因: journalctl -u wpa_supplicant@$IFACE -n 30 --no-pager"
     exit 1
 fi
 EOF
+
   chmod 0755 "$SH/wifi-connect.sh"
   echo "  → wifi-connect.sh 已就位（连网：wifi-connect.sh <SSID> <密码>）"
 else
@@ -2307,7 +2389,7 @@ fi
 # ---- 版本信息：/etc/rk3188-release（机器可读）+ /etc/issue（登录横幅）----
 # 三处版本必须一致：workflow 的 SYSTEM_VERSION、仓库 VERSION 首行、这里的文件内容。
 # 构建第一步已经核对过前两处，这里把第三个写进去。
-SYSTEM_VERSION="kygs-RK3188_V 4.3.14"
+SYSTEM_VERSION="kygs-RK3188_V 4.3.15"
 SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.3.7  →  kygs-RK3188
 SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.3.7  →  4.2.0
 case "${INSTALL_MESA}" in yes|YES|true|1) GPU_ONOFF=on ;; *) GPU_ONOFF=off ;; esac

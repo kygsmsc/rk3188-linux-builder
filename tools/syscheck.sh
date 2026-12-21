@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================================
-# syscheck.sh  --  kygs-RK3188_V 4.3.14 系统验收脚本
+# syscheck.sh  --  kygs-RK3188_V 4.3.15 系统验收脚本
 #
 # 用途：刷完系统后，在盒子上跑一遍，逐项确认"硬件都在、驱动都绑上了、
 #       用户态都起来了"。只读检查 + 一个 /root 下的临时写测试，不改任何配置。
@@ -441,7 +441,7 @@ else
     inf "/etc/rk3188-usb-force-rw absent -> dirty NTFS volumes mount read-only (safe default)"
 fi
 
-inf "mounted removable: $(mount 2>/dev/null | awk '$2 ~ /^\/media\//{printf "%s(%s) ", $2, $5}')"
+inf "mounted removable: $(mount 2>/dev/null | awk '$3 ~ /^\/media\//{printf "%s(%s) ", $3, $5}')"
 inf "/media content: $(ls /media 2>/dev/null | tr '\n' ' ')"
 
 # USB 无线网卡（可选）：装了工具就报接口与固件状态；没装就完全不出现，不干扰默认验收
@@ -449,8 +449,20 @@ if command -v wpa_supplicant >/dev/null 2>&1; then
     WL=$(ls -d /sys/class/net/wl* 2>/dev/null | wc -l)
     if [ "$WL" -gt 0 ]; then
         for w in /sys/class/net/wl*; do
-            inf "wireless $(basename "$w"): $(cat "$w/operstate" 2>/dev/null)"
+            _wn=$(basename "$w")
+            inf "wireless $_wn: $(cat "$w/operstate" 2>/dev/null)"
+            # systemd 会按 MAC 起 wlxXXXXXXXX 这种名字；名字一变，wpa_supplicant@实例名
+            # 与 /etc/wpa_supplicant/*.conf 就对不上，重启不会自动连。
+            case "$_wn" in
+                wlan0) ;;
+                wlx*|wlp*|wl[0-9]*) warn "$_wn 不是 wlan0：按 MAC 命名了，重启后可能不自动重连（4.3.15 起由 99-wlan0.rules 压成 wlan0）" ;;
+            esac
         done
+        if [ -f /etc/udev/rules.d/99-wlan0.rules ]; then
+            ok "99-wlan0.rules present（所有无线网卡统一命名 wlan0）"
+        else
+            warn "缺 /etc/udev/rules.d/99-wlan0.rules —— 插不同网卡会得到不同名字"
+        fi
         inf "connect with: wifi-connect.sh <SSID> <password>"
     else
         inf "wpa_supplicant present but no wlan interface (dongle not plugged?)"
