@@ -1,7 +1,7 @@
 name: kygs-RK3188
 
 # =============================================================================
-# kygs-RK3188_V 4.3.15  —— aDesk-STD-200H-s（WI3310A_V20）主线 Linux 在线编译
+# kygs-RK3188_V 4.3.17  —— aDesk-STD-200H-s（WI3310A_V20）主线 Linux 在线编译
 #   4×Cortex-A9 / 1GB DDR3 / 4GB eMMC / RTL8201F / MS7210 HDMI / ES8316 / Mali-400
 #
 # 一次构建产出（每个发行版各一份）：
@@ -124,8 +124,8 @@ env:
   # 系统版本：这三处必须一致 —— 本文件的 SYSTEM_VERSION、仓库里的 VERSION 首行、
   # 打进系统的 /etc/rk3188-release。改版本只改这两行 + VERSION，构建第一步会核对。
   # 文件名里不能带空格，所以另有 SYSTEM_SLUG（少一个空格，其它完全相同）。
-  SYSTEM_VERSION: "kygs-RK3188_V 4.3.15"
-  SYSTEM_SLUG: "kygs-RK3188_V4.3.15"
+  SYSTEM_VERSION: "kygs-RK3188_V 4.3.17"
+  SYSTEM_SLUG: "kygs-RK3188_V4.3.17"
 
 jobs:
   # ---------------------------------------------------------------- 构建矩阵
@@ -463,6 +463,17 @@ jobs:
           grep -qx 'CONFIG_PANIC_TIMEOUT=10' "$DEF" && ok "PANIC_TIMEOUT=10" || say "CONFIG_PANIC_TIMEOUT 不是 10"
           for k in CONFIG_DETECT_HUNG_TASK CONFIG_SOFTLOCKUP_DETECTOR; do
             grep -qx "# ${k} is not set" "$DEF" && ok "$k 已关" || say "$k 应写成 not set"
+          done
+
+          # 7) 4.3.17 的两把尺子：缺了不会开不了机，但等于这一版白做
+          #    · pmu 节点：没有它 perf 只剩 task-clock 这类软件计数，
+          #      "改完到底快了多少"答不了。故意不带 interrupts（中断号无据可查）。
+          #    · zram lz4 后端：没有它，rootfs 脚本里那句 echo lz4 还是会被静默吞掉。
+          grep -q 'compatible = "arm,cortex-a9-pmu"' /tmp/dts.clean \
+            && ok "PMU 节点在位（perf 可数 cycles/instructions）" \
+            || say "DTS 里没有 arm,cortex-a9-pmu 节点（perf 只剩软件事件）"
+          for k in CONFIG_ZRAM_BACKEND_LZ4 CONFIG_ZRAM_BACKEND_LZO CONFIG_ZRAM_DEF_COMP_LZORLE; do
+            grep -qx "${k}=y" "$DEF" && ok "$k=y" || say "$k 未打开（lz4 仍然切不过去）"
           done
 
           [ "$fail" = "0" ] && echo "✅ 源 DTS / defconfig 形态校验通过" || exit 1
