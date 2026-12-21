@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================================
-# syscheck.sh  --  kygs-RK3188_V 4.3.15 系统验收脚本
+# syscheck.sh  --  kygs-RK3188_V 4.3.17 系统验收脚本
 #
 # 用途：刷完系统后，在盒子上跑一遍，逐项确认"硬件都在、驱动都绑上了、
 #       用户态都起来了"。只读检查 + 一个 /root 下的临时写测试，不改任何配置。
@@ -155,6 +155,16 @@ else
     inf "armclk is fixed by loader; see clock section for the actual rate"
 fi
 
+# 4.3.17：硬件性能计数器。没有它 perf 只剩软件计数，"改完快了多少"答不了。
+if [ -e /sys/bus/event_source/devices/armv7_cortex_a9 ]; then
+    ok "perf PMU present (cycles/instructions countable)"
+    # 设计如此，不是故障：PMU 中断号没有可靠出处，故意没写 interrupts，
+    # 所以采样（perf record）不可用，计数（perf stat）可用。
+    inf "note: 'no irqs for PMU, sampling events not supported' in dmesg is by design"
+else
+    warn "perf PMU absent (dts pmu node missing or CONFIG_ARM_PMU off) - perf stat falls back to software events"
+fi
+
 # ---------------------------------------------------------------- 3. 内存 / zram
 sec "3. memory / zram swap"
 MT=$(awk '/^MemTotal/{print $2}' /proc/meminfo)
@@ -178,11 +188,43 @@ else
 fi
 
 if [ -r /sys/block/zram0/comp_algorithm ]; then
-    inf "zram algo: $(cat /sys/block/zram0/comp_algorithm)"
+    # 4.3.17：内核补了 lz4 后端，脚本里的 "echo lz4" 才真正能生效。
+    # 判定分三层，别把"没切"和"没编"混成一条：
+    #   有 lz4 且已选中  -> PASS
+    #   有 lz4 但没选中  -> WARN（内核有，脚本那一步没成功）
+    #   压根没有 lz4     -> WARN（内核没编 lz4 后端，退回 lzo-rle 能正常工作）
+    ZA=$(cat /sys/block/zram0/comp_algorithm 2>/dev/null)
+    inf "zram algo: $ZA"
+    case "$ZA" in
+        *\[lz4\]*) ok "zram compressor is lz4" ;;
+        *lz4*)    warn "zram has lz4 backend but lzo-rle is active - rootfs script did not switch (harmless)" ;;
+        *)        warn "zram has no lz4 backend (CONFIG_ZRAM_BACKEND_LZ4 off) - staying on lzo-rle" ;;
+    esac
 fi
 
 eq "$(cat /proc/sys/vm/swappiness)" "10" "vm.swappiness"
 inf "dirty_background_ratio=$(cat /proc/sys/vm/dirty_background_ratio) dirty_ratio=$(cat /proc/sys/vm/dirty_ratio) vfs_cache_pressure=$(cat /proc/sys/vm/vfs_cache_pressure)"
+
+# 4.3.16：两把尺子。缺了不影响运行，只是下次查瓶颈又得靠猜
+if [ -r /proc/pressure/memory ]; then
+    ok "PSI available (/proc/pressure/{cpu,io,memory})"
+    inf "$(tr '\n' ' ' < /proc/pressure/memory)"
+else
+    warn "PSI missing (/proc/pressure absent) - kernel built without CONFIG_PSI"
+fi
+CMA_T=$(awk '/^CmaTotal:/{print $2}' /proc/meminfo 2>/dev/null)
+CMA_F=$(awk '/^CmaFree:/{print $2}' /proc/meminfo 2>/dev/null)
+if [ -n "${CMA_T:-}" ]; then
+    inf "CMA total=${CMA_T}kB free=${CMA_F:-?}kB"
+    if [ -d /sys/kernel/debug/cma ]; then
+        for d in /sys/kernel/debug/cma/*/; do
+            [ -f "$d/used" ] || continue
+            inf "CMA $(basename "$d"): used=$(cat "$d/used" 2>/dev/null)B maxchunk=$(cat "$d/maxchunk" 2>/dev/null)B"
+        done
+    else
+        warn "CMA debugfs absent (CONFIG_CMA_DEBUGFS off, or debugfs not mounted) - cannot tell who holds CMA"
+    fi
+fi
 
 # ---------------------------------------------------------------- 4. eMMC
 sec "4. eMMC (48MHz SDR, no-sd/no-sdio, no vmmc regulator)"
@@ -387,6 +429,15 @@ fi
 for u in rk3188-dns-sync.timer eth0-recover.timer; do
     systemctl is-active --quiet "$u" 2>/dev/null && ok "$u active" || warn "$u not active"
 done
+
+# 4.3.16：这次开机有没有被"等网络就绪"拖住。
+# 4.3.14 的现场是 wait-online 死等 wlan0 的 DHCP 到 120 秒上限，开机 2 分 12 秒。
+# 判定依据：该单元处于 failed 就说明有链路始终没就绪。
+if systemctl is-failed --quiet systemd-networkd-wait-online.service 2>/dev/null; then
+    warn "systemd-networkd-wait-online FAILED this boot - a link never came online; boot was likely delayed by the 120s timeout. Check RequiredForOnline=no in /etc/systemd/network/25-wlan.network"
+else
+    ok "systemd-networkd-wait-online not failed"
+fi
 
 # ---------------------------------------------------------------- 8. USB
 sec "8. USB (dwc2 + FE2.1 hub + automount)"

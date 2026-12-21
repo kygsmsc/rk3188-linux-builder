@@ -419,6 +419,29 @@
 		simple-audio-card,cpu { sound-dai = <&i2s0>; };
 		simple-audio-card,codec { sound-dai = <&es8316>; };
 	};
+
+	/* ---------------------------------------------------------------
+	 * Cortex-A9 性能计数器（PMU，4.3.17 新增）
+	 * ---------------------------------------------------------------
+	 * 没有这个节点，内核一行都不报，只是 /sys/bus/event_source/devices/ 里
+	 * 不会出现 armv7_cortex_a9 —— perf 只剩 task-clock、context-switch 这类
+	 * 软件计数，"这段代码到底跑了几条指令、花了几个周期"就无从测量。
+	 *
+	 * 故意不写 interrupts：
+	 *   本板 PMU 那四根线接到 GIC 的哪几号，TRM 与反汇编里都没有可查实的
+	 *   出处。猜一组中断号进去，等于给四个核挂错中断 —— 采样时报
+	 *   "Spurious interrupt"，严重时还会打乱别的外设中断。
+	 *   不写中断的后果是明确且无害的：驱动打印
+	 *   "no irqs for PMU, sampling events not supported"，然后照常注册
+	 *   计数器 —— perf stat 可用（计数不依赖中断），perf record 的采样不可用。
+	 *
+	 * 验证：
+	 *   ls /sys/bus/event_source/devices/ | grep armv7   # 应有 armv7_cortex_a9
+	 *   perf stat ls                                      # 应打印 cycles/instructions
+	 * --------------------------------------------------------------- */
+	pmu {
+		compatible = "arm,cortex-a9-pmu";
+	};
 };
 
 /* ===================================================================

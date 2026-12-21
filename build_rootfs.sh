@@ -527,7 +527,7 @@ audit_rootfs() {
     || { echo "❌ rtc 脚本里没有按 hym8563 名字匹配"; FAIL=1; }
   # 版本文件：内容必须与 workflow 传进来的 SYSTEM_VERSION 一致
   if [ -f "$MNT/etc/rk3188-release" ]; then
-    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.15}\"" "$MNT/etc/rk3188-release" \
+    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.17}\"" "$MNT/etc/rk3188-release" \
       || { echo "❌ /etc/rk3188-release 里的版本号与构建传入的不一致"; FAIL=1; }
   else
     echo "❌ 缺 /etc/rk3188-release"; FAIL=1
@@ -883,6 +883,16 @@ Name=wl*
 
 [Network]
 DHCP=yes
+
+[Link]
+# 4.3.16：无线网卡不参与"开机等网络就绪"的判定。
+# 这块板的 WiFi 是 USB 卡，没插卡 / 没连热点时 wlan0 恒为 no-carrier，
+# systemd-networkd-wait-online 会把它的 DHCP 当"还没就绪"，一路等到 120 秒超时，
+# 实测开机被拖成 2 分 12 秒（blame: 2min 252ms）。
+# 20-wired.network 早就设了同一项，唯独这里漏了 —— 补上后开机回到 10 秒级。
+# 效应：network-online.target 不再等无线；有线 DHCP 照常后台完成，
+#       需要上网的服务本来就只监听端口，不等这一下。
+RequiredForOnline=no
 EOF
 
   cat > "$SH/wifi-connect.sh" <<'EOF'
@@ -2389,7 +2399,7 @@ fi
 # ---- 版本信息：/etc/rk3188-release（机器可读）+ /etc/issue（登录横幅）----
 # 三处版本必须一致：workflow 的 SYSTEM_VERSION、仓库 VERSION 首行、这里的文件内容。
 # 构建第一步已经核对过前两处，这里把第三个写进去。
-SYSTEM_VERSION="kygs-RK3188_V 4.3.15"
+SYSTEM_VERSION="kygs-RK3188_V 4.3.17"
 SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.3.7  →  kygs-RK3188
 SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.3.7  →  4.2.0
 case "${INSTALL_MESA}" in yes|YES|true|1) GPU_ONOFF=on ;; *) GPU_ONOFF=off ;; esac

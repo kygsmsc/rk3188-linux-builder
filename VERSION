@@ -1,9 +1,9 @@
-kygs-RK3188_V 4.3.15
+kygs-RK3188_V 4.3.17
 ====================
 
 系统名称 : kygs-RK3188
-版本号   : 4.3.15（正式版）
-发布日期 : 2026-12-20
+版本号   : 4.3.17（正式版）
+发布日期 : 2026-12-21
 适用硬件 : aDesk-STD-200H-s（板号 WI3310A_V20，PCB 丝印 A6E051138A）
            RK3188 四核 Cortex-A9 / 1GB DDR3 / 4GB eMMC
 系统基础 : Ubuntu 22.04.5 或 Debian 12 armhf（二选一，同一套内核与设备树）
@@ -26,18 +26,62 @@ kygs-RK3188_V 4.3.15
     2) .github/workflows/build.yml 的 SYSTEM_VERSION / SYSTEM_SLUG
     3) 系统内 /etc/rk3188-release 的 VERSION_FULL
 
-  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.3.15（少一个空格，
-  其余完全相同）。固件包名即 kygs-RK3188_V4.3.15-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip。
+  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.3.17（少一个空格，
+  其余完全相同）。固件包名即 kygs-RK3188_V4.3.17-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip。
 
 ------------------------------------------------------------------
-二、4.3.15 包含什么
+二、4.3.17 包含什么
 ------------------------------------------------------------------
-本版只做一件事：把 wireless-regdb 补进镜像（regulatory.db）。
-  4.3.12 现场：77 个固件文件在位，rtw88/rtlwifi 都有，唯独 regdb=no。
-  regulatory.db 是 wireless-regdb 包的，不在 linux-firmware 里，所以通配符命中不了。
-  缺它的后果是"只能 2.4G"：cfg80211 退回 00 世界域，5G 信道被判非法。
-  改了三处：取包清单加 wireless-regdb；build.yml 闸门要求"驱动固件 + regdb 都要"；
-  syscheck 把 regdb 单列一行（缺了给 WARN 并指明去处）。详见文末 4.3.14 条目。
+本版只改两处：补一把性能的尺子（CPU 性能计数器），把 zram 一直想用的 lz4 后端真正编进内核。
+不动分区、不动启动参数、不动开机流程，出问题最多是这两项不生效，不影响开机。
+
+1) 补上 CPU 性能计数器（PMU）—— 以后"这么改到底快了多少"能测了
+   现象：/sys/bus/event_source/devices/ 里没有 armv7_cortex_a9，
+        perf 只有 task-clock、context-switch 这类软件计数。
+   根因：设备树里没有 pmu 节点，A9 的四个硬件计数器没注册。
+   改法：设备树加一个 pmu 节点（compatible = "arm,cortex-a9-pmu"）。
+        故意不写 interrupts：四根 PMU 中断线接到 GIC 哪几号没有可查实的
+        出处，猜错等于给四个核挂错中断。少写中断的代价很明确 ——
+        perf record 的采样不能用，perf stat 的计数照常可用。
+   验证：perf stat ls        应出现 cycles、instructions 两项
+         ls /sys/bus/event_source/devices/ | grep armv7  应有 armv7_cortex_a9
+         dmesg | grep -i "no irqs for PMU"  有一行提示（预期，不是错误）
+
+2) zram 真正用上 lz4（脚本一直想用，内核一直没编）
+   现象：脚本里写着 echo lz4 > .../comp_algorithm，但运行期
+        comp_algorithm 只有 "[lzo-rle] lzo" —— 写 lz4 失败，被 `|| true`
+        吞掉，静默退回 lzo-rle。
+   根因：内核只编了 lzo 后端（CONFIG_ZRAM_BACKEND_FORCE_LZO=y 就是
+        "只留 lzo"的兜底开关），根本没有 lz4 后端可切。
+   改法：defconfig 显式打开 LZ4、LZO 两个后端，默认仍是 lzo-rle。
+        这样 echo lz4 能真正生效；万一 lz4 不可用，默认值把系统接住。
+   说明：当前 swap 用量是 0，所以本版看不到任何体感变化。它的价值在
+        "内存真紧张、开始换页"那一刻：lz4 解压比 lzo-rle 快，换页回读的
+        卡顿更短；压缩比略低（约 2.0 倍 vs 2.1 倍）。
+   验证：cat /sys/block/zram0/comp_algorithm   应出现 lz4
+
+—— 明确没做的事（都有理由，不是漏了）——
+
+① 温度传感器：原计划放本版，查证后撤回
+   查证结果：主线 6.12 的 rockchip_thermal 驱动里没有 RK3188 这一档
+   （只剩 rk3288 之后的芯片），rk3188.dtsi 里也没有 tsadc 节点 ——
+   不是"把 status 改成 okay"就能用，是要补一整段内核驱动。
+   卡点在换算表：TS-ADC 的"码值 → 摄氏度"标定数据，RK3188 的 TRM 没有
+   公开，FreeBSD 的移植在注释里直接写明"这部分 SoC 文档没有，数据只能
+   抄 Linux 的"。表靠猜，读数可能偏 10℃ 以上。
+   而硬件过温复位（tshut）在驱动里是默认开启的（缺省 95℃），阈值换算
+   一旦偏移，表现就是"跑着跑着莫名重启"。
+   结论：拿不到可信数据就不做。要看热，先把外置温度计贴在散热片上，
+   或者满载跑 10 分钟看会不会自己掉频/重启。
+
+② 一切基于温度的降频策略也不加 —— 同上，没有可信温度就没有可信策略。
+
+③ zram 容量不扩（保持 768M）、不换 zstd。
+   swap 从未被使用过；zstd 在 Cortex-A9 上压缩慢 3~5 倍，而压缩恰好发生在
+   最不该抢 CPU 的换页时刻；容量扩到 1.5G 会把"干脆 OOM 杀掉一个进程"
+   变成"来回压缩解压、整机假死"。
+
+—— 以下是本版沿用不变的部分 ——
 
 内核与设备树
   · 完整板级设备树，逐节点对齐原厂 Android 3.0.36 的驱动加载顺序
@@ -72,9 +116,21 @@ kygs-RK3188_V 4.3.15
    看门狗（30s 自动复位）、panic=10（自动重启）、ramoops 1MB（事后现场）。
    hung task / softlockup 两个"只喊不救"的检测器已关闭，见手册第 11 章。
 
-2. 本板无温度传感器
+2. 读不到温度（硬件有，主线软件没这条路，本版确定不做）
    /sys/class/thermal 下没有任何 zone，历史上"温度不高所以不是过热"
-   这条判断一直没有数据支撑。若需测温只能外接。
+   这条判断一直没有数据支撑。
+   澄清两点：
+   · RK3188 芯片内部确实自带 TS-ADC（两通道），不是缺元件，引脚也没少。
+   · 但主线 6.12 的 rockchip_thermal 驱动里没有 RK3188 这一档（只保留了
+     rk3288 之后的芯片），rk3188.dtsi 里也不存在 tsadc 节点。原先说
+     "DTS 里 status=disabled，改成 okay 即可"是错的 —— 实测代码不是那样，
+     要补驱动 + 标定表才能出摄氏度。
+   标定表是关键障碍：码值到温度的换算数据 RK3188 的 TRM 没公开，
+   FreeBSD 的移植注释里也写明这部分 SoC 文档没有。表靠猜，读数可能偏
+   10℃ 以上；而 tshut（硬件过温复位）在驱动里默认开启、缺省 95℃，
+   阈值一偏就是"跑着跑着莫名重启"。
+   因此 4.3.17 不做；要看热请用外置温度计贴散热片，或满载 10 分钟观察
+   是否掉频/重启。真要做，得先有可信标定数据，再单独一版验。
 
 3. 1080p60 未在原厂固件上验证过
    原厂 TTL 日志打的是 720p60（dclk 74.25MHz）。1080p60 是主线这边
@@ -91,6 +147,88 @@ kygs-RK3188_V 4.3.15
 ------------------------------------------------------------------
 五、变更记录
 ------------------------------------------------------------------
+4.3.17 两把尺子：CPU 性能计数器（PMU）+ zram 真正用上 lz4。
+
+       · 触发：4.3.16 修掉了开机白等 2 分 15 秒，剩下的优化都要先能"量"。
+         本版补的正是测量手段与换页路径，都不改开机行为。
+
+       · 一、设备树加 pmu 节点（Cortex-A9 性能计数器）
+         现象：/sys/bus/event_source/devices/ 下没有 armv7_cortex_a9，
+               perf 只剩软件事件，"这条改动省了多少周期"无法回答。
+         改法：加 pmu { compatible = "arm,cortex-a9-pmu"; }。
+         取舍：不写 interrupts。本板 PMU 四根线接 GIC 哪几号，TRM 与反汇编
+               里都没有可查实的出处；猜一组进去等于给四个核挂错中断，
+               采样时报 Spurious interrupt，还可能干扰别的外设。
+               不写的结果是驱动打印一行
+               "no irqs for PMU, sampling events not supported" 后照常注册
+               计数器：perf stat 可用（计数不依赖中断），perf record 的
+               采样不可用。用一行提示换掉一个猜出来的中断号，值。
+         验证：perf stat ls  → 出现 cycles / instructions
+               ls /sys/bus/event_source/devices/ | grep armv7
+
+       · 二、defconfig 打开 zram 的 lz4 后端
+         现象：rootfs 脚本里写着 echo lz4 > /sys/block/zram0/comp_algorithm，
+               但运行期 comp_algorithm 只有 "[lzo-rle] lzo"，写入失败后被
+               `|| true` 静默吞掉 —— 代码的本意一直没生效。
+         根因：内核只编了 lzo 后端，CONFIG_ZRAM_BACKEND_FORCE_LZO=y 正是
+               "其它后端都没开，那就只留 lzo" 的兜底开关。
+         改法：显式打开 CONFIG_ZRAM_BACKEND_LZ4=y 与 CONFIG_ZRAM_BACKEND_LZO=y，
+               并用 CONFIG_ZRAM_DEF_COMP_LZORLE=y 把默认值钉住。
+               两个后端并存的好处：脚本写 lz4 能成功；万一哪天 lz4 不可用，
+               默认仍是 lzo-rle，不会变成"没有可用算法"。
+         收益：swap 用量目前是 0，所以本版无体感变化。真正起作用是在内存
+               紧张、开始换页的时候 —— lz4 解压比 lzo-rle 快，换页回读的
+               停顿更短；压缩比略低（约 2.0 倍 vs 2.1 倍）。
+         验证：cat /sys/block/zram0/comp_algorithm   → 应出现 lz4
+
+       · 三、明确撤回：温度传感器不在本版
+         原计划在本版启用 TS-ADC，查证后放弃，理由见"二、明确没做的事 ①"。
+         一句话：主线驱动不认 RK3188，标定表无据可查，而 tshut 默认开启，
+         猜错的代价是随机重启 —— 比没有温度更糟。
+
+       · 四、syscheck 增加两项检查
+         · zram 当前压缩算法（期望 lz4），后端不全时给 WARN 而不是 FAIL；
+         · perf 是否有 armv7_cortex_a9 事件源，顺带说明
+           "no irqs for PMU" 是设计如此，不是故障。
+
+4.3.16 体检收口：修开机白等 2 分 15 秒，补 PSI 与 CMA 调试口，CMA 默认值对齐。
+
+       · 触发：4.3.14 实机做了逐项性能体检（CPU 空闲 86.9%、内存可用 733MB、
+         iowait 0.02%、11 个服务、23 个模块），确认系统自身没有在偷跑资源，
+         但在体检里抓到三处可验证的问题，本版逐一处理。
+
+       · 一、开机白等 2 分 15 秒（唯一有体感的变化）
+         systemd-analyze：userspace 2min4.7s，其中
+         `2min 252ms systemd-networkd-wait-online.service`。
+         journal：`Timeout occurred while waiting for network connectivity`。
+         networkctl：`wlan0 wlan no-carrier configuring` —— 没插卡/没连热点，
+         它的 DHCP 永远不会就绪，wait-online 干等到 120 秒上限。
+         根因：25-wlan.network 少了 RequiredForOnline=no（20-wired 早就有了）。
+         改法：补 [Link] RequiredForOnline=no。
+         说明：这不是"关掉网络检测"，有线 DHCP 照常后台跑；只是不再把人堵在门口。
+
+       · 二、补两把尺子（只增能力，不改行为）
+         CONFIG_PSI=y：/proc/pressure/{cpu,io,memory} 可用。
+         CONFIG_CMA_DEBUGFS=y：/sys/kernel/debug/cma/*/used 可用。
+         这两项在 4.3.14 体检时是缺的 —— PSI 不存在只能靠 top 猜，
+         CMA 只剩 700kB 却查不到被谁占了，只能靠卸载驱动反推。
+
+       · 三、CMA 默认值 256MB → 64MB（事故预防）
+         内核默认 CONFIG_CMA_SIZE_MBYTES=256，一直靠 cmdline 的 cma=64M 覆盖。
+         改 parameter.txt 时若误删 cma=64M，1GB 机器会瞬间少 256MB 而 OOM。
+         现在两处都是 64，形成双保险。
+
+       · 明确没做的事（都有实测理由，不是漏了）
+         ① swappiness 保持 10。曾在 4.2.x 试过 100，实机结果是
+            free 掉到 13MB、swap used 冲到 408MB、CPU 打满；回 10 后
+            同样负载 free 211MB、swap 6MB。这条早已定论，本版不动。
+         ② min_free_kbytes 不加。没有 OOM/碎片现场，加了只是猜。
+         ③ /tmp 不挂 tmpfs、/dev/shm 保持 64M。前者会让装机脚本
+            把包写满 96M 报 No space left；后者是刻意限死的（默认 50% RAM）。
+         ④ CMA 保持 64M 不降。体检证实那 64MB 并没有被驱动独占，
+            而是普通内存"借住"在 CMA 区（drop_caches 只回收 3MB，
+            卸载 hantro_vpu 后 CmaFree 无变化）。降它既不省内存也会失去缓冲。
+
 4.3.15 无线网卡统一命名 wlan0 + 连接脚本去掉明文密码。
 
        · 现象（4.3.14 现场）：RTL8188CUS 插上后接口叫 wlx44334c507ea1，
@@ -343,7 +481,7 @@ kygs-RK3188_V 4.3.15
          有 run 编号能区分，极容易拿错。
        · 改法：包名、artifact 名、Release 标签一律追加
            cpufreq（勾了自动调频） / fixed891（没勾，固定 891MHz）
-         例：kygs-RK3188_V4.3.15-debian-12-full-performance-cpufreq.zip
+         例：kygs-RK3188_V4.3.17-debian-12-full-performance-cpufreq.zip
        · 构建说明.txt 里新增"CPU 实际频率"一行，直接写结论
          （"固定 891MHz" 或 "按负载 312~1608MHz"），不再只写 true/false。
 
