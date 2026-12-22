@@ -517,8 +517,14 @@ audit_rootfs() {
     || { echo "❌ /etc/timezone 不是 Asia/Shanghai"; FAIL=1; }
   # 生成出来的 locale 必须在（只有 locale.gen 没有编译产物等于没做）
   if [ -x "$MNT/usr/sbin/locale-gen" ] || [ -x "$MNT/usr/bin/locale-gen" ]; then
-    [ -d "$MNT/usr/lib/locale/en_US.utf8" ] || { echo "❌ en_US.utf8 没生成（locale-gen 没跑通）"; FAIL=1; }
-    [ -d "$MNT/usr/lib/locale/zh_CN.utf8" ] || { echo "❌ zh_CN.utf8 没生成（locale-gen 没跑通）"; FAIL=1; }
+    for _l in en_US zh_CN; do
+      if [ ! -s "$MNT/usr/lib/locale/${_l}.utf8/LC_CTYPE" ]; then
+        echo "❌ ${_l}.utf8 没生成（localedef 没跑通；看上面 gen_locales 的输出）"; FAIL=1
+      fi
+    done
+    # 归档文件是另一个坑：只生成 locale-archive 不生成目录，locale -a 里看不到
+    [ -f "$MNT/usr/lib/locale/locale-archive" ] \
+      && echo "  ⚠️ 镜像里还留着 locale-archive（和目录版重复，白占 6MB）"
   fi
   # Docker：内核已编 netfilter（build.yml 断言），但"命令本体"也得在，
   # 否则 dockerd 建 NAT 规则时找不到 iptables，照样 exit 1。
@@ -569,6 +575,64 @@ audit_rootfs() {
   fi
   [ "$FAIL" = 0 ] || die "审计未通过"
   log "审计通过（$(du -sh "$MNT" | cut -f1)）"
+}
+
+# -----------------------------------------------------------------------------
+# 语言数据编译（外层做，不靠 chroot 里的 localedef）
+#
+# 为什么放外层：locale 数据（LC_CTYPE 那些）是纯数据文件，与 CPU 架构无关，
+# 只与 glibc 版本有关。目标镜像和构建机的 glibc 大版本一致时（jammy 都是 2.35），
+# 完全可以在 x86 构建机上跑 localedef --prefix 直接写进镜像目录，
+# 既绕开 qemu 模拟（armhf 的 localedef 在 qemu 下会静默失败），
+# 又比 chroot 里跑快得多（两次共约 3 秒）。
+#
+# 两个坑写在这里，别再踩：
+#   1) 必须 --no-archive。不带它，localedef 会把数据写进单个
+#      /usr/lib/locale/locale-archive 文件，而审计查的是 <名>.utf8 目录 → 判失败。
+#   2) locale-gen 内部的 localedef 是 `|| :` 吞错误的，失败了也打印 "done"，
+#      所以不能只看它的退出码，必须查产物。
+# -----------------------------------------------------------------------------
+gen_locales() {
+  [ "$DRY_RUN" = "1" ] && { echo "  [dry] 编译 locale：en_US.UTF-8 / zh_CN.UTF-8"; return 0; }
+  [ -f "$MNT/etc/locale.gen" ] || { echo "  ⚠️ 镜像里没有 /etc/locale.gen，跳过 locale 编译"; return 0; }
+  local L hver tver
+  hver=$(ldd --version 2>/dev/null | head -1 | awk '{print $NF}' | cut -d. -f1,2)
+  tver=$(awk '/^Package: libc6$/{f=1} f&&/^Version:/{print $2; exit}' \
+           "$MNT/var/lib/dpkg/status" 2>/dev/null | cut -d- -f1 | cut -d. -f1,2)
+  $SUDO mkdir -p "$MNT/usr/lib/locale"
+
+  # 构建机要能提供 i18n 源与字符表；runner 上一般都有，没有就现装（很快）
+  if [ ! -f /usr/share/i18n/locales/en_US ] || [ ! -f /usr/share/i18n/charmaps/UTF-8.gz ]; then
+    $SUDO apt-get install -y -qq locales >/dev/null 2>&1 || true
+  fi
+
+  # 首选：构建机直接生成（glibc 版本必须一致，否则数据格式对不上）
+  if [ -n "$hver" ] && [ "$hver" = "$tver" ] \
+     && command -v localedef >/dev/null 2>&1 \
+     && [ -f /usr/share/i18n/locales/en_US ] && [ -f /usr/share/i18n/charmaps/UTF-8.gz ]; then
+    for L in en_US zh_CN; do
+      if $SUDO localedef --prefix="$MNT" --no-archive -i "$L" -f UTF-8 "${L}.UTF-8" 2>/tmp/ld-$L.err; then
+        echo "  → ${L}.UTF-8 已生成（$(du -sh "$MNT/usr/lib/locale/${L}.utf8" 2>/dev/null | cut -f1)）"
+      else
+        echo "  ⚠️ ${L}.UTF-8 生成失败：$(head -3 /tmp/ld-$L.err | tr '\n' ' ')"
+      fi
+    done
+  else
+    echo "  ⚠️ 构建机条件不足（glibc ${hver:-?} / 镜像 ${tver:-?}，i18n 源$( [ -f /usr/share/i18n/locales/en_US ] && echo 有 || echo 无)），改走 chroot"
+  fi
+
+  # 兜底：上面没生成的，进 chroot 用镜像自带的 localedef 补（此步必须在删 qemu 之前）
+  for L in en_US zh_CN; do
+    if [ ! -s "$MNT/usr/lib/locale/${L}.utf8/LC_CTYPE" ]; then
+      echo "  ↻ ${L} 未生成，改用 chroot 内 localedef 补"
+      $SUDO chroot "$MNT" /usr/bin/localedef --no-archive -i "$L" -f UTF-8 "${L}.UTF-8" 2>/tmp/ld-c-$L.err \
+        && echo "  → ${L}.UTF-8 已由 chroot 生成" \
+        || echo "  ⚠️ chroot 内生成 ${L} 也失败：$(head -3 /tmp/ld-c-$L.err 2>/dev/null | tr '\n' ' ')"
+    fi
+  done
+
+  # 归档文件与目录版重复，删掉省 6MB
+  $SUDO rm -f "$MNT/usr/lib/locale/locale-archive"
 }
 
 # =============================================================================
@@ -1152,22 +1216,29 @@ en_US.UTF-8 UTF-8
 zh_CN.UTF-8 UTF-8
 EOF
   if [ -x "$R/usr/sbin/locale-gen" ] || [ -x "$R/usr/bin/locale-gen" ]; then
-    if run locale-gen; then
+    # 别信它的退出码：locale-gen 内部是 localedef ... || : ，失败了照样打印 done、返回 0。
+    # 所以这里只看产物。
+    run locale-gen >/dev/null 2>&1 || true
+    if [ -s "$R/usr/lib/locale/en_US.utf8/LC_CTYPE" ] && [ -s "$R/usr/lib/locale/zh_CN.utf8/LC_CTYPE" ]; then
       echo "  → 已生成 en_US.UTF-8 / zh_CN.UTF-8"
     else
-      echo "  ⚠️ locale-gen 失败（localedef 跑不动？）：系统照常能起，但中文文件名可能显示异常"
+      echo "  ⚠️ locale-gen 没产出（qemu 下 localedef 常静默失败），交给外层用构建机生成"
     fi
   else
-    echo "  ⚠️ 镜像里没有 locale-gen（locales 包没装上），跳过生成"
+    echo "  ⚠️ 镜像里没有 locale-gen（locales 包没装上），交给外层用构建机生成"
   fi
-  # 兜底：locale-gen 在 qemu 下偶尔会半途失败（localedef 被 OOM 掉），
-  # 这里按名字再点一次，缺哪个补哪个。localedef 产物落在 /usr/lib/locale/<名>.utf8。
+  # 兜底：locale-gen 在 qemu 下可能半途失败，这里按名字再点一次。
+  # 注意 --no-archive：不带这个参数，localedef 会把结果写进单个
+  # /usr/lib/locale/locale-archive 文件，而不是 /usr/lib/locale/<名>.utf8 目录，
+  # 审计按目录查就会判"没生成"（4.3.18 第一版就是这么挂的）。
   for L in en_US zh_CN; do
     if [ ! -d "$R/usr/lib/locale/${L}.utf8" ] && [ -x "$R/usr/bin/localedef" ]; then
-      run localedef -i "$L" -f UTF-8 "${L}.UTF-8" \
+      run localedef --no-archive -i "$L" -f UTF-8 "${L}.UTF-8" \
         || echo "  ⚠️ localedef ${L} 兜底也失败"
     fi
   done
+  # 归档文件不要：占 6MB 且和目录版重复
+  rm -f "$R/usr/lib/locale/locale-archive"
   # 默认语言是中文（4.3.18 起）。英文照常生成，只是不当默认 —— 需要英文时
   # 用户在会话里 export LANG=en_US.UTF-8 即可，两个 locale 都在。
   cat > "$E/default/locale" <<'EOF'
@@ -2556,6 +2627,11 @@ if [ "$USED" -ge 95 ]; then
 elif [ "$USED" -ge 85 ]; then
   log "⚠️ 占用 ${USED}%，建议把 rootfs_size 调到 2G 留余量"
 fi
+
+# ---- 语言数据：在外层用构建机的 localedef 直接写进镜像（绕开 qemu）----
+# 必须在删 qemu-arm-static 之前：glibc 版本不一致时的兜底要 chroot 进去跑。
+log "编译 locale 数据（en_US.UTF-8 / zh_CN.UTF-8）"
+gen_locales
 
 # 仿真器与脚本副本不能留在镜像里
 $SUDO rm -f "$MNT/usr/bin/qemu-arm-static" "$MNT/tmp/build_rootfs.sh"

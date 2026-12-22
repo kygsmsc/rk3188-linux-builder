@@ -55,12 +55,21 @@ kygs-RK3188_V 4.3.18
 2) 语言与时区：只保留中文与英文，默认中文、时区上海
    现象：4.3.17 及以前 locales 包装了、locale-gen 一次没跑 —— 系统只有 C/POSIX，
         ls 看中文文件名是问号，图形/Tk 程序报 locale not supported。
-   改法：/etc/locale.gen 只写 en_US.UTF-8、zh_CN.UTF-8 两行并执行 locale-gen；
+   改法：/etc/locale.gen 只写 en_US.UTF-8、zh_CN.UTF-8 两行；
         /etc/default/locale 与 /etc/environment 写 LANG=zh_CN.UTF-8（默认中文，
         需要英文时 export LANG=en_US.UTF-8 即可，两个 locale 都装好）；
         /etc/timezone 写 Asia/Shanghai 且 /etc/localtime 指向同一文件；
         /usr/share/locale 只留 en*/zh_CN/zh_Hans，其余语言目录全删；
         /usr/share/i18n 只留 en_US/zh_CN 两套源与骨架表，charmaps 全删。
+   locale 数据由谁编：不靠 chroot 里的 locale-gen，交回构建机做 ——
+        locale 产物（LC_CTYPE 等）是纯数据，与 CPU 架构无关、只与 glibc 版本有关；
+        构建机与镜像同为 jammy/glibc 2.35 时，用 localedef --prefix=<镜像根>
+        --no-archive 直接写进镜像目录，两次约 3 秒，绕开 qemu。
+        原因：armhf 的 localedef 在 qemu 下会静默失败，而 locale-gen 内部是
+        `localedef ... || :`（吞错误），失败了也打印 done、返回 0 —— 只看退出码
+        会误判成功，必须查 /usr/lib/locale/<名>.utf8/LC_CTYPE 是否真的存在。
+        还有一个必须避开的坑：localedef 不带 --no-archive 时会把结果写进单个
+        locale-archive 文件而不是目录，审计按目录查就会判"没生成"。
 
 3) 裁掉板上不存在的驱动模块
    依据：445 个模块里 166 个是音频 codec，而本板只有一颗 ES8316（=y 内建）。
@@ -147,9 +156,15 @@ kygs-RK3188_V 4.3.18
          踩过的坑：NF_TABLES_IPV4/IPV6/INET 是 bool，用 --module 写是非法值，
                    olddefconfig 会判成 n；必须用 --enable。
 
-       · 二、语言只留中英、默认中文、时区上海（详见"二、2)"）
-         第一次真正跑 locale-gen；之前系统只有 C/POSIX。
+       · 二、语言只留中英、默认中文、时区上海（详见"二、2)" 与手册 6.7）
+         之前系统只有 C/POSIX，locale-gen 一次没跑过。
          LANG=zh_CN.UTF-8；/etc/timezone 补上 Asia/Shanghai。
+         踩过的坑：chroot 里跑 locale-gen 在 CI 上必然静默失败 ——
+           ① 它内部是 localedef ... || : ，失败也返回 0 并打印 done；
+           ② armhf 的 localedef 在 qemu 下容易挂；
+           ③ localedef 不带 --no-archive 会写进 locale-archive 而非 <名>.utf8 目录。
+         定案：locale 数据纯数据、与架构无关，改由构建机 localedef --prefix 直写镜像，
+               两次约 3 秒，不经过 qemu；chroot 内生成只作 glibc 版本不一致时的兜底。
 
        · 三、裁模块（详见"二、3)"）
          =m 445 → 237；音频模块 166 → 0。
