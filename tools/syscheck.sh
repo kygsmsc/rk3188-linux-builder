@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================================
-# syscheck.sh  --  kygs-RK3188_V 4.3.17 系统验收脚本
+# syscheck.sh  --  kygs-RK3188_V 4.3.18 系统验收脚本
 #
 # 用途：刷完系统后，在盒子上跑一遍，逐项确认"硬件都在、驱动都绑上了、
 #       用户态都起来了"。只读检查 + 一个 /root 下的临时写测试，不改任何配置。
@@ -777,6 +777,86 @@ for z in /sys/class/thermal/thermal_zone*; do
         if [ "$C" -ge 65 ]; then warn "thermal $N = ${C}C (hot)"; else ok "thermal $N = ${C}C"; fi
     fi
 done
+
+# ---------------------------------------------------------------- 18. Docker 底座
+# 4.3.18：内核补了 netfilter / bridge。这里只验"内核给不给面子"，不验 docker 有没有装。
+sec "18. container prerequisites (netfilter / bridge / overlay)"
+if [ -r /proc/net/ip_tables_names ]; then
+    ok "ip_tables registered (legacy iptables path available)"
+else
+    warn "no /proc/net/ip_tables_names -> CONFIG_IP_NF_IPTABLES missing or module not loaded"
+    inf "try: modprobe ip_tables; then re-run"
+fi
+if [ -d /sys/module/nf_tables ] || grep -q '^nf_tables' /proc/modules 2>/dev/null; then
+    ok "nf_tables present (iptables-nft / nft backend)"
+else
+    inf "nf_tables not loaded yet (loads on first iptables -L; not an error)"
+fi
+if [ -n "$(lsmod 2>/dev/null | awk '$1=="bridge"{print $1}')" ] || [ -d /sys/class/net/docker0 ]; then
+    ok "bridge module/docker0 present"
+else
+    inf "bridge module not loaded yet (dockerd loads it; harmless before that)"
+fi
+if [ -e /proc/filesystems ] && grep -qw overlay /proc/filesystems; then
+    ok "overlay filesystem supported"
+else
+    warn "overlay not in /proc/filesystems -> CONFIG_OVERLAY_FS missing, docker storage driver will fail"
+fi
+if command -v iptables >/dev/null 2>&1; then
+    if iptables -L -n >/dev/null 2>&1; then
+        ok "iptables -L works (kernel tables reachable)"
+    else
+        warn "iptables binary present but kernel tables unreachable -> netfilter incomplete"
+    fi
+else
+    inf "iptables binary not installed (dockerd needs it; apt install iptables docker.io)"
+fi
+
+# ---------------------------------------------------------------- 19. 语言
+# 4.3.18：只留中英文，并且第一次真正跑了 locale-gen。
+sec "19. locale (zh_CN / en_US only)"
+if [ -d /usr/lib/locale/zh_CN.utf8 ]; then
+    ok "zh_CN.utf8 generated"
+else
+    warn "zh_CN.utf8 missing -> Chinese filenames may show as '?'"
+fi
+if [ -d /usr/lib/locale/en_US.utf8 ]; then
+    ok "en_US.utf8 generated"
+else
+    warn "en_US.utf8 missing"
+fi
+inf "LANG=${LANG:-<unset>}"
+# 4.3.18 起默认中文。这里判断的是"默认值对不对"，不是"能不能用"：
+# 临时 export 成英文是允许的，所以只报 WARN 不报 FAIL。
+case "${LANG:-}" in
+    zh_CN.UTF-8|zh_CN.utf8) ok "default language is Chinese (zh_CN.UTF-8)";;
+    "") warn "LANG is unset -> console falls back to C/POSIX";;
+    *)  warn "LANG=${LANG} (image default is zh_CN.UTF-8)";;
+esac
+if [ -f /etc/timezone ]; then
+    TZ_F=$(cat /etc/timezone 2>/dev/null)
+    if [ "$TZ_F" = "Asia/Shanghai" ]; then ok "timezone = Asia/Shanghai"; else warn "timezone = ${TZ_F} (expected Asia/Shanghai)"; fi
+else
+    warn "/etc/timezone missing (timedatectl / some tools read it)"
+fi
+if [ -f /etc/locale.gen ]; then
+    N=$(grep -cE '^[a-z]{2}_[A-Z]{2}\.UTF-8 UTF-8' /etc/locale.gen 2>/dev/null || echo 0)
+    if [ "$N" -le 3 ]; then
+        ok "locale.gen has ${N} entries (zh_CN + en_US as designed)"
+    else
+        warn "locale.gen has ${N} entries (expected 2)"
+    fi
+fi
+
+# ---------------------------------------------------------------- 20. apt 源索引
+# 4.3.18 起索引随镜像走（KEEP_APT_LISTS=1），目的是"刷完机直接 apt install"。
+# 索引不在不算故障（apt update 一下就有了），所以只 WARN。
+sec "20. apt package index (offline install)"
+if ls /var/lib/apt/lists/*_Packages* >/dev/null 2>&1; then
+    ok "package index present ($(du -sh /var/lib/apt/lists 2>/dev/null | cut -f1)) -> apt install works without update"
+else
+    warn "no package index -> run 'apt update' before the first 'apt install'"
+fi
 
 # ---------------------------------------------------------------- 汇总
 sec "summary"

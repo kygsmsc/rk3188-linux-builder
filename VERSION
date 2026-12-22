@@ -1,9 +1,9 @@
-kygs-RK3188_V 4.3.17
+kygs-RK3188_V 4.3.18
 ====================
 
 系统名称 : kygs-RK3188
-版本号   : 4.3.17（正式版）
-发布日期 : 2026-12-21
+版本号   : 4.3.18（正式版）
+发布日期 : 2026-12-22
 适用硬件 : aDesk-STD-200H-s（板号 WI3310A_V20，PCB 丝印 A6E051138A）
            RK3188 四核 Cortex-A9 / 1GB DDR3 / 4GB eMMC
 系统基础 : Ubuntu 22.04.5 或 Debian 12 armhf（二选一，同一套内核与设备树）
@@ -26,82 +26,69 @@ kygs-RK3188_V 4.3.17
     2) .github/workflows/build.yml 的 SYSTEM_VERSION / SYSTEM_SLUG
     3) 系统内 /etc/rk3188-release 的 VERSION_FULL
 
-  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.3.17（少一个空格，
-  其余完全相同）。固件包名即 kygs-RK3188_V4.3.17-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip。
+  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.3.18（少一个空格，
+  其余完全相同）。固件包名即 kygs-RK3188_V4.3.18-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip。
 
 ------------------------------------------------------------------
-二、4.3.17 包含什么
+二、4.3.18 包含什么
 ------------------------------------------------------------------
-本版只改两处：补一把性能的尺子（CPU 性能计数器），把 zram 一直想用的 lz4 后端真正编进内核。
-不动分区、不动启动参数、不动开机流程，出问题最多是这两项不生效，不影响开机。
+本版三件事：把 Docker 缺的内核网络补上、只留中英文、砍掉板上不存在的驱动。
+不动分区、不动启动参数、不动开机流程。
 
-1) 补上 CPU 性能计数器（PMU）—— 以后"这么改到底快了多少"能测了
-   现象：/sys/bus/event_source/devices/ 里没有 armv7_cortex_a9，
-        perf 只有 task-clock、context-switch 这类软件计数。
-   根因：设备树里没有 pmu 节点，A9 的四个硬件计数器没注册。
-   改法：设备树加一个 pmu 节点（compatible = "arm,cortex-a9-pmu"）。
-        故意不写 interrupts：四根 PMU 中断线接到 GIC 哪几号没有可查实的
-        出处，猜错等于给四个核挂错中断。少写中断的代价很明确 ——
-        perf record 的采样不能用，perf stat 的计数照常可用。
-   验证：perf stat ls        应出现 cycles、instructions 两项
-         ls /sys/bus/event_source/devices/ | grep armv7  应有 armv7_cortex_a9
-         dmesg | grep -i "no irqs for PMU"  有一行提示（预期，不是错误）
+1) Docker：补内核网络底座（本版重点）
+   现象：CWNAS 的 Docker 页面报 "启动超时 / context deadline exceeded"，
+        systemctl status docker 是 exit-code 1，journal 里什么都没有（已轮转）。
+   根因（查 .config 取证，不是猜）：
+        CONFIG_NETFILTER、CONFIG_BRIDGE、CONFIG_NF_TABLES、CONFIG_IP_NF_* 全部未设置
+        —— 4.3.17 及以前内核压根没编防火墙与网桥。
+        dockerd 启动第一步建 docker0 网桥（要 BRIDGE）、第二步写 NAT 规则
+        （要 NETFILTER + IP_NF_*），两样都缺就 exit 1，界面只能显示"超时"。
+   改法：补齐最小集合 ——
+        =y：NETFILTER / NETFILTER_ADVANCED / BRIDGE / NF_TABLES_IPV4·IPV6·INET
+            / CGROUP_FREEZER（停容器要用，此前也没开）
+        =m：NF_CONNTRACK / NF_NAT / IP_NF_FILTER / IP_NF_NAT / IP_NF_MANGLE
+            / IP_NF_TARGET_MASQUERADE / NF_TABLES / NFT_COMPAT / XT_* 等
+   注：NETFILTER_ADVANCED 必须 =y，否则 XT_* 那一片选项在 Kconfig 里
+       根本不显示，写了也会被 olddefconfig 丢掉（和 hantro 是同一类坑）。
+   本版只保证"内核不再拦着 Docker"，不预装 docker —— 用户 apt install docker.io 即可。
 
-2) zram 真正用上 lz4（脚本一直想用，内核一直没编）
-   现象：脚本里写着 echo lz4 > .../comp_algorithm，但运行期
-        comp_algorithm 只有 "[lzo-rle] lzo" —— 写 lz4 失败，被 `|| true`
-        吞掉，静默退回 lzo-rle。
-   根因：内核只编了 lzo 后端（CONFIG_ZRAM_BACKEND_FORCE_LZO=y 就是
-        "只留 lzo"的兜底开关），根本没有 lz4 后端可切。
-   改法：defconfig 显式打开 LZ4、LZO 两个后端，默认仍是 lzo-rle。
-        这样 echo lz4 能真正生效；万一 lz4 不可用，默认值把系统接住。
-   说明：当前 swap 用量是 0，所以本版看不到任何体感变化。它的价值在
-        "内存真紧张、开始换页"那一刻：lz4 解压比 lzo-rle 快，换页回读的
-        卡顿更短；压缩比略低（约 2.0 倍 vs 2.1 倍）。
-   验证：cat /sys/block/zram0/comp_algorithm   应出现 lz4
+2) 语言与时区：只保留中文与英文，默认中文、时区上海
+   现象：4.3.17 及以前 locales 包装了、locale-gen 一次没跑 —— 系统只有 C/POSIX，
+        ls 看中文文件名是问号，图形/Tk 程序报 locale not supported。
+   改法：/etc/locale.gen 只写 en_US.UTF-8、zh_CN.UTF-8 两行并执行 locale-gen；
+        /etc/default/locale 与 /etc/environment 写 LANG=zh_CN.UTF-8（默认中文，
+        需要英文时 export LANG=en_US.UTF-8 即可，两个 locale 都装好）；
+        /etc/timezone 写 Asia/Shanghai 且 /etc/localtime 指向同一文件；
+        /usr/share/locale 只留 en*/zh_CN/zh_Hans，其余语言目录全删；
+        /usr/share/i18n 只留 en_US/zh_CN 两套源与骨架表，charmaps 全删。
 
-—— 明确没做的事（都有理由，不是漏了）——
+3) 裁掉板上不存在的驱动模块
+   依据：445 个模块里 166 个是音频 codec，而本板只有一颗 ES8316（=y 内建）。
+   改法：把 .config 里所有 SND_SOC_*=m 全关（白名单只留 ES8316 / HDMI_CODEC），
+        另删 交换机芯片(DSA)、老式无线(libertas/rt2x00/b43/ath6kl/ath10k…)、
+        蓝牙桥(bt_mrvl)、红外(ir_imon)、集群文件系统(ocfs2)、
+        virtio 系列、别的板子的 PMIC(DA9063) 等。
+   刻意保留 RTL8192CU / RTLWIFI 一族：它的 Kconfig 描述是
+        "RTL8192CU/RTL8188CU USB Wireless Network Adapter" —— 正是本机
+        那颗 RTL8188CUS 的老驱动路径。裁它不报错，只会在插卡时"没有 wlan0"。
+   结果（在真实 6.12.117 源码树上跑 make olddefconfig 实测，非估算）：
+        =m 从 445 降到 237，音频 codec 残留 0 个；
+        ES8316 / SND_SIMPLE_CARD / DRM_LIMA 仍是 y，hantro 仍是 m，无线开关不受影响。
+   刻意保留：MEDIA_TUNER_*（约 1MB）。它们是 MEDIA_SUBDRV_AUTOSELECT
+        用 select 强拉的，单独关无效；把那个总开关关掉，DVB 前端会按
+        "default m if !AUTOSELECT" 全部变 m —— 实测从十个涨到 177 个。
 
-① 温度传感器：原计划放本版，查证后撤回
-   查证结果：主线 6.12 的 rockchip_thermal 驱动里没有 RK3188 这一档
-   （只剩 rk3288 之后的芯片），rk3188.dtsi 里也没有 tsadc 节点 ——
-   不是"把 status 改成 okay"就能用，是要补一整段内核驱动。
-   卡点在换算表：TS-ADC 的"码值 → 摄氏度"标定数据，RK3188 的 TRM 没有
-   公开，FreeBSD 的移植在注释里直接写明"这部分 SoC 文档没有，数据只能
-   抄 Linux 的"。表靠猜，读数可能偏 10℃ 以上。
-   而硬件过温复位（tshut）在驱动里是默认开启的（缺省 95℃），阈值换算
-   一旦偏移，表现就是"跑着跑着莫名重启"。
-   结论：拿不到可信数据就不做。要看热，先把外置温度计贴在散热片上，
-   或者满载跑 10 分钟看会不会自己掉频/重启。
+4) 源索引随镜像走（刷完机可直接 apt install）
+   4.3.17 每次构建都删 /var/lib/apt/lists，板上装任何东西都得先联网 apt update，
+   离线环境里只会看到 "Unable to locate package"，分不清是包名错还是没索引。
+   本版默认 KEEP_APT_LISTS=1：构建第 2 段 apt-get update 生成的索引原样打进镜像，
+   刷完机直接 apt install。代价约 25~40MB（jammy 全组件、全架构索引）。
+   想回到 4.3.17 的瘦身口径：构建前设 KEEP_APT_LISTS=0。
+   另：iptables 已并入基础工具包（内核有了 netfilter，还得有命令本体，
+   docker 才建得起 NAT 规则）。
 
-② 一切基于温度的降频策略也不加 —— 同上，没有可信温度就没有可信策略。
-
-③ zram 容量不扩（保持 768M）、不换 zstd。
-   swap 从未被使用过；zstd 在 Cortex-A9 上压缩慢 3~5 倍，而压缩恰好发生在
-   最不该抢 CPU 的换页时刻；容量扩到 1.5G 会把"干脆 OOM 杀掉一个进程"
-   变成"来回压缩解压、整机假死"。
-
-—— 以下是本版沿用不变的部分 ——
-
-内核与设备树
-  · 完整板级设备树，逐节点对齐原厂 Android 3.0.36 的驱动加载顺序
-  · RK808 稳压器 12 路、eMMC（48MHz SDR；DDR 会读盘报错，禁用）、
-    ARC EMAC（RTL8201F，rmii，mdio-gpio 位操作）、MS7210 HDMI、
-    ES8316 音频、Mali-400（lima）、Hantro H.264 硬解、dw_wdt、ramoops
-  · 两档显示：1080p60（dclk 148.5MHz）/ 720p60（dclk 74.25MHz，原厂实测档）
-  · CONFIG_PREEMPT=y；三颗探针常开（STACKTRACE / HUNG_TASK / SOFTLOCKUP）
-
-系统层
-  · systemd + networkd（DHCP）+ timesyncd + 硬件看门狗（30s 不喂狗复位）
-  · RTC：只认 AT8563S（hym8563），开机读、关机写；PMIC 内 RTC 在内核里关闭
-  · U 盘自动挂载（ext4/vfat/exfat/ntfs3/iso9660…）；NTFS 脏卷默认只读并说明原因
-  · zram 768M 压缩交换；swappiness=10；日志只进内存（16M 上限）
-  · 首次开机自动把 rootfs 扩到整盘（只做一次）
-  · 网口开机自愈（60s 无载波则复位一次链路）
-  · 音频首次开机设 90% 并落盘，之后按落盘值恢复
-
-工具
-  · tools/syscheck.sh —— 实机硬件验收脚本（20 段判定，全 ASCII 输出）
+本版不动的：内核版本(6.12.117)、设备树、分区表、cmdline、开机流程、
+              温度传感器（结论不变：不做）。
 
 ------------------------------------------------------------------
 三、已知问题与前提
@@ -147,6 +134,37 @@ kygs-RK3188_V 4.3.17
 ------------------------------------------------------------------
 五、变更记录
 ------------------------------------------------------------------
+4.3.18 Docker 网络补底座 + 只留中英文 + 砍 208 个多余模块。
+
+       · 触发：CWNAS 里 Docker 起不来，界面只报"启动超时"。
+         取证发现内核连 NETFILTER/BRIDGE 都没编，dockerd 必然 exit 1。
+
+       · 一、内核补 Docker 网络（详见"二、1)"）
+         补 =y：NETFILTER / NETFILTER_ADVANCED / BRIDGE / NF_TABLES_IPV4·IPV6·INET
+                / CGROUP_FREEZER
+         补 =m：NF_CONNTRACK / NF_NAT / IP_NF_(IPTABLES|FILTER|NAT|MANGLE) /
+                IP_NF_TARGET_MASQUERADE / NF_TABLES / NFT_COMPAT / XT_* 等
+         踩过的坑：NF_TABLES_IPV4/IPV6/INET 是 bool，用 --module 写是非法值，
+                   olddefconfig 会判成 n；必须用 --enable。
+
+       · 二、语言只留中英、默认中文、时区上海（详见"二、2)"）
+         第一次真正跑 locale-gen；之前系统只有 C/POSIX。
+         LANG=zh_CN.UTF-8；/etc/timezone 补上 Asia/Shanghai。
+
+       · 三、裁模块（详见"二、3)"）
+         =m 445 → 237；音频模块 166 → 0。
+         踩过的坑：MEDIA_SUBDRV_AUTOSELECT 不能关（会让 DVB 前端从 10 涨到 177）。
+
+       · 四、源索引改为默认随镜像走（KEEP_APT_LISTS 默认 1，详见"二、4)"）；
+             iptables 并入基础工具包。
+
+       · 五、构建期新增断言（少一个直接红）
+         · NETFILTER/BRIDGE 必须 =y；NF_TABLES/NFT_COMPAT/IP_NF_* 必须有值
+         · SND_SOC_ES8316 必须 =y、SND_SIMPLE_CARD 必须 =y
+         · 残留 SND_SOC_*=m 不得超过 3 个
+         · /etc/locale.gen 必须有 en_US/zh_CN 两行，/etc/environment 必须有 LANG
+         · /usr/lib/locale/{en_US,zh_CN}.utf8 必须存在
+
 4.3.17 两把尺子：CPU 性能计数器（PMU）+ zram 真正用上 lz4。
 
        · 触发：4.3.16 修掉了开机白等 2 分 15 秒，剩下的优化都要先能"量"。
@@ -481,7 +499,7 @@ kygs-RK3188_V 4.3.17
          有 run 编号能区分，极容易拿错。
        · 改法：包名、artifact 名、Release 标签一律追加
            cpufreq（勾了自动调频） / fixed891（没勾，固定 891MHz）
-         例：kygs-RK3188_V4.3.17-debian-12-full-performance-cpufreq.zip
+         例：kygs-RK3188_V4.3.18-debian-12-full-performance-cpufreq.zip
        · 构建说明.txt 里新增"CPU 实际频率"一行，直接写结论
          （"固定 891MHz" 或 "按负载 312~1608MHz"），不再只写 true/false。
 

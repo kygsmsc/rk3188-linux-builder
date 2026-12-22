@@ -65,6 +65,8 @@ ROOT_PASSWORD="${ROOT_PASSWORD:-root123}"
 CPU_MAX_MHZ="${CPU_MAX_MHZ:-}"
 INSTALL_MESA="${INSTALL_MESA:-no}"
 INSTALL_SSH="${INSTALL_SSH:-yes}"
+# 4.3.18 起默认 1：源索引随镜像走，刷完机可直接 apt install（代价约 25~40MB）
+KEEP_APT_LISTS="${KEEP_APT_LISTS:-1}"
 DRY_RUN="${DRY_RUN:-0}"
 
 CACHE_DIR="${CACHE_DIR:-$(pwd)/cache}"
@@ -96,6 +98,7 @@ export LC_ALL=C
 # 进 chroot 的"身份"变量全部显式导出，别让 --inner 拿到默认值
 export DISTRO DEBIAN_SUITE DEBIAN_MIRROR MIRROR MIRROR_FALLBACK
 export ROOT_PASSWORD TARGET_HOSTNAME TIMEZONE INSTALL_MESA INSTALL_SSH CPU_MAX_MHZ
+export KEEP_APT_LISTS
 
 log()  { echo "==> $*"; }
 die()  { echo "❌ $*" >&2; exit 1; }
@@ -497,6 +500,38 @@ audit_rootfs() {
   grep -q '^nameserver' "$MNT/etc/resolv.conf" 2>/dev/null || { echo "❌ /etc/resolv.conf 里没有 nameserver"; FAIL=1; }
   grep -q '^/dev/mmcblk1p1' "$MNT/etc/fstab" || { echo "❌ fstab 根分区不是 mmcblk1p1"; FAIL=1; }
   grep -q '^MALLOC_ARENA_MAX=' "$MNT/etc/environment" || { echo "❌ MALLOC_ARENA_MAX 没写进 /etc/environment"; FAIL=1; }
+  # 语言（4.3.18 新增）：只留中英。locale.gen 缺了说明 3c 段没跑到；
+  # /etc/environment 里没有 LANG 的话，SSH 登录后仍是 C 环境（中文名乱码）。
+  [ -f "$MNT/etc/locale.gen" ] || { echo "❌ 缺 /etc/locale.gen（3c 段没生效）"; FAIL=1; }
+  if [ -f "$MNT/etc/locale.gen" ]; then
+    grep -q '^en_US.UTF-8 UTF-8' "$MNT/etc/locale.gen" || { echo "❌ locale.gen 里没有 en_US.UTF-8"; FAIL=1; }
+    grep -q '^zh_CN.UTF-8 UTF-8' "$MNT/etc/locale.gen" || { echo "❌ locale.gen 里没有 zh_CN.UTF-8"; FAIL=1; }
+  fi
+  # 默认语言必须是中文（4.3.18 起）。/etc/environment 管 SSH/登录会话，
+  # /etc/default/locale 管 systemd/PAM，两处都得对，否则桌面和终端会一个中一个英。
+  grep -q '^LANG=zh_CN.UTF-8' "$MNT/etc/environment" \
+    || { echo "❌ /etc/environment 里 LANG 不是 zh_CN.UTF-8（默认语言应为中文）"; FAIL=1; }
+  grep -q '^LANG=zh_CN.UTF-8' "$MNT/etc/default/locale" \
+    || { echo "❌ /etc/default/locale 里 LANG 不是 zh_CN.UTF-8"; FAIL=1; }
+  grep -qx 'Asia/Shanghai' "$MNT/etc/timezone" 2>/dev/null \
+    || { echo "❌ /etc/timezone 不是 Asia/Shanghai"; FAIL=1; }
+  # 生成出来的 locale 必须在（只有 locale.gen 没有编译产物等于没做）
+  if [ -x "$MNT/usr/sbin/locale-gen" ] || [ -x "$MNT/usr/bin/locale-gen" ]; then
+    [ -d "$MNT/usr/lib/locale/en_US.utf8" ] || { echo "❌ en_US.utf8 没生成（locale-gen 没跑通）"; FAIL=1; }
+    [ -d "$MNT/usr/lib/locale/zh_CN.utf8" ] || { echo "❌ zh_CN.utf8 没生成（locale-gen 没跑通）"; FAIL=1; }
+  fi
+  # Docker：内核已编 netfilter（build.yml 断言），但"命令本体"也得在，
+  # 否则 dockerd 建 NAT 规则时找不到 iptables，照样 exit 1。
+  if [ ! -x "$MNT/usr/sbin/iptables" ] && [ ! -x "$MNT/sbin/iptables" ] && [ ! -x "$MNT/usr/bin/iptables" ]; then
+    echo "❌ 镜像里没有 iptables（内核有 netfilter 也没用，docker 会 exit 1）"; FAIL=1
+  fi
+  # 源索引：默认随镜像走，刷完机可直接 apt install。开关关掉时不查。
+  if [ "${KEEP_APT_LISTS:-1}" = "1" ]; then
+    # apt 有时只留压缩形态（*_Packages.lz4），所以按前缀匹配，别只认 _Packages
+    if ! ls "$MNT"/var/lib/apt/lists/*_Packages* >/dev/null 2>&1; then
+      echo "❌ 要保留源索引，但 /var/lib/apt/lists 里没有 *_Packages（apt-get update 没跑到）"; FAIL=1
+    fi
+  fi
   # TRIM：4.2.0 起靠每周 timer 保持 eMMC 写速，缺了不致命，但要报出来
   if [ -f "$MNT/etc/systemd/system/rk3188-fstrim.timer" ]; then
     [ -L "$MNT/etc/systemd/system/timers.target.wants/rk3188-fstrim.timer" ] \
@@ -527,7 +562,7 @@ audit_rootfs() {
     || { echo "❌ rtc 脚本里没有按 hym8563 名字匹配"; FAIL=1; }
   # 版本文件：内容必须与 workflow 传进来的 SYSTEM_VERSION 一致
   if [ -f "$MNT/etc/rk3188-release" ]; then
-    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.17}\"" "$MNT/etc/rk3188-release" \
+    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.18}\"" "$MNT/etc/rk3188-release" \
       || { echo "❌ /etc/rk3188-release 里的版本号与构建传入的不一致"; FAIL=1; }
   else
     echo "❌ 缺 /etc/rk3188-release"; FAIL=1
@@ -673,9 +708,12 @@ fi
 PKGS_CORE="systemd systemd-sysv dbus udev kmod python3 procps util-linux \
            e2fsprogs ca-certificates"
 # 工具（少一个告警跳过，不拖垮构建）
+#   iptables  4.3.18 起装：内核已经把 netfilter 编进去了，但"命令本体"不在
+#             （docker 建 NAT 规则、nft 后端都要它）。缺了则 dockerd 仍会 exit 1，
+#             表现为"内核已经齐了但 Docker 还是起不来"，最难查。
 PKGS_TOOLS="openssh-server sudo iproute2 iputils-ping ethtool net-tools \
             wget curl vim-tiny less locales tzdata usbutils alsa-utils \
-            i2c-tools gpiod"
+            i2c-tools gpiod iptables"
 
 # 核心包必须装上：缺 systemd 就是废镜像，所以失败要重试一次再报错退出，
 # 不能一路"警告"下去最后出一个装不进包的空壳。
@@ -1072,7 +1110,7 @@ if [ "$DISTRO" = "debian" ]; then
   run apt-get autoremove -y -qq --purge || true
 
   if [ "$DRY" = "1" ]; then
-    echo "  [dry] 清 /usr/share/locale 与 /usr/share/i18n（只留 en/en_GB/zh_CN/zh_TW）"
+    echo "  [dry] vim 卸掉后把 /usr/bin/vi 指回 vim.tiny；删文档 html/examples"
   else
     # 路径前缀 $R：chroot 里为空（即 /usr/...），本地 TARGET_DIR 自检时指向临时根，
     # 不会误删宿主机的 /usr/share
@@ -1082,31 +1120,8 @@ if [ "$DISTRO" = "debian" ]; then
       echo "  → /usr/bin/vi 指回 vim.tiny"
     fi
 
-    # 语言数据：LXC 基础包带着全世界的译文（/usr/share/locale 44MB）
-    # 和 locales 源定义（/usr/share/i18n 17MB）。这台设备只用中英文，其余删掉。
-    # 保留的目录名同时兼容 zh / zh_CN / zh_TW / zh_Hans 几种写法。
-    for d in "$R"/usr/share/locale/*/; do
-      [ -d "$d" ] || continue
-      b=$(basename "$d")
-      case " en en_GB zh zh_CN zh_TW zh_Hans C POSIX " in
-        *" $b "*) continue ;;
-      esac
-      rm -rf "$d"
-    done
-
-    # locales 源定义只在板上跑 localedef 时才用；保留中英文源与它们 include 的骨架表
-    if [ -d "$R/usr/share/i18n/locales" ]; then
-      for f in "$R"/usr/share/i18n/locales/*; do
-        [ -f "$f" ] || continue
-        b=$(basename "$f")
-        case "$b" in
-          en_US|en_GB|zh_CN|zh_TW|i18n|iso14651_t1|iso14651_t1_common|translit_*) ;;
-          *) rm -f "$f" ;;
-        esac
-      done
-    fi
-    # charmaps 只有 localedef 编译时用，4MB 全删
-    rm -rf "$R/usr/share/i18n/charmaps"
+    # 语言数据（/usr/share/locale 与 /usr/share/i18n）不在这一段做：
+    # 4.3.18 起改由 3c 段统一处理，Ubuntu 与 Debian 走同一套规则。
 
     # 文档里的 html 手册与示例代码，设备上永远打不开
     rm -rf "$R"/usr/share/doc/*/html "$R"/usr/share/doc/*/examples 2>/dev/null || true
@@ -1115,6 +1130,80 @@ if [ "$DISTRO" = "debian" ]; then
   echo "  Debian 精简完成"
 else
   echo "  → Ubuntu Base 本就不带这些，跳过"
+fi
+
+echo "===== 3c. 语言：只保留中文与英文 ====="
+# 4.3.17 及以前：locales 包装了，但 locale-gen 一次都没跑过 —— 系统里只有 C/POSIX。
+# 表现为 ls 看中文文件名是一串问号、图形/Tk 程序报 "locale not supported"、
+# 中文输入法起不来。4.3.18 起生成 en_US.UTF-8 与 zh_CN.UTF-8 两个，其余全删。
+#
+# 顺序很关键：locale-gen 要读 /usr/share/i18n/locales 里的源文件，
+# 所以必须先生成、后删源；反过来会把 locale 生成成半截。
+if [ "$DRY" = "1" ]; then
+  echo "  [dry] 写 /etc/locale.gen（en_US.UTF-8 / zh_CN.UTF-8 两行）→ 跑 locale-gen"
+  echo "  [dry] /etc/default/locale 与 /etc/environment 写 LANG=zh_CN.UTF-8（默认中文）"
+  echo "  [dry] 删 /usr/share/locale 里除 en*/zh_CN 之外的目录"
+  echo "  [dry] 删 /usr/share/i18n/locales 里除 en_US/zh_CN/骨架表之外的源"
+else
+  mkdir -p "$E/default"
+  cat > "$E/locale.gen" <<'EOF'
+# 只保留中文与英文（由 build_rootfs.sh 生成，手改会被下次构建覆盖）
+en_US.UTF-8 UTF-8
+zh_CN.UTF-8 UTF-8
+EOF
+  if [ -x "$R/usr/sbin/locale-gen" ] || [ -x "$R/usr/bin/locale-gen" ]; then
+    if run locale-gen; then
+      echo "  → 已生成 en_US.UTF-8 / zh_CN.UTF-8"
+    else
+      echo "  ⚠️ locale-gen 失败（localedef 跑不动？）：系统照常能起，但中文文件名可能显示异常"
+    fi
+  else
+    echo "  ⚠️ 镜像里没有 locale-gen（locales 包没装上），跳过生成"
+  fi
+  # 兜底：locale-gen 在 qemu 下偶尔会半途失败（localedef 被 OOM 掉），
+  # 这里按名字再点一次，缺哪个补哪个。localedef 产物落在 /usr/lib/locale/<名>.utf8。
+  for L in en_US zh_CN; do
+    if [ ! -d "$R/usr/lib/locale/${L}.utf8" ] && [ -x "$R/usr/bin/localedef" ]; then
+      run localedef -i "$L" -f UTF-8 "${L}.UTF-8" \
+        || echo "  ⚠️ localedef ${L} 兜底也失败"
+    fi
+  done
+  # 默认语言是中文（4.3.18 起）。英文照常生成，只是不当默认 —— 需要英文时
+  # 用户在会话里 export LANG=en_US.UTF-8 即可，两个 locale 都在。
+  cat > "$E/default/locale" <<'EOF'
+LANG=zh_CN.UTF-8
+EOF
+  # /etc/environment 里第 12 段已经写了 MALLOC_ARENA_MAX，这里只能追加，不能覆盖
+  grep -q '^LANG=' "$E/environment" 2>/dev/null || echo 'LANG=zh_CN.UTF-8' >> "$E/environment"
+
+  # 译文目录：只留英文与简体中文。en_GB 保留（少数程序把英文词条放在这里），
+  # zh_TW / zh_HK / ja / ko / de / fr / ru ... 一律删。
+  LOC_KEPT=0
+  LOC_DEL=0
+  for d in "$R"/usr/share/locale/*/; do
+    [ -d "$d" ] || continue
+    case "$(basename "$d")" in
+      en|en_*|zh_CN|zh_Hans|C|POSIX) LOC_KEPT=$((LOC_KEPT + 1)); continue ;;
+    esac
+    rm -rf "$d"
+    LOC_DEL=$((LOC_DEL + 1))
+  done
+  echo "  → /usr/share/locale：保留 ${LOC_KEPT} 个（en*/zh_CN），删除 ${LOC_DEL} 个"
+
+  # locales 源定义只在板上跑 localedef 时才用。留 en_US / zh_CN 两套源
+  # 加它们 include 的骨架表（i18n、iso14651_t1*、translit_*），其余删。
+  if [ -d "$R/usr/share/i18n/locales" ]; then
+    for f in "$R"/usr/share/i18n/locales/*; do
+      [ -f "$f" ] || continue
+      case "$(basename "$f")" in
+        en_US|zh_CN|i18n|iso14651_t1|iso14651_t1_common|translit_*) ;;
+        *) rm -f "$f" ;;
+      esac
+    done
+  fi
+  # charmaps 只有 localedef 编译时用，4MB 全删
+  rm -rf "$R/usr/share/i18n/charmaps"
+  echo "  → /usr/share/i18n：只留 en_US / zh_CN 源与骨架表"
 fi
 
 # 基础镜像自带的 /root/.ssh：Debian 的 LXC 包里就有一个（里面可能带构建方的公钥）。
@@ -1137,6 +1226,9 @@ fi
 run systemctl enable serial-getty@ttyS2.service
 run systemctl enable getty@tty1.service
 ln -sf /usr/share/zoneinfo/"$TIMEZONE" "$E/localtime" 2>/dev/null || true
+# /etc/timezone 是 Debian/Ubuntu 系的"文本版时区"，timedatectl、dpkg-reconfigure
+# 和一部分第三方脚本读的是它（只写 localtime 软链，`cat /etc/timezone` 会是空的）。
+echo "$TIMEZONE" > "$E/timezone"
 
 echo "===== 5. 网络（systemd-networkd + DHCP）====="
 mkdir -p "$R/etc/systemd/network"
@@ -2323,7 +2415,21 @@ options timeout:2 attempts:2
 EOF
 echo "  → resolv.conf 先写公共 DNS 兜底，开机后由 dns-sync 换成 DHCP 下发的"
 run apt-get clean || true
-rm -rf "$R/var/lib/apt/lists"/* 2>/dev/null || true
+# 源索引（/var/lib/apt/lists）：4.3.18 起默认**随镜像走**。
+# 理由：这是台离线可用的 NAS 盒子，刷完机想装个东西（docker/htop/python3-xxx）
+# 不该先联网 apt update —— 没有索引时 apt install 只会报 "Unable to locate package"，
+# 小白根本分不清是包名错还是没索引。
+# 代价：约 25~40MB（jammy 全组件索引）。想恢复 4.3.17 的瘦身口径：
+#   构建前设 KEEP_APT_LISTS=0。
+# 本节开头第 2 段已经跑过 apt-get update，索引本身就是现成的，这里只是"不删"。
+KEEP_APT_LISTS="${KEEP_APT_LISTS:-1}"
+rm -rf "$R/var/cache/apt/archives/"*.deb 2>/dev/null || true
+if [ "$KEEP_APT_LISTS" = "1" ]; then
+    echo "  → 保留源索引 /var/lib/apt/lists（$(du -sh "$R/var/lib/apt/lists" 2>/dev/null | cut -f1)），板上可直接 apt install"
+else
+    rm -rf "$R/var/lib/apt/lists"/* 2>/dev/null || true
+    echo "  → 源索引不随镜像走（KEEP_APT_LISTS=0，板上要先 apt update）"
+fi
 rm -f "$R/tmp/build_rootfs.sh" 2>/dev/null || true
 # 无线固件缺失时这里直接失败：镜像一旦出包，插卡就是 "Direct firmware load failed"，
 # 现场排查成本远高于让 CI 红一次。
@@ -2379,6 +2485,7 @@ $SUDO chroot "$MNT" /usr/bin/env \
     HOSTNAME_T="$TARGET_HOSTNAME" TIMEZONE="$TIMEZONE" ROOT_PASSWORD="$ROOT_PASSWORD" \
     INSTALL_MESA="$INSTALL_MESA" INSTALL_SSH="$INSTALL_SSH" CPU_MAX_MHZ="$CPU_MAX_MHZ" \
     GOVERNOR="$GOVERNOR" WITH_WIFI="$WITH_WIFI" \
+    KEEP_APT_LISTS="$KEEP_APT_LISTS" \
     /bin/bash /tmp/build_rootfs.sh --inner
 
 # ---- 内核模块（必须在 chroot 退出后、卸载之前）----
@@ -2399,7 +2506,7 @@ fi
 # ---- 版本信息：/etc/rk3188-release（机器可读）+ /etc/issue（登录横幅）----
 # 三处版本必须一致：workflow 的 SYSTEM_VERSION、仓库 VERSION 首行、这里的文件内容。
 # 构建第一步已经核对过前两处，这里把第三个写进去。
-SYSTEM_VERSION="kygs-RK3188_V 4.3.17"
+SYSTEM_VERSION="kygs-RK3188_V 4.3.18"
 SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.3.7  →  kygs-RK3188
 SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.3.7  →  4.2.0
 case "${INSTALL_MESA}" in yes|YES|true|1) GPU_ONOFF=on ;; *) GPU_ONOFF=off ;; esac

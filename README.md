@@ -1,4 +1,4 @@
-# kygs-RK3188_V 4.3.17
+kygs-RK3188_V 4.3.18
 
 给 **aDesk-STD-200H-s**（RK3188 瘦终端，板号 WI3310A_V20）移植的**主线 Linux** 系统。
 在 GitHub Actions 上在线编译，产出可直接刷进机器的 `boot.img` / `rootfs.img`。
@@ -10,6 +10,17 @@
 
 怎么把它从零做出来、每个参数为什么是这个值、踩过哪些坑 —— 全在
 **[移植技术手册.md](移植技术手册.md)**。本页只讲"怎么用"。
+
+**4.3.18 这版改了四件事**（细节见 `VERSION`）：
+- 内核补上 `NETFILTER` / `BRIDGE` / `nf_tables` 与 `CGROUP_FREEZER` —— 之前整块没编，
+  Docker 一启动就 exit 1（界面只显示"启动超时"）；本版只补内核底座，不预装 docker；
+- 语言只留中英、**默认中文**、时区上海，并且第一次真正跑了 `locale-gen`
+  （之前系统只有 C/POSIX，中文文件名是问号）；
+- 砍掉 208 个板上不存在硬件的驱动模块（音频 codec 166 个、老式无线、交换机、红外等），
+  `/lib/modules` 从 445 个模块降到 237 个；
+- 源索引随镜像走（`KEEP_APT_LISTS` 默认 1），**刷完机可直接 `apt install`**，
+  不用先联网 `apt update`；`iptables` 也一并装好。代价约 +25~40MB，
+  想要 4.3.17 的瘦身口径就设 `KEEP_APT_LISTS=0`。
 
 ---
 
@@ -45,7 +56,7 @@
 > 4.3.7 起，输入没传进来（空值）或认不出就**直接构建失败**并在日志里点明这一点；
 > 构建日志里还有一行醒目横幅 `===== CPU 调频：开 / 关 =====`，刷机前先核这一行。
 
-4. 跑完在 **Releases** 页拿包：`kygs-RK3188_V4.3.17-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip`。
+4. 跑完在 **Releases** 页拿包：`kygs-RK3188_V4.3.18-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip`。
    最后那段是**调频状态**：`cpufreq` = 勾了自动调频、频率会变；`fixed891` = 没勾、固定 891MHz。***扔包前先看这一段***。
    包里是 `boot.img`、`boot-720p.img`、`rootfs.img`、`dtb-*.dtb`、
    `parameter.txt`、`构建说明.txt`、`README.md`、`移植技术手册.md`。
