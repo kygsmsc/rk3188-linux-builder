@@ -808,6 +808,18 @@ if command -v iptables >/dev/null 2>&1; then
     else
         warn "iptables binary present but kernel tables unreachable -> netfilter incomplete"
     fi
+    # 只查 -L（filter 表）会漏掉 nat：nft 后端缺 nft_chain_nat.ko（CONFIG_NFT_NAT）时，
+    # filter 表一切正常，唯独 nat 报
+    #   iptables v1.8.7 (nf_tables): CHAIN_ADD failed (No such file or directory): chain PREROUTING
+    # 表现就是 dockerd 卡在 "Error initializing network controller"、CWNAS 只显示"启动超时"。
+    # 4.3.18 第一版就栽在这个坑里，所以这里必须单独验 nat 表。
+    if iptables -t nat -S >/dev/null 2>&1; then
+        ok "iptables -t nat reachable (port mapping / MASQUERADE can work)"
+    else
+        warn "iptables -t nat FAILED -> nft 后端缺 CONFIG_NFT_NAT，或 legacy 缺 CONFIG_IP_NF_NAT；dockerd 必然 exit 1"
+        inf "临时绕过: update-alternatives --set iptables /usr/sbin/iptables-legacy"
+        inf "           update-alternatives --set ip6tables /usr/sbin/ip6tables-legacy"
+    fi
 else
     inf "iptables binary not installed (dockerd needs it; apt install iptables docker.io)"
 fi

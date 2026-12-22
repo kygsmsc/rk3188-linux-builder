@@ -268,58 +268,67 @@ setup_qemu() {
 # 塞进 1G 的 rootfs 里下载，十有八九中途 ENOSPC —— 而 apt 只回一行错，看着像"源里没这个包"。
 # 宿主机（runner）磁盘 14GB+，在这里取、筛、再拷进 $MNT/lib/firmware，rootfs 只花约 30MB。
 fetch_wifi_firmware() {
-  local d=/tmp/rk3188-fw
-  local dl="$d/deb" ex="$d/x"
-  # regulatory.db 不在 linux-firmware 里 —— 它是 wireless-regdb 包的东西。
-  # 少了它 cfg80211 只会用 00 世界域：2.4G 还能连，5G 大多数信道直接判非法，
-  # 现象是"能连上但搜不到/连不上 5G"。
-  local pkgs="linux-firmware wireless-regdb firmware-realtek firmware-misc-nonfree firmware-atheros"
-  local p f n=0
-  $SUDO rm -rf "$d"; mkdir -p "$dl" "$ex"
-
-  log "取无线固件（宿主机上做，deb 不落 rootfs）"
-  for p in $pkgs; do
-    if ( cd "$dl" && $SUDO apt-get download "$p" ) >>/tmp/fw-host.log 2>&1; then
-      log "  取到 $p（$(du -h "$dl"/*.deb 2>/dev/null | tail -1 | cut -f1)）"
+  # 4.3.18 修：原来用 `apt-get download linux-firmware`，那个 deb 有 250MB+，
+  # 在 CI 上要下好几分钟，日志一行不动，看起来就像卡死（实际确实在下载）。
+  # 我们真正需要的只有十来个小文件（总共 < 1MB），直接按路径取单个文件即可。
+  #
+  # 两个来源（互为备份）：
+  #   主：https://git.kernel.org/.../linux-firmware.git/plain/<路径>
+  #   备：https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/<路径>
+  # regulatory.db 不在 linux-firmware 里 —— 它是 wireless-regdb 的东西。
+  # 少了它 cfg80211 只会用 00 世界域：2.4G 还能连，5G 大多数信道直接判非法。
+  local fw="$MNT/lib/firmware"
+  local m1="https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain"
+  local m2="https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main"
+  local rg="https://git.kernel.org/pub/scm/linux/kernel/git/sforshee/wireless-regdb.git/plain"
+  # 只取本板相关：rtl8192cu(8188CUS/8192CU)、rtl8xxxu、rtw88(8821CU)、mt7601u、mt76x2(7612U)
+  # 格式：上游路径:落盘路径 —— 固件在仓库里挪过位置（mt7601u/mt7662 现在在 mediatek/ 下），
+  # 但驱动 request_firmware 要的是老名字（根目录 "mt7601u.bin"），所以必须改名落盘。
+  local pairs="rtlwifi/rtl8192cufw.bin:rtlwifi/rtl8192cufw.bin
+rtlwifi/rtl8192cufw_A.bin:rtlwifi/rtl8192cufw_A.bin
+rtlwifi/rtl8192cufw_B.bin:rtlwifi/rtl8192cufw_B.bin
+rtlwifi/rtl8188efw.bin:rtlwifi/rtl8188efw.bin
+rtlwifi/rtl8188eufw.bin:rtlwifi/rtl8188eufw.bin
+rtw88/rtw8821c_fw.bin:rtw88/rtw8821c_fw.bin
+rtw88/rtw8822b_fw.bin:rtw88/rtw8822b_fw.bin
+mediatek/mt7601u.bin:mt7601u.bin
+mediatek/mt7662.bin:mt7662.bin
+mediatek/mt7662_rom_patch.bin:mt7662_rom_patch.bin"
+  local ok=0 bad=0 src dst url tmp
+  $SUDO mkdir -p "$fw"
+  log "取无线固件（只取需要的十来个文件，不走 250MB 的 deb）"
+  for pr in $pairs; do
+    src=${pr%%:*}; dst=${pr##*:}
+    $SUDO mkdir -p "$fw/$(dirname "$dst")"
+    tmp=$(mktemp)
+    for url in "$m1/$src" "$m2/$src"; do
+      if curl -fsSL --connect-timeout 8 --max-time 40 -o "$tmp" "$url" && [ -s "$tmp" ]; then
+        $SUDO cp "$tmp" "$fw/$dst"; ok=$((ok+1))
+        echo "  → $dst（$(du -h "$tmp" | cut -f1)）"
+        break
+      fi
+    done
+    [ -s "$fw/$dst" ] || { bad=$((bad+1)); echo "  ⚠️ $dst 没取到（两个源都失败，跳过）"; }
+    rm -f "$tmp"
+  done
+  # 监管域数据库（决定 5G 哪些信道能用）
+  for f in regulatory.db regulatory.db.p7s; do
+    tmp=$(mktemp)
+    if curl -fsSL --connect-timeout 8 --max-time 40 -o "$tmp" "$rg/$f" && [ -s "$tmp" ]; then
+      $SUDO cp "$tmp" "$fw/$f"; ok=$((ok+1)); echo "  → $f（$(du -h "$tmp" | cut -f1)）"
+    else
+      echo "  ⚠️ $f 没取到"
     fi
-  done
-  if ! ls "$dl"/*.deb >/dev/null 2>&1; then
-    warn "宿主机一个固件包都没取到（host 源里没有 / 没 apt-get update），交给 chroot 内再试"
-    tail -3 /tmp/fw-host.log 2>/dev/null | sed 's/^/      /'
-    return 0
-  fi
-
-  for f in "$dl"/*.deb; do
-    dpkg-deb --fsys-tarfile "$f" \
-      | tar -x -C "$ex" --wildcards --warning=no-unknown-keyword \
-          '*/firmware/rtlwifi/*' '*/firmware/rtw88/*' '*/firmware/rtl_nic/*' \
-          '*/firmware/mt76/*' '*/firmware/mt7601u.bin' \
-          '*/firmware/regulatory.db' '*/firmware/regulatory.db.p7s' \
-          '*/firmware/htc_7010.fw' '*/firmware/htc_9271.fw' \
-          2>/dev/null || true
+    rm -f "$tmp"
   done
 
-  $SUDO mkdir -p "$MNT/lib/firmware"
-  for p in rtlwifi rtw88 rtl_nic mt76; do
-    local src
-    src=$(find "$ex" -type d -name "$p" 2>/dev/null | head -1)
-    [ -n "$src" ] && $SUDO cp -a "$src" "$MNT/lib/firmware/"
-  done
-  for p in regulatory.db regulatory.db.p7s mt7601u.bin htc_7010.fw htc_9271.fw; do
-    local src
-    src=$(find "$ex" -type f -name "$p" 2>/dev/null | head -1)
-    [ -n "$src" ] && $SUDO cp -a "$src" "$MNT/lib/firmware/"
-  done
-  if [ ! -f "$MNT/lib/firmware/regulatory.db" ]; then
-    warn "  缺 regulatory.db（wireless-regdb 没取到）：cfg80211 只能用 00 世界域，5G 多数信道不可用"
+  if [ ! -f "$fw/rtlwifi/rtl8192cufw.bin" ]; then
+    warn "  rtl8192cufw.bin 没取到：RTL8188CUS 能识别但连不上（缺固件）"
   fi
-  n=$(find "$MNT/lib/firmware" -type f 2>/dev/null | wc -l)
-  if [ "$n" -gt 0 ]; then
-    log "  固件已拷进 rootfs：${n} 个文件，$(du -sh "$MNT/lib/firmware" 2>/dev/null | cut -f1)"
-  else
-    warn "  解出来是空的（deb 里没有预期成员），交给 chroot 内再试"
+  if [ ! -f "$fw/regulatory.db" ]; then
+    warn "  缺 regulatory.db（cfg80211 只能用 00 世界域，5G 多数信道不可用）"
   fi
-  $SUDO rm -rf "$d"
+  log "  固件就位：${ok} 个文件，失败 ${bad} 个，共 $(du -sh "$fw" 2>/dev/null | cut -f1)"
 }
 
 # ---------------------------------------------------------------- 镜像

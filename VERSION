@@ -170,6 +170,23 @@ kygs-RK3188_V 4.3.18
          =m 445 → 237；音频模块 166 → 0。
          踩过的坑：MEDIA_SUBDRV_AUTOSELECT 不能关（会让 DVB 前端从 10 涨到 177）。
 
+       · 五、真机反馈：补 CONFIG_NFT_NAT（nat 链类型模块）
+         4.3.18 首版刷机后 dockerd 仍 exit 1，真因是漏了 NFT_NAT：
+           iptables v1.8.7 (nf_tables): CHAIN_ADD failed (No such file or directory): chain PREROUTING
+         nf_tables 的 nat 链类型由 nft_chain_nat.ko 注册，缺模块时内核只能回 ENOENT，
+         报错文字看着像"链不存在"，极易误判成表没建。
+         补：CONFIG_NFT_NAT / NFT_MASQ / NFT_CT / NFT_REJECT（均 =m），断言同步加。
+         syscheck 第 18 节新增 `iptables -t nat -S` 检查（只看 -L 是盲区）。
+
+       · 四、无线固件改成按文件直取（构建期提速，不改功能）
+         原来 `apt-get download linux-firmware`：那个 deb 250MB+，CI 上下好几分钟、
+         日志一行不动，看起来像卡死。实际需要的只有 12 个小文件（合计 556KB）。
+         改法：从 git.kernel.org（备 gitlab.com）按路径直取单个文件，
+               curl 带 8s 连接超时 / 40s 总超时，逐个打印进度。
+         注意改名落盘：上游已把 mt7601u/mt7662 挪进 mediatek/ 目录，
+               但驱动 request_firmware 要的是根目录老名字，取完要改名。
+         实测：30 秒内取全 12 个文件（556KB）。
+
        · 四、源索引改为默认随镜像走（KEEP_APT_LISTS 默认 1，详见"二、4)"）；
              iptables 并入基础工具包。
 
