@@ -601,6 +601,12 @@ jobs:
           # 这里只补"能跑容器 + 能 -p 端口映射"的最小集合，不把整套防火墙菜单翻进来：
           #   NETFILTER/BRIDGE  =y  底座，开机早期就要在（写成 m 启动顺序会变复杂）
           #   其余              =m  用到才加载
+          # 4.3.18 补：CONFIG_NFT_NAT 是 nft 后端 nat 链的类型模块（nft_chain_nat.ko）。
+          # 缺了它的表现极其隐蔽 —— iptables 本身能跑、filter 表能建，只有 nat 报
+          #   iptables v1.8.7 (nf_tables): CHAIN_ADD failed (No such file or directory): chain PREROUTING
+          # 因为"PREROUTING 链要用的 nat 链类型"没注册，内核只能回 ENOENT。
+          # Ubuntu 22.04 的 iptables 默认走 nft 后端，所以这个模块是硬需求；
+          # NFT_MASQ/NFT_CT 分别是 -j MASQUERADE 与 -m conntrack 的 nft 实现。
           # 注意 NETFILTER_ADVANCED 必须 =y，否则 NETFILTER_XT_* 那一片选项
           # 在 Kconfig 里根本不显示，写了也会被 olddefconfig 丢掉（和 hantro 那个坑同理）。
           for sym in CONFIG_NETFILTER CONFIG_NETFILTER_ADVANCED CONFIG_BRIDGE; do
@@ -612,6 +618,7 @@ jobs:
             CONFIG_IP_NF_IPTABLES CONFIG_IP_NF_FILTER CONFIG_IP_NF_NAT \
             CONFIG_IP_NF_MANGLE CONFIG_IP_NF_TARGET_MASQUERADE \
             CONFIG_NF_TABLES CONFIG_NFT_COMPAT \
+            CONFIG_NFT_NAT CONFIG_NFT_MASQ CONFIG_NFT_CT CONFIG_NFT_REJECT \
             CONFIG_NETFILTER_XTABLES CONFIG_NETFILTER_XT_MARK \
             CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_CONNTRACK \
             CONFIG_NETFILTER_XT_MATCH_MULTIPORT CONFIG_NETFILTER_XT_MATCH_COMMENT \
@@ -791,6 +798,7 @@ jobs:
           for sym in CONFIG_BRIDGE_NETFILTER CONFIG_NF_CONNTRACK CONFIG_NF_NAT \
                      CONFIG_IP_NF_IPTABLES CONFIG_IP_NF_FILTER CONFIG_IP_NF_NAT \
                      CONFIG_IP_NF_TARGET_MASQUERADE CONFIG_NF_TABLES CONFIG_NFT_COMPAT \
+                     CONFIG_NFT_NAT CONFIG_NFT_MASQ CONFIG_NFT_CT \
                      CONFIG_NETFILTER_XTABLES CONFIG_NETFILTER_XT_MARK \
                      CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_CONNTRACK \
                      CONFIG_CGROUP_FREEZER; do
