@@ -1,7 +1,7 @@
 name: kygs-RK3188
 
 # =============================================================================
-# kygs-RK3188_V 4.3.17  —— aDesk-STD-200H-s（WI3310A_V20）主线 Linux 在线编译
+# kygs-RK3188_V 4.3.18  —— aDesk-STD-200H-s（WI3310A_V20）主线 Linux 在线编译
 #   4×Cortex-A9 / 1GB DDR3 / 4GB eMMC / RTL8201F / MS7210 HDMI / ES8316 / Mali-400
 #
 # 一次构建产出（每个发行版各一份）：
@@ -124,8 +124,8 @@ env:
   # 系统版本：这三处必须一致 —— 本文件的 SYSTEM_VERSION、仓库里的 VERSION 首行、
   # 打进系统的 /etc/rk3188-release。改版本只改这两行 + VERSION，构建第一步会核对。
   # 文件名里不能带空格，所以另有 SYSTEM_SLUG（少一个空格，其它完全相同）。
-  SYSTEM_VERSION: "kygs-RK3188_V 4.3.17"
-  SYSTEM_SLUG: "kygs-RK3188_V4.3.17"
+  SYSTEM_VERSION: "kygs-RK3188_V 4.3.18"
+  SYSTEM_SLUG: "kygs-RK3188_V4.3.18"
 
 jobs:
   # ---------------------------------------------------------------- 构建矩阵
@@ -592,6 +592,97 @@ jobs:
           scripts/config --set-str CONFIG_NLS_DEFAULT "utf8"
           scripts/config --set-str CONFIG_FAT_DEFAULT_IOCHARSET "utf8"
 
+          # ---- 4.3.18：补 Docker 需要的网络底座 ----
+          # 4.3.17 及以前，NETFILTER / BRIDGE 整块是关的（.config 里连符号都没有）。
+          # dockerd 启动第一步建 docker0 网桥（要 CONFIG_BRIDGE），第二步写 NAT 规则
+          # （要 CONFIG_NETFILTER + IP_NF_*），两样都缺 → 直接 exit 1；
+          # CWNAS 那边只看到 "Docker 启动超时 / context deadline exceeded"。
+          #
+          # 这里只补"能跑容器 + 能 -p 端口映射"的最小集合，不把整套防火墙菜单翻进来：
+          #   NETFILTER/BRIDGE  =y  底座，开机早期就要在（写成 m 启动顺序会变复杂）
+          #   其余              =m  用到才加载
+          # 注意 NETFILTER_ADVANCED 必须 =y，否则 NETFILTER_XT_* 那一片选项
+          # 在 Kconfig 里根本不显示，写了也会被 olddefconfig 丢掉（和 hantro 那个坑同理）。
+          for sym in CONFIG_NETFILTER CONFIG_NETFILTER_ADVANCED CONFIG_BRIDGE; do
+            scripts/config --enable "$sym" || true
+          done
+          for sym in \
+            CONFIG_BRIDGE_NETFILTER \
+            CONFIG_NF_CONNTRACK CONFIG_NF_DEFRAG_IPV4 CONFIG_NF_NAT \
+            CONFIG_IP_NF_IPTABLES CONFIG_IP_NF_FILTER CONFIG_IP_NF_NAT \
+            CONFIG_IP_NF_MANGLE CONFIG_IP_NF_TARGET_MASQUERADE \
+            CONFIG_NF_TABLES CONFIG_NFT_COMPAT \
+            CONFIG_NETFILTER_XTABLES CONFIG_NETFILTER_XT_MARK \
+            CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_CONNTRACK \
+            CONFIG_NETFILTER_XT_MATCH_MULTIPORT CONFIG_NETFILTER_XT_MATCH_COMMENT \
+            CONFIG_NETFILTER_XT_TARGET_CHECKSUM CONFIG_NETFILTER_XT_TARGET_MASQUERADE ; do
+            scripts/config --module "$sym" || true
+          done
+          # nf_tables 的 IPv4/IPv6 是 bool（不是 tristate），必须用 --enable；
+          # 用 --module 写下去是非法值，olddefconfig 会把它判成 n，
+          # 那样 iptables-nft 连 -t filter 都建不了表（Ubuntu 22.04 的 iptables 默认就是 nft 后端）。
+          for sym in CONFIG_NF_TABLES_IPV4 CONFIG_NF_TABLES_IPV6 CONFIG_NF_TABLES_INET; do
+            scripts/config --enable "$sym" || true
+          done
+          # docker stop / pause 靠 freezer 子系统；4.3.17 没开，表现为停容器卡住
+          scripts/config --enable CONFIG_CGROUP_FREEZER || true
+
+          # ---- 4.3.18：裁掉本板不存在硬件的模块 ----
+          # 445 个 =m 里，169 个是音频 codec：板子上只有一颗 ES8316（=y 内建），
+          # 其余全是 Linux 支持的其他芯片，留着只是让 /lib/modules 变大、depmod 变慢。
+          # 做法：把 .config 里所有 SND_SOC_*=m 全关掉，白名单只留本板真用得上的。
+          # 放在 WiFi 开关之前：万一以后白名单要收窄，WiFi 段还能把驱动重新打开。
+          SND_KEEP=" CONFIG_SND_SOC_ES8316 CONFIG_SND_SOC_HDMI_CODEC "
+          SND_DROP=0
+          for sym in $(grep -oE '^CONFIG_SND_SOC_[A-Z0-9_]+=m$' .config | cut -d= -f1 | sort -u || true); do
+            case "$SND_KEEP" in *" $sym "*) continue ;; esac
+            scripts/config --disable "$sym" || true
+            SND_DROP=$((SND_DROP + 1))
+          done
+          echo "音频 codec 模块关闭 ${SND_DROP} 个（白名单只留 ES8316 / HDMI）"
+
+          # 调谐器（MEDIA_TUNER_*，10 个）本轮刻意不动，实测过了：
+          #   它们是被 MEDIA_SUBDRV_AUTOSELECT 用 select 强拉的，单独 --disable 无效；
+          #   而把这个总开关关掉，Kconfig 里那批 DVB 前端会按 "default m if !AUTOSELECT"
+          #   全部变成 =m —— 实测模块数从 10 个涨到 177 个，越裁越多。
+          #   这 10 个合计约 1MB，权衡后保留。
+
+          # 明确不用的硬件：交换机芯片、老式无线、蓝牙桥、红外、集群文件系统、
+          # 虚拟机设备（virtio 在物理盒子上永远用不到）、别的板子的 PMIC。
+          # 只删"板上没有、也不会插"的；存储栈（ATA/DM/MD/NFS/文件系统）一个不动。
+          # 4.3.18 踩过的坑（记一次教训）：
+          #   RTL8192CU / RTLWIFI / RTL8192C_COMMON 一开始也被列进了删除名单，
+          #   但它的 Kconfig 描述是 "RTL8192CU/RTL8188CU USB Wireless Network Adapter"
+          #   —— 正是本机唯一验证过的那颗 USB 网卡（RTL8188CUS）的老路径。
+          #   删了不会报错，只会在插上卡时"没有 wlan0"，最难查。已保留。
+          #   （rtl8xxxu 是新路径，同样支持 8188CU；两条都留着，谁先绑上就用谁。）
+          #   CONFIG_R8188EU 在 6.12 里已被上游移除（staging 里的旧驱动），
+          #   下面 WiFi 段那句 scripts/config 是历史遗留，写不进去也无副作用。
+          for sym in \
+            CONFIG_NET_DSA CONFIG_NET_DSA_TAG_BRCM CONFIG_NET_DSA_TAG_BRCM_COMMON \
+            CONFIG_NET_DSA_TAG_BRCM_PREPEND \
+            CONFIG_LIBERTAS CONFIG_LIBERTAS_USB CONFIG_LIBERTAS_THINFIRM CONFIG_LIBERTAS_THINFIRM_USB \
+            CONFIG_BT_MRVL CONFIG_BT_MRVL_SDIO \
+            CONFIG_IR_IMON CONFIG_IR_IMON_DECODER CONFIG_IR_IMON_RAW \
+            CONFIG_OCFS2_FS CONFIG_OCFS2_FS_O2CB \
+            CONFIG_VIRTIO_BALLOON CONFIG_VIRTIO_FS CONFIG_VIRTIO_INPUT CONFIG_VIRTIO_MMIO \
+            CONFIG_CRYPTO_DEV_VIRTIO \
+            CONFIG_MFD_DA9063 CONFIG_DA9063_WATCHDOG CONFIG_RTC_DRV_DA9063 \
+            CONFIG_MOST CONFIG_SERIAL_ST_ASC CONFIG_HW_RANDOM_OPTEE \
+            CONFIG_I2C_ARB_GPIO_CHALLENGE \
+            CONFIG_WCN36XX CONFIG_WL12XX CONFIG_WL18XX CONFIG_WLCORE \
+            CONFIG_MWIFIEX CONFIG_MWIFIEX_USB \
+            CONFIG_RSI_91X CONFIG_RSI_USB \
+            CONFIG_ZD1211RW CONFIG_AT76C50X_USB CONFIG_AR5523 CONFIG_CARL9170 \
+            CONFIG_P54_COMMON CONFIG_P54_USB CONFIG_RTL8187 \
+            CONFIG_RT2500USB CONFIG_RT73USB CONFIG_RT2800USB CONFIG_RT2800_LIB \
+            CONFIG_RT2X00 CONFIG_RT2X00_LIB CONFIG_RT2X00_LIB_USB \
+            CONFIG_B43 CONFIG_BCMA CONFIG_SSB \
+            CONFIG_ATH10K CONFIG_ATH10K_USB CONFIG_ATH6KL CONFIG_ATH6KL_USB \
+            CONFIG_MTD_NAND_NANDSIM CONFIG_MTD_ONENAND CONFIG_MTD_TESTS ; do
+            scripts/config --disable "$sym" || true
+          done
+
           # ---- 开关 GPU ----
           if [ "$GPU_ON" = "on" ]; then
             scripts/config --enable CONFIG_DRM_LIMA
@@ -691,6 +782,31 @@ jobs:
                      CONFIG_CPU_FREQ_GOV_ONDEMAND; do
             grep -qE "^${sym}=[ym]" .config || { echo "❌ ${sym} 缺失，CPU 策略切不了"; fail=1; }
           done
+
+          # ---- 4.3.18 新查：Docker 网络底座必须齐 ----
+          # 少任何一个，dockerd 都是 exit 1，CWNAS 只会显示"启动超时"，看不出真因。
+          for sym in CONFIG_NETFILTER CONFIG_NETFILTER_ADVANCED CONFIG_BRIDGE; do
+            grep -q "^${sym}=y" .config || { echo "❌ ${sym} 不是 y，dockerd 建网桥/写规则会失败"; fail=1; }
+          done
+          for sym in CONFIG_BRIDGE_NETFILTER CONFIG_NF_CONNTRACK CONFIG_NF_NAT \
+                     CONFIG_IP_NF_IPTABLES CONFIG_IP_NF_FILTER CONFIG_IP_NF_NAT \
+                     CONFIG_IP_NF_TARGET_MASQUERADE CONFIG_NF_TABLES CONFIG_NFT_COMPAT \
+                     CONFIG_NETFILTER_XTABLES CONFIG_NETFILTER_XT_MARK \
+                     CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_CONNTRACK \
+                     CONFIG_CGROUP_FREEZER; do
+            grep -qE "^${sym}=[ym]" .config || { echo "❌ ${sym} 缺失，Docker 端口映射/停容器会失败"; fail=1; }
+          done
+          # 音频：ES8316 必须在（板子唯一的 codec），模块化的 codec 必须已裁干净
+          grep -q '^CONFIG_SND_SOC_ES8316=y' .config \
+            || { echo "❌ CONFIG_SND_SOC_ES8316 不是 y，板子会没声音"; fail=1; }
+          grep -q '^CONFIG_SND_SIMPLE_CARD=y' .config \
+            || { echo "❌ CONFIG_SND_SIMPLE_CARD 不是 y，DTS 的 simple-audio-card 绑不上"; fail=1; }
+          SND_LEFT=$(grep -cE '^CONFIG_SND_SOC_[A-Z0-9_]+=m$' .config || true)
+          if [ "${SND_LEFT:-0}" -gt 3 ]; then
+            echo "❌ 还残留 ${SND_LEFT} 个音频 codec 模块（应 ≤3，只允许 ES8316/HDMI 之类）"
+            grep -E '^CONFIG_SND_SOC_[A-Z0-9_]+=m$' .config | head -10 | sed 's/^/     /' || true
+            fail=1
+          fi
           [ "$fail" = "0" ] || { echo "❌ 配置检查失败，不出包"; exit 1; }
           echo "✅ 配置检查通过"
 
