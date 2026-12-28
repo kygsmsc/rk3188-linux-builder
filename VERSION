@@ -111,6 +111,22 @@ kygs-RK3188_V 4.3.19
      networkd 档才写"由 dns-sync 覆盖"。原先两种栈都印 dns-sync 的话，
      现场 cat 一眼就被误导。
 
+6) 审计自身两处错（4.3.19 第一次 CI 跑出来的红，与本机干跑不一致的原因）
+   现象：CI 报
+        ❌ 缺 /etc/NetworkManager/system-connections/eth0-dhcp.nmconnection
+        ⚠️ dbus.socket 没 enable
+   ① keyfile 那条是**假故障**。audit_rootfs 是以普通用户跑的（只有挂载、写镜像才
+      sudo），而 system-connections 是 700 目录（NM 自己的口径，本版也照它 chmod 700）。
+      [ -f ] 穿不过 700 目录 → 判"不存在"。同一段里 /root 的检查早就写了 $SUDO find，
+      就是同一个道理。已把 keyfile 的存在性/内容/权限三条全改成 $SUDO；顺手把
+      /root 残留检查的 [ -e ] 也补上 $SUDO（原来那条在 700 目录上永远是假，等于没查）。
+      本机干跑发现不了，是因为干跑时文件属于跑脚本的那个用户。
+   ② dbus.socket 那条是真问题：基础镜像是 LXC/OCI 风格 tarball，dbus.socket 不一定被
+      enable。NM 是 Type=dbus，起来第一件事就是连系统总线，没有 socket 激活就
+      failed —— 一台没键盘的盒子等于彻底没网。构建端已显式 enable dbus.socket /
+      dbus.service 并手补两处软链兜底，审计也从 ⚠️ 升级为硬失败（/etc 与 /usr/lib
+      两处任一存在即算通过）。
+
 ------------------------------------------------------------------
 三、已知问题与前提
 ------------------------------------------------------------------
@@ -186,6 +202,11 @@ kygs-RK3188_V 4.3.19
        · 五、收尾加固四项（详见"二、5)"）
          NM 档无条件装 wpasupplicant（否则 NM 认不出无线）；审计查 dbus；
          system-connections 目录 700；resolv.conf 的注释/日志按栈分开写。
+
+       · 六、审计自身两处错（详见"二、6)"，4.3.19 首跑 CI 暴露）
+         一是审计以普通用户运行、读不到 700 目录里的 keyfile，报"缺 keyfile"假故障
+         （已全部改走 $SUDO）；二是 dbus.socket 在基础镜像里没被 enable，NM 会连不上
+         系统总线（构建端已显式 enable，审计改为硬失败）。
 
 4.3.18 Docker 网络补底座 + 只留中英文 + 砍 208 个多余模块。
 

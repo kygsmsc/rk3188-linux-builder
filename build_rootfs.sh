@@ -404,7 +404,9 @@ audit_rootfs() {
   local suspect=(qemu-arm-static build_rootfs.sh)
   for s in "${suspect[@]}"; do
     [ -e "$MNT/$s" ] && { echo "❌ 残留脚本/仿真器：/$s"; FAIL=1; }
-    [ -e "$MNT/root/$s" ] && { echo "❌ 残留脚本/仿真器：/root/$s"; FAIL=1; }
+    # /root 是 700，审计是普通用户跑的 —— 不加 $SUDO 这里永远为假，
+    # 等于"残留检查睁眼瞎"（不报错，但也没在查）。
+    $SUDO test -e "$MNT/root/$s" && { echo "❌ 残留脚本/仿真器：/root/$s"; FAIL=1; }
   done
   [ -e "$MNT/usr/bin/qemu-arm-static" ] && { echo "❌ 仿真器留在 /usr/bin"; FAIL=1; }
   # /root 只允许骨架文件
@@ -584,12 +586,17 @@ audit_rootfs() {
 
     # keyfile 权限必须是 600：NM 拒绝加载 group/other 可读的连接，日志里只有一句
     # "insufficient file permissions"，现场表现是"有线明明配了却不生效"。
+    # 注意这里必须走 $SUDO：system-connections 是 700 目录（NM 自己的口径），
+    # 而审计是以普通用户身份跑的（只有挂载/写镜像才 sudo）。直接 [ -f ] 会因为
+    # 目录不可穿越而判"文件不存在"，报出"缺 eth0-dhcp.nmconnection"这种假故障 ——
+    # 4.3.19 第一次 CI 就是这么红的：文件明明在，只是审计看不见。
+    # 同类的 /root 检查早就是这么写的（$SUDO find）。
     KF="$MNT/etc/NetworkManager/system-connections/eth0-dhcp.nmconnection"
-    if [ -f "$KF" ]; then
-      grep -q '^interface-name=eth0' "$KF" || { echo "❌ eth0 keyfile 没绑 eth0"; FAIL=1; }
-      grep -q '^method=auto'       "$KF" || { echo "❌ eth0 keyfile 不是 DHCP（method=auto）"; FAIL=1; }
-      grep -q '^autoconnect=true'  "$KF" || { echo "❌ eth0 keyfile 没开 autoconnect（开机不会自己连）"; FAIL=1; }
-      KF_MODE=$(stat -c '%a' "$KF" 2>/dev/null || echo '?')
+    if $SUDO test -f "$KF"; then
+      $SUDO grep -q '^interface-name=eth0' "$KF" || { echo "❌ eth0 keyfile 没绑 eth0"; FAIL=1; }
+      $SUDO grep -q '^method=auto'          "$KF" || { echo "❌ eth0 keyfile 不是 DHCP（method=auto）"; FAIL=1; }
+      $SUDO grep -q '^autoconnect=true'     "$KF" || { echo "❌ eth0 keyfile 没开 autoconnect（开机不会自己连）"; FAIL=1; }
+      KF_MODE=$($SUDO stat -c '%a' "$KF" 2>/dev/null || echo '?')
       [ "$KF_MODE" = "600" ] || { echo "❌ eth0 keyfile 权限是 $KF_MODE，必须 600（NM 会跳过它）"; FAIL=1; }
     else
       echo "❌ 缺 /etc/NetworkManager/system-connections/eth0-dhcp.nmconnection"; FAIL=1
@@ -617,12 +624,17 @@ audit_rootfs() {
     # 系统总线靠 dbus（PKGS_CORE 里已有）→ 缺了 dbus，NM 直接 failed，整机没网且没键盘救。
     [ -x "$MNT/usr/bin/dbus-daemon" ] \
       || { echo "❌ 缺 dbus-daemon：NetworkManager 是 Type=dbus，缺总线它起不来"; FAIL=1; }
-    [ -L "$MNT/etc/systemd/system/sockets.target.wants/dbus.socket" ] \
-      || { echo "⚠️ dbus.socket 没 enable（多数镜像靠 socket 激活，NM 可能起得慢或失败）"; }
+    # dbus.socket 允许在两个位置：/etc/systemd/system/...（deb-systemd-helper enable 写的）
+    # 或 /usr/lib/systemd/system/...（发行版 vendor preset 放的）。构建端这两处都会兜底，
+    # 所以这里升级成硬失败 —— 少了它 NM 连不上总线，整机没网且只能串口救。
+    if [ ! -L "$MNT/etc/systemd/system/sockets.target.wants/dbus.socket" ] && \
+       [ ! -L "$MNT/usr/lib/systemd/system/sockets.target.wants/dbus.socket" ]; then
+      echo "❌ dbus.socket 没 enable（NM 是 Type=dbus，连不上系统总线就整个起不来）"; FAIL=1
+    fi
 
     SC="$MNT/etc/NetworkManager/system-connections"
     if [ -d "$SC" ]; then
-      SC_MODE=$(stat -c '%a' "$SC" 2>/dev/null || echo '?')
+      SC_MODE=$($SUDO stat -c '%a' "$SC" 2>/dev/null || echo '?')
       [ "$SC_MODE" = "700" ] \
         || echo "  ⚠️ system-connections 目录权限是 $SC_MODE（NM 口径是 700，不致命）"
     fi
@@ -1693,9 +1705,24 @@ ln -sfn /lib/systemd/system/NetworkManager.service \
 ln -sfn /lib/systemd/system/NetworkManager-dispatcher.service \
         "$R/etc/systemd/system/multi-user.target.wants/NetworkManager-dispatcher.service"
 
+# dbus：NM 的 service 是 Type=dbus（BusName=org.freedesktop.NetworkManager），
+# 起来第一件事就是连系统总线。基础镜像是 LXC/OCI 风格 tarball，dbus.socket 常常
+# 没被 enable（CI 的审计就是这么报出来的），那就没人拉起总线 —— NM 直接 failed，
+# 一台没键盘的盒子等于彻底没网。所以这里显式 enable，并手补两处软链兜底。
+run systemctl enable dbus.socket >/dev/null 2>&1 || true
+run systemctl enable dbus.service >/dev/null 2>&1 || true
+mkdir -p "$R/etc/systemd/system/sockets.target.wants" "$R/etc/systemd/system/multi-user.target.wants"
+ln -sfn /lib/systemd/system/dbus.socket \
+        "$R/etc/systemd/system/sockets.target.wants/dbus.socket"
+if [ -e "$R/lib/systemd/system/dbus.service" ]; then
+  ln -sfn /lib/systemd/system/dbus.service \
+          "$R/etc/systemd/system/multi-user.target.wants/dbus.service"
+fi
+
 echo "  → NetworkManager 已 enable，NetworkManager-wait-online / networkd 三件套已 mask"
 echo "  → eth0 用 keyfile（DHCP + autoconnect，priority 100）；无线交给 NM"
 echo "  → DNS 由 NM 写 resolv.conf，DHCP 不给 DNS 时由 dispatcher 兜底"
+echo "  → dbus.socket / dbus.service 已 enable（NM 是 Type=dbus，没总线起不来）"
 
 else
 # ---------------------------------------------------------------- systemd-networkd（4.3.18 原样）
