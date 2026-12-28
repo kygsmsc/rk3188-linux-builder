@@ -1,4 +1,4 @@
-kygs-RK3188_V 4.3.18
+kygs-RK3188_V 4.3.19
 
 给 **aDesk-STD-200H-s**（RK3188 瘦终端，板号 WI3310A_V20）移植的**主线 Linux** 系统。
 在 GitHub Actions 上在线编译，产出可直接刷进机器的 `boot.img` / `rootfs.img`。
@@ -11,16 +11,19 @@ kygs-RK3188_V 4.3.18
 怎么把它从零做出来、每个参数为什么是这个值、踩过哪些坑 —— 全在
 **[移植技术手册.md](移植技术手册.md)**。本页只讲"怎么用"。
 
-**4.3.18 这版改了四件事**（细节见 `VERSION`）：
-- 内核补上 `NETFILTER` / `BRIDGE` / `nf_tables` 与 `CGROUP_FREEZER` —— 之前整块没编，
-  Docker 一启动就 exit 1（界面只显示"启动超时"）；本版只补内核底座，不预装 docker；
-- 语言只留中英、**默认中文**、时区上海，并且第一次真正跑了 `locale-gen`
-  （之前系统只有 C/POSIX，中文文件名是问号）；
-- 砍掉 208 个板上不存在硬件的驱动模块（音频 codec 166 个、老式无线、交换机、红外等），
-  `/lib/modules` 从 445 个模块降到 237 个；
-- 源索引随镜像走（`KEEP_APT_LISTS` 默认 1），**刷完机可直接 `apt install`**，
-  不用先联网 `apt update`；`iptables` 也一并装好。代价约 +25~40MB，
-  想要 4.3.17 的瘦身口径就设 `KEEP_APT_LISTS=0`。
+**4.3.19 这版改了一件事 + 修了四处错 + 收尾加固四处**（细节见 `VERSION`）：
+
+- **新增选项「网卡管理方式」**（页面第 19 项）：
+  - `networkd`（默认）= 与 4.3.18 完全一样，一个进程管有线和无线，最省内存；
+  - `networkmanager` = 按 Armbian 带界面镜像的做法，NM 同时管有线和无线。
+    选它之后 **CWNAS 的 WiFi 设置页才真的能改**（默认那档它只显示、改不了）。
+- 修掉四处既有缺陷：`warn()` 未定义、内层用了不存在的 `$SUDO`、
+  外层 `$WITH_WIFI` 没默认值、审计把 dns-sync 当成所有方案必需品。
+- 收尾加固四处：NM 档无条件装 `wpasupplicant`（否则 NM 认不出无线）、
+  审计加查 `dbus`（NM 是 `Type=dbus`，没总线直接起不来）、
+  `system-connections` 目录收到 700、`resolv.conf` 的注释与日志按栈分开写。
+- 内核、设备树、分区、cmdline、开机流程**一个字节没动**；4.3.18 的四件事
+  （Docker 内核网络 / 只留中英文 / 裁 208 个模块 / 源索引随镜像）全部保留。
 
 ---
 
@@ -40,6 +43,7 @@ kygs-RK3188_V 4.3.18
    | root 密码 | root123 | 4~32 位，不能含冒号/空格 |
    | 网口 MAC | 02:ad:3e:31:88:01 | 写进设备树；不是本地管理地址会给警告 |
    | USB 无线网卡 | 不勾 | 勾上才编无线驱动、装固件与 wpa_supplicant；见手册 8.7 |
+   | 网卡管理方式 | networkd | `networkd`=4.3.18 原样，省内存；`networkmanager`=NM 管有线和无线，CWNAS 的 WiFi 页可改；见手册 8.9 |
    | 系统盘大小 | 1G | 装太满构建会报错并提示调大 |
    | Ubuntu 软件源 | 华为云 ports | armhf 必须用 ports 类源 |
    | Ubuntu 备用源 | ports.ubuntu.com | 主源连不上自动换 |
@@ -56,7 +60,7 @@ kygs-RK3188_V 4.3.18
 > 4.3.7 起，输入没传进来（空值）或认不出就**直接构建失败**并在日志里点明这一点；
 > 构建日志里还有一行醒目横幅 `===== CPU 调频：开 / 关 =====`，刷机前先核这一行。
 
-4. 跑完在 **Releases** 页拿包：`kygs-RK3188_V4.3.18-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip`。
+4. 跑完在 **Releases** 页拿包：`kygs-RK3188_V4.3.19-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip`。
    最后那段是**调频状态**：`cpufreq` = 勾了自动调频、频率会变；`fixed891` = 没勾、固定 891MHz。***扔包前先看这一段***。
    包里是 `boot.img`、`boot-720p.img`、`rootfs.img`、`dtb-*.dtb`、
    `parameter.txt`、`构建说明.txt`、`README.md`、`移植技术手册.md`。
@@ -90,6 +94,43 @@ kygs-RK3188_V 4.3.18
 > 出现"刷写成功、开机卡在 unknown-block(0,0)"，因为 root= 指向的地方没有文件系统。
 > 早期文档误写成 0x18000，已在这一版改正。
 
+### 2.1 刷完机怎么用 WiFi（两块内容，先看自己是哪一档）
+
+板上没有 WiFi 芯片，要用无线得插 USB 网卡，并且**构建时勾了「USB 无线网卡」**
+（不勾就没编驱动，插卡也不会出 `wlan0`）。插好卡开机后先确认：
+
+```sh
+ls /sys/class/net                 # 应出现 wlan0
+rfkill list                       # Soft blocked: yes 就 rfkill unblock wifi
+```
+
+然后按构建时选的「网卡管理方式」走：
+
+| | networkd（默认） | networkmanager |
+|---|---|---|
+| 连网 | `wifi-connect.sh "SSID" "密码"` | `wifi-connect.sh "SSID" "密码"`（内部走 nmcli） |
+| 看是否连上 | `iw dev wlan0 link` | `nmcli device wifi list` / `nmcli -f GENERAL.STATE device show wlan0` |
+| 看拿到地址 | `ip -br addr show wlan0` | 同上（或 `nmcli -f IP4.ADDRESS device show wlan0`） |
+| 配置存在哪 | `/etc/wpa_supplicant/wpa_supplicant-wlan0.conf` | `/etc/NetworkManager/system-connections/` |
+| 改 SSID/密码 | 再跑一次 `wifi-connect.sh` | 再跑一次，或 `nmtui`，或 **CWNAS 的 WiFi 页面** |
+| CWNAS 的 WiFi 页 | ❌ 只能看，改会报 500 | ✅ 能改 |
+
+补一句：选了 `networkmanager` 时，构建会**无条件装上 `wpasupplicant`**（哪怕没勾
+「USB 无线网卡」）—— NM 靠它才有扫描/连网能力，缺了 NM 只会说"Wi-Fi is disabled"。
+但**要真的出现 `wlan0`，仍然必须勾「USB 无线网卡」**，那是编内核驱动，两件事。
+
+**为什么默认那档改不了**：CWNAS 改设置时走 D-Bus 找 NetworkManager
+（`org.freedesktop.NetworkManager`），系统里没有 NM 就直接 500；读状态走 `/sys`，
+所以"能看见无线"和"改不了设置"同时成立。想让它能用，就得选 `networkmanager` 重构建。
+
+两档共用的排障顺序（90% 的"没有 wlan0"都在第一条）：
+
+```sh
+dmesg | grep -i firmware         # Direct firmware load failed = 固件没落地
+lsusb                            # 卡认到了没（RTL8188/8192/8821、MT7601、AR9271…）
+ls /lib/firmware/rtw88 /lib/firmware/rtlwifi   # 固件目录在不在
+```
+
 ---
 
 ## 3. 验收
@@ -105,7 +146,7 @@ ssh root@<板子IP> 'sh /root/syscheck.sh --save'
 `[PASS]` / `[FAIL]` / `[WARN]` / `[info]`，有 FAIL 时退出码 1。
 结果会存到 `/root/syscheck-<时间>.txt`。
 
-判读方法见手册第 10 章。**全新的 4.2.1 系统应当 0 FAIL。**
+判读方法见手册第 10 章。**全新的 4.3.19 系统应当 0 FAIL。**
 
 ---
 
@@ -161,6 +202,13 @@ CPU 从 891MHz 升到 1.608GHz（约 +80%）。`performance` 只在开机时切�
 `dmesg | grep rk3188-usb`。NTFS 卷带 dirty 标志（Windows 没安全弹出）时
 默认只读，回 Windows 安全弹出或跑 `chkdsk`；确认要冒险写入才
 `touch /etc/rk3188-usb-force-rw` 后重插。
+
+**Q：CWNAS 里能看见 WiFi，但点不动 / 报"启用 Wi-Fi 失败"？**
+说明这版是 `networkd` 档，系统里没有 NetworkManager。CWNAS 改设置只会走
+D-Bus 找 NM，找不到就 500（日志里是
+`failed to list NM devices: The name org.freedesktop.NetworkManager was not provided
+by any .service files`）。两种处理：临时用 `wifi-connect.sh "SSID" "密码"` 连；
+或者重构建时把「网卡管理方式」选成 `networkmanager`，那个页面就能改了。见 2.1 与手册 8.9。
 
 **Q：网口灯亮但没 IP？**
 等 20 秒。原厂要 19.7 秒才 link up，本系统实测 13.3 秒。60 秒后仍无载波，

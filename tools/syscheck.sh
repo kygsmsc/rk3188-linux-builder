@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================================
-# syscheck.sh  --  kygs-RK3188_V 4.3.18 系统验收脚本
+# syscheck.sh  --  kygs-RK3188_V 4.3.19 系统验收脚本
 #
 # 用途：刷完系统后，在盒子上跑一遍，逐项确认"硬件都在、驱动都绑上了、
 #       用户态都起来了"。只读检查 + 一个 /root 下的临时写测试，不改任何配置。
@@ -426,17 +426,61 @@ else
     warn "DNS resolution failed (external network or DNS server issue)"
 fi
 
-for u in rk3188-dns-sync.timer eth0-recover.timer; do
-    systemctl is-active --quiet "$u" 2>/dev/null && ok "$u active" || warn "$u not active"
-done
-
-# 4.3.16：这次开机有没有被"等网络就绪"拖住。
-# 4.3.14 的现场是 wait-online 死等 wlan0 的 DHCP 到 120 秒上限，开机 2 分 12 秒。
-# 判定依据：该单元处于 failed 就说明有链路始终没就绪。
-if systemctl is-failed --quiet systemd-networkd-wait-online.service 2>/dev/null; then
-    warn "systemd-networkd-wait-online FAILED this boot - a link never came online; boot was likely delayed by the 120s timeout. Check RequiredForOnline=no in /etc/systemd/network/25-wlan.network"
+# ---- which network stack is this image? (4.3.19) ----
+# networkd (默认) 与 networkmanager 是两套互斥的方案：镜像里只会有一套在跑。
+# 判据取"谁在管 eth0"，不取 release 文件，这样热切换过的机器也能判对。
+if systemctl is-active --quiet NetworkManager.service 2>/dev/null; then
+    NETSTACK=networkmanager
 else
-    ok "systemd-networkd-wait-online not failed"
+    NETSTACK=networkd
+fi
+inf "network stack: $NETSTACK"
+
+if [ "$NETSTACK" = "networkmanager" ]; then
+    ok "NetworkManager active"
+    if has nmcli; then
+        NMSTATE=$(nmcli -t -f RUNNING general 2>/dev/null)
+        [ "$NMSTATE" = "running" ] && ok "nmcli: running" || warn "nmcli: ${NMSTATE:-no answer}"
+        # eth0 必须被 NM 接管。unmanaged 是 NM 模式最常见的一种"配了不生效"：
+        # 多半是 Ubuntu 自带的 10-globally-managed-devices.conf 没删干净。
+        ETHST=$(nmcli -t -f DEVICE,STATE device status 2>/dev/null | awk -F: '$1=="eth0"{print $2}')
+        case "$ETHST" in
+            connected) ok "eth0 connected under NetworkManager" ;;
+            "")        warn "nmcli has no eth0 entry" ;;
+            *)         bad "eth0 state under NetworkManager: $ETHST (want connected)" ;;
+        esac
+        # keyfile 权限不对时 NM 会静默跳过这个连接
+        KF=/etc/NetworkManager/system-connections/eth0-dhcp.nmconnection
+        if [ -f "$KF" ]; then
+            KM=$(stat -c '%a' "$KF" 2>/dev/null)
+            [ "$KM" = "600" ] && ok "eth0 keyfile mode 600" || bad "eth0 keyfile mode $KM (NM skips it if not 600)"
+        else
+            warn "no eth0-dhcp.nmconnection (wired profile missing)"
+        fi
+    else
+        bad "NetworkManager is active but nmcli is missing"
+    fi
+    # 反方向：dns-sync 在 NM 模式下必须不在跑，否则每 30 秒覆盖一次 NM 写的 DNS
+    if systemctl is-active --quiet rk3188-dns-sync.timer 2>/dev/null; then
+        bad "rk3188-dns-sync.timer is active under NetworkManager - it overwrites NM's resolv.conf every 30s"
+    else
+        ok "rk3188-dns-sync.timer not active (correct for NetworkManager)"
+    fi
+    # wait-online 必须被 mask：它的 [Install] 会被 NM 的 Also= 一起拉起来
+    WL=$(systemctl is-enabled NetworkManager-wait-online.service 2>/dev/null)
+    [ "$WL" = "masked" ] && ok "NetworkManager-wait-online masked"         || warn "NetworkManager-wait-online is '$WL' (mask it, or boot can stall when no wifi card is plugged)"
+else
+    for u in rk3188-dns-sync.timer eth0-recover.timer; do
+        systemctl is-active --quiet "$u" 2>/dev/null && ok "$u active" || warn "$u not active"
+    done
+    # 4.3.16：这次开机有没有被"等网络就绪"拖住。
+    # 4.3.14 的现场是 wait-online 死等 wlan0 的 DHCP 到 120 秒上限，开机 2 分 12 秒。
+    # 判定依据：该单元处于 failed 就说明有链路始终没就绪。
+    if systemctl is-failed --quiet systemd-networkd-wait-online.service 2>/dev/null; then
+        warn "systemd-networkd-wait-online FAILED this boot - a link never came online; boot was likely delayed by the 120s timeout. Check RequiredForOnline=no in /etc/systemd/network/25-wlan.network"
+    else
+        ok "systemd-networkd-wait-online not failed"
+    fi
 fi
 
 # ---------------------------------------------------------------- 8. USB
@@ -514,7 +558,11 @@ if command -v wpa_supplicant >/dev/null 2>&1; then
         else
             warn "缺 /etc/udev/rules.d/99-wlan0.rules —— 插不同网卡会得到不同名字"
         fi
-        inf "connect with: wifi-connect.sh <SSID> <password>"
+        if [ "$NETSTACK" = "networkmanager" ]; then
+            inf "connect with: wifi-connect.sh <SSID> <password>  (nmcli inside; also editable in CWNAS WiFi page)"
+        else
+            inf "connect with: wifi-connect.sh <SSID> <password>  (wpa_supplicant; CWNAS WiFi page stays read-only)"
+        fi
     else
         inf "wpa_supplicant present but no wlan interface (dongle not plugged?)"
     fi
@@ -709,7 +757,13 @@ inf "pstore content: $(ls /sys/fs/pstore 2>/dev/null | tr '\n' ' ')"
 
 # ---------------------------------------------------------------- 15. 服务
 sec "15. systemd services"
-UNITS="systemd-networkd.service ssh.service rk3188-modorder.service rk3188-growfs.service rk3188-usb-scan.service rk3188-dns-sync.timer eth0-recover.timer irq-affinity.service rk3188-audio-restore.service systemd-timesyncd.service"
+# 网络相关单元按栈切换：NM 模式下 systemd-networkd / dns-sync 本来就该是 inactive，
+# 把它们写进这张表只会每次都报 WARN，把真正的异常淹掉。
+if [ "$NETSTACK" = "networkmanager" ]; then
+    UNITS="NetworkManager.service ssh.service rk3188-modorder.service rk3188-growfs.service rk3188-usb-scan.service eth0-recover.timer irq-affinity.service rk3188-audio-restore.service systemd-timesyncd.service"
+else
+    UNITS="systemd-networkd.service ssh.service rk3188-modorder.service rk3188-growfs.service rk3188-usb-scan.service rk3188-dns-sync.timer eth0-recover.timer irq-affinity.service rk3188-audio-restore.service systemd-timesyncd.service"
+fi
 [ -d /sys/devices/system/cpu/cpu0/cpufreq ] && UNITS="$UNITS cpu-governor.service"
 for u in $UNITS; do
     if systemctl is-enabled --quiet "$u" 2>/dev/null; then EN="enabled"; else EN="disabled"; fi

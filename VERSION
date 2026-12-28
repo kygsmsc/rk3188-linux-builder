@@ -1,9 +1,9 @@
-kygs-RK3188_V 4.3.18
+kygs-RK3188_V 4.3.19
 ====================
 
 系统名称 : kygs-RK3188
-版本号   : 4.3.18（正式版）
-发布日期 : 2026-12-22
+版本号   : 4.3.19（正式版）
+发布日期 : 2026-12-28
 适用硬件 : aDesk-STD-200H-s（板号 WI3310A_V20，PCB 丝印 A6E051138A）
            RK3188 四核 Cortex-A9 / 1GB DDR3 / 4GB eMMC
 系统基础 : Ubuntu 22.04.5 或 Debian 12 armhf（二选一，同一套内核与设备树）
@@ -26,78 +26,90 @@ kygs-RK3188_V 4.3.18
     2) .github/workflows/build.yml 的 SYSTEM_VERSION / SYSTEM_SLUG
     3) 系统内 /etc/rk3188-release 的 VERSION_FULL
 
-  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.3.18（少一个空格，
-  其余完全相同）。固件包名即 kygs-RK3188_V4.3.18-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip。
+  文件名里不能带空格，故另有 SYSTEM_SLUG = kygs-RK3188_V4.3.19（少一个空格，
+  其余完全相同）。固件包名即 kygs-RK3188_V4.3.19-<系统>-<档位>-<策略>-<cpufreq|fixed891>.zip。
 
 ------------------------------------------------------------------
-二、4.3.18 包含什么
+二、4.3.19 包含什么
 ------------------------------------------------------------------
-本版三件事：把 Docker 缺的内核网络补上、只留中英文、砍掉板上不存在的驱动。
-不动分区、不动启动参数、不动开机流程。
+一句话：把"谁来管有线无线"做成构建选项，默认那一档与 4.3.18 一模一样；
+选另一档就按 Armbian 带界面镜像的做法，交给 NetworkManager。
+内核、设备树、分区、cmdline、开机流程一个字节没动；4.3.18 的四件事
+（Docker 内核网络 / 只留中英文 / 裁 208 个模块 / 源索引随镜像）全部保留。
 
-1) Docker：补内核网络底座（本版重点）
-   现象：CWNAS 的 Docker 页面报 "启动超时 / context deadline exceeded"，
-        systemctl status docker 是 exit-code 1，journal 里什么都没有（已轮转）。
-   根因（查 .config 取证，不是猜）：
-        CONFIG_NETFILTER、CONFIG_BRIDGE、CONFIG_NF_TABLES、CONFIG_IP_NF_* 全部未设置
-        —— 4.3.17 及以前内核压根没编防火墙与网桥。
-        dockerd 启动第一步建 docker0 网桥（要 BRIDGE）、第二步写 NAT 规则
-        （要 NETFILTER + IP_NF_*），两样都缺就 exit 1，界面只能显示"超时"。
-   改法：补齐最小集合 ——
-        =y：NETFILTER / NETFILTER_ADVANCED / BRIDGE / NF_TABLES_IPV4·IPV6·INET
-            / CGROUP_FREEZER（停容器要用，此前也没开）
-        =m：NF_CONNTRACK / NF_NAT / IP_NF_FILTER / IP_NF_NAT / IP_NF_MANGLE
-            / IP_NF_TARGET_MASQUERADE / NF_TABLES / NFT_COMPAT / XT_* 等
-   注：NETFILTER_ADVANCED 必须 =y，否则 XT_* 那一片选项在 Kconfig 里
-       根本不显示，写了也会被 olddefconfig 丢掉（和 hantro 是同一类坑）。
-   本版只保证"内核不再拦着 Docker"，不预装 docker —— 用户 apt install docker.io 即可。
+1) 新增选项 network_stack（页面上的第 19 项）
+     networkd（默认）= 4.3.18 原样，一个进程管两张卡：
+        /etc/systemd/network/20-wired.network   eth0 DHCP，RequiredForOnline=no
+        /etc/systemd/network/25-wlan.network    wl*  DHCP，RequiredForOnline=no
+        wpa_supplicant@wlan0 + wifi-connect.sh（写 wpa_supplicant 配置）
+        dns-sync.sh + rk3188-dns-sync.timer（读 /run/systemd/netif/links 的 DNS=）
+     networkmanager = 按 Armbian 的 CLI/桌面镜像：
+        装 network-manager（--no-install-recommends）
+        /etc/NetworkManager/NetworkManager.conf 自己写权威配置：
+            plugins=keyfile / dns=default / rc-manager=file
+            [connectivity] enabled=false / [connection] wifi.powersave=2
+        /etc/NetworkManager/system-connections/eth0-dhcp.nmconnection
+            （权限 600，DHCP + autoconnect，priority 100）
+        /etc/NetworkManager/dispatcher.d/90-rk3188-dns-fallback
+            （DHCP 没下发 DNS 时补公共 DNS）
+        enable NetworkManager；mask NetworkManager-wait-online；mask networkd 三件套
+        wifi-connect.sh 换成 nmcli 版（连上的配置与 CWNAS 页面读的是同一份）
+    为什么要给这个选项 —— 真机日志给的证据：
+        CWNAS 的 WiFi 页面点一下就 HTTP 500，
+        error="failed to list NM devices: The name org.freedesktop.NetworkManager
+        was not provided by any .service files"
+        同一份日志里 network.wifi.status 19 次全成功：读状态走 /sys 不依赖 NM，
+        改设置必须走 NM。上层已经绑死在 NM 上，只有让它管这两张卡才谈得上"能改"。
 
-2) 语言与时区：只保留中文与英文，默认中文、时区上海
-   现象：4.3.17 及以前 locales 包装了、locale-gen 一次没跑 —— 系统只有 C/POSIX，
-        ls 看中文文件名是问号，图形/Tk 程序报 locale not supported。
-   改法：/etc/locale.gen 只写 en_US.UTF-8、zh_CN.UTF-8 两行；
-        /etc/default/locale 与 /etc/environment 写 LANG=zh_CN.UTF-8（默认中文，
-        需要英文时 export LANG=en_US.UTF-8 即可，两个 locale 都装好）；
-        /etc/timezone 写 Asia/Shanghai 且 /etc/localtime 指向同一文件；
-        /usr/share/locale 只留 en*/zh_CN/zh_Hans，其余语言目录全删；
-        /usr/share/i18n 只留 en_US/zh_CN 两套源与骨架表，charmaps 全删。
-   locale 数据由谁编：不靠 chroot 里的 locale-gen，交回构建机做 ——
-        locale 产物（LC_CTYPE 等）是纯数据，与 CPU 架构无关、只与 glibc 版本有关；
-        构建机与镜像同为 jammy/glibc 2.35 时，用 localedef --prefix=<镜像根>
-        --no-archive 直接写进镜像目录，两次约 3 秒，绕开 qemu。
-        原因：armhf 的 localedef 在 qemu 下会静默失败，而 locale-gen 内部是
-        `localedef ... || :`（吞错误），失败了也打印 done、返回 0 —— 只看退出码
-        会误判成功，必须查 /usr/lib/locale/<名>.utf8/LC_CTYPE 是否真的存在。
-        还有一个必须避开的坑：localedef 不带 --no-archive 时会把结果写进单个
-        locale-archive 文件而不是目录，审计按目录查就会判"没生成"。
+2) 四处既有缺陷修复（不是新功能，是原代码里的错）
+   ① fetch_wifi_firmware 调用了 warn()，而这个函数从来没定义过。
+      命中那段就是 "warn: command not found"，在 set -e 下等于构建直接失败，
+      可它本意只是"少个固件，继续走"。已补 warn() 定义。
+   ② 内层的固件失败分支用了 $SUDO，而内层根本没有这个变量。
+      set -u 下是 unbound variable 直接退出，退出点正好在"写标记"那一行 ——
+      于是 build.yml 里"缺固件就判失败"的那道闸看不到标记，出包了也不知道。
+      改成直接 touch（chroot 里本来就是 root）。
+   ③ 外层 main() 判断 $WITH_WIFI 时没给默认值。CI 每次都显式传，把问题掩盖了；
+      本地不带这个变量跑就会 "WITH_WIFI: unbound variable"。已补默认 no。
+   ④ 审计原先把 dns-sync 三件套写成"所有方案都必须有"。NM 版不装它们，
+      不改就永远审计失败。已拆成按 NET_STACK 分别查，并加了反向检查：
+      NM 模式下若还留着 dns-sync.timer，它每 30 秒会把 NM 写好的 resolv.conf
+      换成公共 DNS —— 症状是"刚开机能上网，半分钟后内网域名全解析不了"。
 
-3) 裁掉板上不存在的驱动模块
-   依据：445 个模块里 166 个是音频 codec，而本板只有一颗 ES8316（=y 内建）。
-   改法：把 .config 里所有 SND_SOC_*=m 全关（白名单只留 ES8316 / HDMI_CODEC），
-        另删 交换机芯片(DSA)、老式无线(libertas/rt2x00/b43/ath6kl/ath10k…)、
-        蓝牙桥(bt_mrvl)、红外(ir_imon)、集群文件系统(ocfs2)、
-        virtio 系列、别的板子的 PMIC(DA9063) 等。
-   刻意保留 RTL8192CU / RTLWIFI 一族：它的 Kconfig 描述是
-        "RTL8192CU/RTL8188CU USB Wireless Network Adapter" —— 正是本机
-        那颗 RTL8188CUS 的老驱动路径。裁它不报错，只会在插卡时"没有 wlan0"。
-   结果（在真实 6.12.117 源码树上跑 make olddefconfig 实测，非估算）：
-        =m 从 445 降到 237，音频 codec 残留 0 个；
-        ES8316 / SND_SIMPLE_CARD / DRM_LIMA 仍是 y，hantro 仍是 m，无线开关不受影响。
-   刻意保留：MEDIA_TUNER_*（约 1MB）。它们是 MEDIA_SUBDRV_AUTOSELECT
-        用 select 强拉的，单独关无效；把那个总开关关掉，DVB 前端会按
-        "default m if !AUTOSELECT" 全部变 m —— 实测从十个涨到 177 个。
+3) 为什么 NM 版必须删掉发行版自带的三个 drop-in（依据来自 jammy 的 deb 包本体）
+   ① /usr/lib/NetworkManager/conf.d/10-globally-managed-devices.conf
+        [keyfile] unmanaged-devices=*,except:type:wifi,except:type:gsm,except:type:cdma
+      这就是 Ubuntu 上"eth0 交给 netplan、NM 只管无线"的实现方式。
+      不删它，我们写的 eth0 keyfile 永远是 unmanaged，插网线也没反应。
+   ② /usr/lib/NetworkManager/conf.d/10-dns-resolved.conf
+        [main] dns=systemd-resolved
+      本项目刻意不装 systemd-resolved，照它配等于 DNS 没人落地。
+   ③ /etc/NetworkManager/conf.d/default-wifi-powersave-on.conf
+        [connection] wifi.powersave = 3
+      USB 小卡开省电的典型症状是"连着几十秒掉一次"，日志只有一行 disconnected。
+   为什么不"再写一个 conf.d 文件去覆盖"：conf.d 按文件名排序读取，
+   "default-…" 排在 "99-…" 之后，会把我们的设置盖回去。直接删掉最省事。
 
-4) 源索引随镜像走（刷完机可直接 apt install）
-   4.3.17 每次构建都删 /var/lib/apt/lists，板上装任何东西都得先联网 apt update，
-   离线环境里只会看到 "Unable to locate package"，分不清是包名错还是没索引。
-   本版默认 KEEP_APT_LISTS=1：构建第 2 段 apt-get update 生成的索引原样打进镜像，
-   刷完机直接 apt install。代价约 25~40MB（jammy 全组件、全架构索引）。
-   想回到 4.3.17 的瘦身口径：构建前设 KEEP_APT_LISTS=0。
-   另：iptables 已并入基础工具包（内核有了 netfilter，还得有命令本体，
-   docker 才建得起 NAT 规则）。
+4) 成本（数字来自包索引与 deb 包本体，内存一项是估算）
+   · 磁盘：network-manager 安装后 4.9MB（jammy 1.36.4）/ 12.7MB（bookworm 1.42.4），
+     另加 polkitd、udev(已有)、dbus(已有)，jammy 还有 isc-dhcp-client。
+   · 内存：多 NM + polkitd 两个常驻进程，按同类设备经验 15~25MB（本机未实测）。
+     要省就留默认的 networkd。
+   · 开机：NetworkManager.service 的 [Install] 带 Also=NetworkManager-wait-online.service，
+     enable 会把它一起拉起。已 mask（Armbian 也是这么做的），否则没插无线卡时
+     会重演 4.3.14 的"开机 2 分 12 秒"。
 
-本版不动的：内核版本(6.12.117)、设备树、分区表、cmdline、开机流程、
-              温度传感器（结论不变：不做）。
+5) 收尾加固（都是"少一条就白换栈"的点，构建审计已卡死）
+   · NM 档无条件补装 wpasupplicant：jammy/bookworm 都只把它放在 Recommends，
+     --no-install-recommends 必然漏掉；缺了它 NM 报 "Wi-Fi is disabled"，
+     CWNAS 的 WiFi 页照样点不动。注意 wpasupplicant 是用户态工具，
+     要出现 wlan0 仍必须勾「USB 无线网卡」编内核驱动。
+   · NetworkManager 是 Type=dbus，审计新增查 dbus-daemon 是否存在 ——
+     缺总线 NM 直接 failed，而这是一台没键盘的盒子。
+   · system-connections 目录按 NM 口径收到 700，消掉它启动时那句权限告警。
+   · /etc/resolv.conf 的兜底注释与构建日志按栈分开写：NM 档说明"由 NM 按 DHCP 重写"，
+     networkd 档才写"由 dns-sync 覆盖"。原先两种栈都印 dns-sync 的话，
+     现场 cat 一眼就被误导。
 
 ------------------------------------------------------------------
 三、已知问题与前提
@@ -128,7 +140,12 @@ kygs-RK3188_V 4.3.18
    因此 4.3.17 不做；要看热请用外置温度计贴散热片，或满载 10 分钟观察
    是否掉频/重启。真要做，得先有可信标定数据，再单独一版验。
 
-3. 1080p60 未在原厂固件上验证过
+3. 两种网络栈只能二选一，镜像里不会同时存在
+   本版没做"有线 networkd + 无线 NM"的混合模式。原因：两套管理器都要写
+   /etc/resolv.conf、都要抢默认路由，混着用最容易出的就是"网通、域名不通"
+   这类最难查的组合。要 CWNAS 的 WiFi 页能用，就整机交给 NM（选 networkmanager）。
+
+4. 1080p60 未在原厂固件上验证过
    原厂 TTL 日志打的是 720p60（dclk 74.25MHz）。1080p60 是主线这边
    按屏参选的更清晰档位，实机可正常显示，但没有原厂对照。
 
@@ -143,6 +160,33 @@ kygs-RK3188_V 4.3.18
 ------------------------------------------------------------------
 五、变更记录
 ------------------------------------------------------------------
+4.3.19 网卡管理方式可选：默认仍是 networkd，选 NetworkManager 则按 Armbian 的做法。
+
+       · 触发：CWNAS 的 WiFi 页面"能看见无线、不让改设置"。
+         日志坐实：POST /api/v1/wifi/enable 返回 500，
+         error="failed to list NM devices: The name org.freedesktop.NetworkManager
+         was not provided by any .service files" —— 系统里压根没有 NM。
+         同一份日志里 network.wifi.status 19 次全成功：读状态走 /sys，
+         改设置必须走 D-Bus 找 NM。两边的设计冲突，不是谁的 bug。
+
+       · 一、新增构建选项 network_stack（详见"二、1)"）
+         networkd（默认）保持 4.3.18 一字不改；networkmanager 走 Armbian 的路子。
+
+       · 二、修四处既有缺陷（详见"二、2)"）
+         warn() 未定义 / 内层 $SUDO 未定义 / 外层 WITH_WIFI 无默认值 /
+         审计把 dns-sync 当所有方案必需品。
+
+       · 三、NM 版要删三个 drop-in（详见"二、3)"，依据是 jammy 的 deb 包内容）
+         尤其 10-globally-managed-devices.conf：它让 NM 只管无线，不删则 eth0
+         永远 unmanaged —— 这正是 Ubuntu"有线交给 netplan"的实现方式。
+
+       · 四、文档与刷机说明补 WiFi 用法（README 第 2 节、手册 8.7/8.9、构建说明.txt）
+         两种栈各自怎么连、怎么查、CWNAS 页面在哪种下可用，都写清楚了。
+
+       · 五、收尾加固四项（详见"二、5)"）
+         NM 档无条件装 wpasupplicant（否则 NM 认不出无线）；审计查 dbus；
+         system-connections 目录 700；resolv.conf 的注释/日志按栈分开写。
+
 4.3.18 Docker 网络补底座 + 只留中英文 + 砍 208 个多余模块。
 
        · 触发：CWNAS 里 Docker 起不来，界面只报"启动超时"。
@@ -175,7 +219,10 @@ kygs-RK3188_V 4.3.18
            iptables v1.8.7 (nf_tables): CHAIN_ADD failed (No such file or directory): chain PREROUTING
          nf_tables 的 nat 链类型由 nft_chain_nat.ko 注册，缺模块时内核只能回 ENOENT，
          报错文字看着像"链不存在"，极易误判成表没建。
-         补：CONFIG_NFT_NAT / NFT_MASQ / NFT_CT / NFT_REJECT（均 =m），断言同步加。
+         补：CONFIG_NFT_NAT（daemon 起不来就卡在这）/ NFT_MASQ（建 docker0 那步必用）/
+             NFT_CT（-p 端口映射要用）/ NFT_REJECT（docker 不用，但 ufw 与自写
+             防火墙规则要靠它回 ICMP 拒绝；缺了只有 REJECT 报错，DROP 不受影响）。
+             四个均 =m，断言同步加。
          syscheck 第 18 节新增 `iptables -t nat -S` 检查（只看 -L 是盲区）。
 
        · 四、无线固件改成按文件直取（构建期提速，不改功能）

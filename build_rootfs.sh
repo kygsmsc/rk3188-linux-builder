@@ -69,6 +69,10 @@ INSTALL_SSH="${INSTALL_SSH:-yes}"
 KEEP_APT_LISTS="${KEEP_APT_LISTS:-1}"
 DRY_RUN="${DRY_RUN:-0}"
 
+# 外层也要有默认值：main() 里判断过 $WITH_WIFI，set -u 下变量不存在会直接炸。
+# CI 每次都显式传，本地跑不带这个变量时就会踩到。
+WITH_WIFI="${WITH_WIFI:-no}"
+
 CACHE_DIR="${CACHE_DIR:-$(pwd)/cache}"
 SUDO="${SUDO:-sudo}"
 
@@ -98,10 +102,23 @@ export LC_ALL=C
 # 进 chroot 的"身份"变量全部显式导出，别让 --inner 拿到默认值
 export DISTRO DEBIAN_SUITE DEBIAN_MIRROR MIRROR MIRROR_FALLBACK
 export ROOT_PASSWORD TARGET_HOSTNAME TIMEZONE INSTALL_MESA INSTALL_SSH CPU_MAX_MHZ
-export KEEP_APT_LISTS
+export KEEP_APT_LISTS NET_STACK WITH_WIFI
 
 log()  { echo "==> $*"; }
 die()  { echo "❌ $*" >&2; exit 1; }
+# 4.3.19 修：fetch_wifi_firmware 里两处调用了 warn，但这个函数从来没定义过。
+# 命中那段就是 "warn: command not found"，在 set -e 下等于构建直接失败，
+# 而它本意只是"少个固件，继续走"。补齐定义。
+warn() { echo "⚠️  $*" >&2; }
+# 4.3.19：网络由谁管 —— 值域校验放在这里，是因为上面 die()/warn() 才刚定义好，
+# 早于它调用会出现 "die: command not found"（仍然失败，但报错看不出原因）。
+# 默认 networkd = 4.3.18 原样（省内存）；networkmanager = 按 Armbian 带界面镜像的做法，
+# NM 同时管有线与无线，上层只调 NM 的应用（如 CWNAS 的 WiFi 页面）才改得动配置。
+NET_STACK="${NET_STACK:-networkd}"
+case "$NET_STACK" in
+  networkd|networkmanager) ;;
+  *) die "NET_STACK 只能是 networkd 或 networkmanager（收到 '${NET_STACK}'）" ;;
+esac
 
 # ---------------------------------------------------------------- 下载与校验
 # Ubuntu：按 SHA256SUMS 里真实存在的文件名选包，不靠"版本号猜文件名"
@@ -409,11 +426,11 @@ audit_rootfs() {
     FAIL=1
   }
   # 关键文件必须在
+  # 注意：dns-sync 那三个文件是 networkd 方案的东西，4.3.19 起按 NET_STACK 单独查，
+  # 不能再写进这张"所有方案都必须有"的表里，否则 NM 版会永远审计失败。
   for f in etc/fstab etc/hostname etc/systemd/system/rk3188-modorder.service \
            usr/local/sbin/zram-swap.sh usr/local/sbin/irq-affinity.sh \
            usr/local/sbin/cpu-governor.sh etc/sysctl.d/99-lowmem.conf \
-           usr/local/sbin/dns-sync.sh etc/systemd/system/rk3188-dns-sync.service \
-           etc/systemd/system/rk3188-dns-sync.timer \
            usr/local/sbin/grow-rootfs.sh etc/systemd/system/rk3188-growfs.service \
            etc/udev/rules.d/99-watchdog.rules \
            etc/systemd/system.conf.d/50-watchdog.conf \
@@ -503,7 +520,7 @@ audit_rootfs() {
     "$MNT/etc/systemd/system/rk3188-growfs.service" 2>/dev/null \
     || { echo "❌ growfs 服务缺「只做一次」的条件（应看 /var/lib/rk3188/rootfs-grown）"; FAIL=1; }
   if [ -L "$MNT/etc/resolv.conf" ]; then
-    echo "❌ /etc/resolv.conf 是符号链接（应是由 dns-sync 维护的普通文件）"
+    echo "❌ /etc/resolv.conf 是符号链接（应是由 dns-sync 或 NetworkManager 维护的普通文件）"
     FAIL=1
   fi
   grep -q '^nameserver' "$MNT/etc/resolv.conf" 2>/dev/null || { echo "❌ /etc/resolv.conf 里没有 nameserver"; FAIL=1; }
@@ -539,6 +556,104 @@ audit_rootfs() {
   # 否则 dockerd 建 NAT 规则时找不到 iptables，照样 exit 1。
   if [ ! -x "$MNT/usr/sbin/iptables" ] && [ ! -x "$MNT/sbin/iptables" ] && [ ! -x "$MNT/usr/bin/iptables" ]; then
     echo "❌ 镜像里没有 iptables（内核有 netfilter 也没用，docker 会 exit 1）"; FAIL=1
+  fi
+
+  # ---------------------------------------------------------------------------
+  # 网络方案（4.3.19 新增）：按 NET_STACK 分别卡死"该有的有、该没的没有"
+  #
+  # 为什么两条路都要反向查："该有的没有"只会让功能缺失；"该没的还在"更阴 ——
+  # 比如 NM 模式下留着 dns-sync.timer，它每 30 秒把 NM 刚写好的 resolv.conf
+  # 换成公共 DNS，表现为"刚开始能上网，半分钟后内网域名全解析不了"。
+  # ---------------------------------------------------------------------------
+  if [ "${NET_STACK:-networkd}" = "networkmanager" ]; then
+    if [ ! -x "$MNT/usr/sbin/NetworkManager" ] && [ ! -x "$MNT/usr/bin/NetworkManager" ]; then
+      echo "❌ 选了 NetworkManager，镜像里却没有 NetworkManager 本体"; FAIL=1
+    fi
+    [ -x "$MNT/usr/bin/nmcli" ] || { echo "❌ 缺 nmcli（WiFi 页面和 wifi-connect.sh 都靠它）"; FAIL=1; }
+
+    NMC="$MNT/etc/NetworkManager/NetworkManager.conf"
+    if [ -f "$NMC" ]; then
+      grep -q '^\[main\]' "$NMC" || { echo "❌ NetworkManager.conf 缺 [main] 段"; FAIL=1; }
+      grep -q '^dns=default' "$NMC" \
+        || { echo "❌ NetworkManager.conf 的 dns 不是 default（写成 systemd-resolved 就没人写 resolv.conf）"; FAIL=1; }
+      grep -q '^plugins=keyfile' "$NMC" \
+        || { echo "❌ NetworkManager.conf 的 plugins 不是 keyfile"; FAIL=1; }
+    else
+      echo "❌ 缺 /etc/NetworkManager/NetworkManager.conf"; FAIL=1
+    fi
+
+    # keyfile 权限必须是 600：NM 拒绝加载 group/other 可读的连接，日志里只有一句
+    # "insufficient file permissions"，现场表现是"有线明明配了却不生效"。
+    KF="$MNT/etc/NetworkManager/system-connections/eth0-dhcp.nmconnection"
+    if [ -f "$KF" ]; then
+      grep -q '^interface-name=eth0' "$KF" || { echo "❌ eth0 keyfile 没绑 eth0"; FAIL=1; }
+      grep -q '^method=auto'       "$KF" || { echo "❌ eth0 keyfile 不是 DHCP（method=auto）"; FAIL=1; }
+      grep -q '^autoconnect=true'  "$KF" || { echo "❌ eth0 keyfile 没开 autoconnect（开机不会自己连）"; FAIL=1; }
+      KF_MODE=$(stat -c '%a' "$KF" 2>/dev/null || echo '?')
+      [ "$KF_MODE" = "600" ] || { echo "❌ eth0 keyfile 权限是 $KF_MODE，必须 600（NM 会跳过它）"; FAIL=1; }
+    else
+      echo "❌ 缺 /etc/NetworkManager/system-connections/eth0-dhcp.nmconnection"; FAIL=1
+    fi
+
+    # Ubuntu 自带的这两条 drop-in 必须消失：一条让 NM 不管有线，一条把 DNS 指给 resolved
+    if [ -e "$MNT/usr/lib/NetworkManager/conf.d/10-globally-managed-devices.conf" ]; then
+      echo "❌ 还留着 10-globally-managed-devices.conf（会让 eth0 永远 unmanaged）"; FAIL=1
+    fi
+    if [ -e "$MNT/usr/lib/NetworkManager/conf.d/10-dns-resolved.conf" ]; then
+      echo "❌ 还留着 10-dns-resolved.conf（dns 会被改回 systemd-resolved）"; FAIL=1
+    fi
+
+    # NM 只执行 root 所有、group/other 不可写的 dispatcher 脚本，否则静默跳过
+    DB="$MNT/etc/NetworkManager/dispatcher.d/90-rk3188-dns-fallback"
+    [ -x "$DB" ] || { echo "❌ 缺可执行的 dns-fallback dispatcher（DHCP 不给 DNS 时域名无法解析）"; FAIL=1; }
+    if [ -e "$DB" ]; then
+      DB_MODE=$(stat -c '%a' "$DB" 2>/dev/null || echo '?')
+      if [ "$DB_MODE" != "755" ] && [ "$DB_MODE" != "700" ]; then
+        echo "  ⚠️ dns-fallback 权限是 $DB_MODE：NM 只认 group/other 不可写的脚本（755 或 700）"
+      fi
+    fi
+
+    # NM 的 service 是 Type=dbus，起来必须能在系统总线上注册 org.freedesktop.NetworkManager。
+    # 系统总线靠 dbus（PKGS_CORE 里已有）→ 缺了 dbus，NM 直接 failed，整机没网且没键盘救。
+    [ -x "$MNT/usr/bin/dbus-daemon" ] \
+      || { echo "❌ 缺 dbus-daemon：NetworkManager 是 Type=dbus，缺总线它起不来"; FAIL=1; }
+    [ -L "$MNT/etc/systemd/system/sockets.target.wants/dbus.socket" ] \
+      || { echo "⚠️ dbus.socket 没 enable（多数镜像靠 socket 激活，NM 可能起得慢或失败）"; }
+
+    SC="$MNT/etc/NetworkManager/system-connections"
+    if [ -d "$SC" ]; then
+      SC_MODE=$(stat -c '%a' "$SC" 2>/dev/null || echo '?')
+      [ "$SC_MODE" = "700" ] \
+        || echo "  ⚠️ system-connections 目录权限是 $SC_MODE（NM 口径是 700，不致命）"
+    fi
+
+    # NM 必须 enable；NetworkManager.service 的 [Install] 里有 Also=wait-online，
+    # 所以 enable 会顺手把 wait-online 拉起来 —— 必须 mask 掉，否则开机等它超时。
+    [ -L "$MNT/etc/systemd/system/multi-user.target.wants/NetworkManager.service" ] \
+      || { echo "❌ NetworkManager 没被 enable（开机不会起）"; FAIL=1; }
+    [ -L "$MNT/etc/systemd/system/NetworkManager-wait-online.service" ] \
+      || { echo "⚠️ NetworkManager-wait-online 没 mask（USB 无线没插卡时会拖慢开机）"; }
+
+    # 反向：networkd 的配置 / dns-sync 一律不许留
+    [ -e "$MNT/etc/systemd/network/20-wired.network" ] \
+      && { echo "❌ NM 模式下还留着 20-wired.network（networkd 一旦被拉起就抢 eth0）"; FAIL=1; }
+    [ -e "$MNT/etc/systemd/network/25-wlan.network" ] \
+      && { echo "❌ NM 模式下还留着 25-wlan.network"; FAIL=1; }
+    [ -e "$MNT/etc/systemd/system/rk3188-dns-sync.timer" ] \
+      && { echo "❌ NM 模式下还装着 dns-sync.timer（每 30 秒把 NM 写好的 DNS 覆盖掉）"; FAIL=1; }
+    # 25-wlan.network 在 2b 段按栈生成，这里再挡一次"NM 模式却生成了它"的退化
+  else
+    for f in usr/local/sbin/dns-sync.sh \
+             etc/systemd/system/rk3188-dns-sync.service \
+             etc/systemd/system/rk3188-dns-sync.timer \
+             etc/systemd/network/20-wired.network; do
+      [ -e "$MNT/$f" ] || { echo "❌ 缺 /$f（networkd 方案必需）"; FAIL=1; }
+    done
+    [ -L "$MNT/etc/systemd/system/timers.target.wants/rk3188-dns-sync.timer" ] \
+      || { echo "❌ rk3188-dns-sync.timer 没被 enable（DHCP 下发的 DNS 落不了地）"; FAIL=1; }
+    if [ -x "$MNT/usr/sbin/NetworkManager" ] || [ -x "$MNT/usr/bin/NetworkManager" ]; then
+      echo "  ⚠️ networkd 方案里却有 NetworkManager：两个网管会抢同一张网卡"
+    fi
   fi
   # 源索引：默认随镜像走，刷完机可直接 apt install。开关关掉时不查。
   if [ "${KEEP_APT_LISTS:-1}" = "1" ]; then
@@ -577,7 +692,7 @@ audit_rootfs() {
     || { echo "❌ rtc 脚本里没有按 hym8563 名字匹配"; FAIL=1; }
   # 版本文件：内容必须与 workflow 传进来的 SYSTEM_VERSION 一致
   if [ -f "$MNT/etc/rk3188-release" ]; then
-    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.18}\"" "$MNT/etc/rk3188-release" \
+    grep -qx "VERSION_FULL=\"${SYSTEM_VERSION:-kygs-RK3188_V 4.3.19}\"" "$MNT/etc/rk3188-release" \
       || { echo "❌ /etc/rk3188-release 里的版本号与构建传入的不一致"; FAIL=1; }
   else
     echo "❌ 缺 /etc/rk3188-release"; FAIL=1
@@ -685,6 +800,12 @@ CPU_MAX_MHZ="${CPU_MAX_MHZ:-}"      # 空 = full；非空则把 governor 的封�
 ZRAM_SIZE="${ZRAM_SIZE:-768M}"
 GOVERNOR="${GOVERNOR:-performance}"
 WITH_WIFI="${WITH_WIFI:-no}"      # yes = 编无线驱动 + 装固件与 wpa_supplicant
+# 4.3.19：网络栈选择（networkd 默认 / networkmanager 按 Armbian 做法）
+NET_STACK="${NET_STACK:-networkd}"
+case "$NET_STACK" in
+  networkd|networkmanager) ;;
+  *) echo "❌ NET_STACK 只能是 networkd 或 networkmanager（收到 '${NET_STACK}'）" >&2; exit 1 ;;
+esac
 
 export DEBIAN_FRONTEND=noninteractive
 export LC_ALL=C
@@ -971,7 +1092,9 @@ if [ "$WITH_WIFI" = "yes" ]; then
           echo "     内存：$(free -m 2>/dev/null | awk '/Mem:/{print "总"$2"MB 可用"$7"MB"}')；/dev/shm：$(df -Pk /dev/shm 2>/dev/null | awk 'NR==2{print int($4/1024)"MB"}')"
           echo "     后果：驱动能加载，插卡却卡在 'Direct firmware load failed'，永远不出 wlan0。"
           printf '%s\n' "$FW_FAIL" > /tmp/.rk3188-fw-reason
-          $SUDO touch /tmp/.rk3188-wifi-firmware-missing
+          # 内层没有 $SUDO 这个变量（脚本是 set -u，引用即 unbound variable 退出），
+          # 而 chroot 里本来就是 root。4.3.19 修。
+          touch /tmp/.rk3188-wifi-firmware-missing
       fi
   fi
 
@@ -986,6 +1109,7 @@ if [ "$WITH_WIFI" = "yes" ]; then
 ACTION=="add", SUBSYSTEM=="net", KERNEL=="wl*", NAME="wlan0"
 EOF
 
+if [ "$NET_STACK" = "networkd" ]; then
   # DHCP：链路由 wpa_supplicant 拉起，地址由 networkd 要（与有线同一套机制）
   mkdir -p "$R/etc/systemd/network" "$R/etc/wpa_supplicant"
   cat > "$R/etc/systemd/network/25-wlan.network" <<'EOF'
@@ -1128,6 +1252,87 @@ EOF
 
   chmod 0755 "$SH/wifi-connect.sh"
   echo "  → wifi-connect.sh 已就位（连网：wifi-connect.sh <SSID> <密码>）"
+else
+  # ---- NetworkManager 分支（4.3.19）----
+  # NM 接管无线时不需要 25-wlan.network（那是 networkd 的配置），也不需要
+  # wpa_supplicant@ 实例：NM 自己会拉起一套 wpa_supplicant。这里如果还去 enable
+  # wpa_supplicant@wlan0，就是两套进程抢同一张卡 —— 现场表现是"能扫到、连不上、
+  # 或者连上几十秒又掉"，而且两边日志各说各话，很难查。
+  #
+  # 连网脚本换成 nmcli 版：连上的配置由 NM 落盘，和 CWNAS 的 WiFi 页面是同一份，
+  # 命令行连完之后，那个页面里也能看到、也能改。
+  cat > "$SH/wifi-connect.sh" <<'EOF'
+#!/bin/sh
+# 由 build_rootfs.sh 生成（4.3.19 NetworkManager 版）：连一个 WPA2-PSK 无线网络
+# 用法：wifi-connect.sh <SSID> <密码> [网卡名]
+# 与 CWNAS 的 WiFi 页面写的是同一份 NM 配置：这里连上，页面里能看到也能改。
+set -u
+
+SSID="${1:-}"
+PSK="${2:-}"
+WANT="${3:-}"
+
+if [ -z "$SSID" ] || [ -z "$PSK" ]; then
+    echo "用法: wifi-connect.sh <SSID> <密码> [网卡名]"
+    echo "  例: wifi-connect.sh \"MyWiFi\" 'passw0rd'"
+    exit 2
+fi
+
+command -v nmcli >/dev/null 2>&1 || { echo "没有 nmcli —— 这不是 NetworkManager 版的系统"; exit 1; }
+
+# ---- 选网卡 ----
+IFACE=""
+if [ -n "$WANT" ]; then
+    [ -e "/sys/class/net/$WANT" ] && IFACE="$WANT"
+elif [ -e /sys/class/net/wlan0 ]; then
+    IFACE=wlan0
+else
+    for d in /sys/class/net/wl*; do
+        [ -e "$d" ] || continue
+        IFACE="${d##*/}"; break
+    done
+fi
+if [ -z "$IFACE" ]; then
+    echo "没找到无线网卡。"
+    echo "  nmcli device status        看 NM 认不认得这张卡"
+    echo "  dmesg | grep -i -E 'firmware|rtw|rtl8|mt76' | tail -15"
+    echo "  现有接口: $(ls /sys/class/net | tr '\n' ' ')"
+    exit 1
+fi
+echo "网卡: $IFACE"
+
+rfkill unblock wifi 2>/dev/null || true
+nmcli radio wifi on >/dev/null 2>&1 || true
+# 新插的卡有时被 NM 标成 unmanaged（比如刚被 udev 改过名），先强制接管
+nmcli device set "$IFACE" managed yes >/dev/null 2>&1 || true
+
+# 同名旧配置先删，否则 nmcli 报 "connection already exists"
+if nmcli -t -f NAME connection show 2>/dev/null | grep -qx "$SSID"; then
+    nmcli connection delete "$SSID" >/dev/null 2>&1 || true
+fi
+
+nmcli --wait 60 device wifi connect "$SSID" password "$PSK" ifname "$IFACE" || {
+    echo "连接失败。常见原因：密码错、热点是 WPA3-only、超出法规域、信号太弱。"
+    echo "  扫一下: nmcli device wifi list"
+    echo "  看原因: journalctl -u NetworkManager -n 30 --no-pager"
+    exit 1
+}
+
+i=0
+while [ "$i" -lt 20 ]; do
+    nmcli -t -f IP4.ADDRESS device show "$IFACE" 2>/dev/null | grep -q ':' && break
+    i=$((i+1)); sleep 1
+done
+
+echo
+nmcli -f GENERAL.STATE,IP4.ADDRESS,GENERAL.CONNECTION device show "$IFACE" 2>/dev/null | sed 's/^/  /'
+echo
+echo "配置已由 NetworkManager 保存（/etc/NetworkManager/system-connections/），重启自动连。"
+echo "CWNAS 的 WiFi 页面改的就是同一份配置，两边不会打架。"
+EOF
+  chmod 0755 "$SH/wifi-connect.sh"
+  echo "  → wifi-connect.sh 已就位（nmcli 版：wifi-connect.sh <SSID> <密码>）"
+fi
 else
   echo "  → 未勾选，跳过（只有有线网络）"
 fi
@@ -1310,7 +1515,191 @@ ln -sf /usr/share/zoneinfo/"$TIMEZONE" "$E/localtime" 2>/dev/null || true
 # 和一部分第三方脚本读的是它（只写 localtime 软链，`cat /etc/timezone` 会是空的）。
 echo "$TIMEZONE" > "$E/timezone"
 
-echo "===== 5. 网络（systemd-networkd + DHCP）====="
+echo "===== 5. 网络（NET_STACK=${NET_STACK}）====="
+mkdir -p "$R/etc/systemd/network"
+# Debian 的 LXC 基础包里常带 ifupdown（networking.service）。两套网管同时上会各自
+# 配一遍 eth0，DHCP 抢地址还会互相打断。有就关掉，没有就算了。两种栈共用这一段。
+if [ -e "$R/lib/systemd/system/networking.service" ] || \
+   [ -e "$R/usr/lib/systemd/system/networking.service" ]; then
+  echo "  → 关掉 ifupdown 的 networking.service"
+  run systemctl disable networking.service >/dev/null 2>&1 || true
+  run systemctl mask    networking.service >/dev/null 2>&1 || true
+fi
+# 不用 systemd-resolved（理由见第 2 段）。它要是本来就装着并 enable 了，
+# /etc/resolv.conf 可能被指到它的 stub，而它一旦不起 DNS 就全断 —— 直接 mask 掉。
+for _u in systemd-resolved.service; do
+  if [ -e "$R/lib/systemd/system/$_u" ] || [ -e "$R/usr/lib/systemd/system/$_u" ]; then
+    run systemctl mask "$_u" >/dev/null 2>&1 || true
+    echo "  → mask $_u（DNS 不交给 resolved）"
+  fi
+done
+rm -rf "$R/etc/systemd/resolved.conf.d" 2>/dev/null || true
+
+# =============================================================================
+# 4.3.19 分叉：网络到底由谁管
+#   networkd       —— 4.3.18 原样：一个进程同时管有线与无线（走 .network 文件）。
+#                     内存最省，但只会调 NetworkManager 的上层应用（CWNAS 的 WiFi
+#                     设置页）拿不到 NM 的 D-Bus 名字，一点按钮就 500。
+#   networkmanager —— 按 Armbian 带界面镜像的做法：NM 同时管有线和无线。
+#                     CWNAS 的 WiFi 页面立刻可用，代价是多一个常驻进程。
+# 两条路只在这里分，后面的 eth0 自愈、RTC、看门狗等段落完全共用。
+# =============================================================================
+if [ "$NET_STACK" = "networkmanager" ]; then
+# ---------------------------------------------------------------- NetworkManager
+echo "  → 网络管理：NetworkManager（有线 + 无线都归它管）"
+# 为什么换成它：上层应用（CWNAS）只认 D-Bus 上的 org.freedesktop.NetworkManager，
+# NM 不在就报 "The name org.freedesktop.NetworkManager was not provided by any
+# .service files"，http 500。想让它能用，就只能让 NM 来管这两张网卡。
+# 装包：--no-install-recommends。理由有实测依据 ——
+#   jammy 的 network-manager 把 wpasupplicant、dnsmasq-base、modemmanager、ppp
+#   全放在 Recommends 里，带上就是一整包 "桌面发行版"；而 wpasupplicant 这个真正
+#   需要的，由第 2b 段按 WITH_WIFI 单独装。
+#   Depends 里跑不掉的是 polkitd / dbus / udev（jammy 还要 isc-dhcp-client）。
+for p in network-manager; do
+  run apt-get install -y -qq --no-install-recommends "$p" \
+    || { echo "❌ network-manager 装不上：WiFi 设置页会继续 500"; exit 1; }
+done
+# NM 认不认得出无线设备，取决于 wpasupplicant 在不在（NM 靠它拿 scan/assoc 能力）。
+# jammy / bookworm 都只把 wpasupplicant 放在 Recommends 里，--no-install-recommends
+# 一定漏掉；而第 2b 段只在 WITH_WIFI=yes 时装它。因此 NM 档无条件补装一次 ——
+# 少了它 CWNAS 的 WiFi 页面依旧点不动（NM 报 "Wi-Fi is disabled"），白换一套栈。
+if [ "$WITH_WIFI" != "yes" ]; then
+  run apt-get install -y -qq --no-install-recommends wpasupplicant \
+    || echo "  ⚠️ wpasupplicant 没装上：NM 可能认不出无线设备（有线不受影响）"
+fi
+
+# 发行版自带的 drop-in 有三处会跟我们抢，全部删掉：
+#   ① /usr/lib/NetworkManager/conf.d/10-globally-managed-devices.conf（Ubuntu 才有）
+#        [keyfile] unmanaged-devices=*,except:type:wifi,except:type:gsm,except:type:cdma
+#      意思是"NM 只许管无线，有线别碰" —— 这正是 Ubuntu 桌面/服务器把 eth0 交给
+#      netplan + networkd 的前提。我们要 NM 管 eth0，这一行必须消失，否则
+#      eth0 永远是 unmanaged，插网线也没反应。
+#   ② /usr/lib/NetworkManager/conf.d/10-dns-resolved.conf（Ubuntu 才有）
+#        [main] dns=systemd-resolved
+#      本项目不装 systemd-resolved，照它配等于 DNS 没人写。
+#   ③ /etc/NetworkManager/conf.d/default-wifi-powersave-on.conf（两版都有）
+#        [connection] wifi.powersave = 3
+#      省电模式。USB 小卡上典型症状是"连着几十秒掉一次"，而且掉线时 NM 日志
+#      只有一行 disconnected，很容易误判成驱动问题。
+# 为什么不"再写一个 conf.d 文件去覆盖"：conf.d 是按文件名排序读的，
+# "default-..." 排在 "99-..." 之后，反而会把我们的设置盖回去。
+rm -f "$R/usr/lib/NetworkManager/conf.d/10-globally-managed-devices.conf" \
+      "$R/usr/lib/NetworkManager/conf.d/10-dns-resolved.conf" \
+      "$R/etc/NetworkManager/conf.d/default-wifi-powersave-on.conf" 2>/dev/null || true
+
+mkdir -p "$R/etc/NetworkManager/system-connections" "$R/etc/NetworkManager/dispatcher.d"
+# 目录也按 NM 自己的口径收紧：发行版装上时是 drwx------（700），这里 mkdir 默认 755，
+# NM 会在日志里念一句 "has incorrect permissions"，虽然还能用，但没必要留这条噪音。
+chmod 700 "$R/etc/NetworkManager/system-connections"
+cat > "$R/etc/NetworkManager/NetworkManager.conf" <<'EOF'
+# 由 build_rootfs.sh 生成（4.3.19，NET_STACK=networkmanager）。手改会被下次构建覆盖。
+[main]
+# 只留 keyfile：发行版默认是 plugins=ifupdown,keyfile，而 ifupdown 已被我们卸掉，
+# 留着它每次启动都打一条 "ifupdown: plugin not loaded"，纯噪音。
+plugins=keyfile
+# DNS 由 NM 自己写 /etc/resolv.conf。我们是普通文件，不是 systemd-resolved 的符号链接
+# （构建审计也按这个口径查）。绝不能写 systemd-resolved —— 那个包刻意不装。
+dns=default
+rc-manager=file
+
+[connectivity]
+# 不连 connectivity-check.ubuntu.com 探测"能不能上网"：本机常年内网，
+# 探测必然失败，每 300 秒白跑一次流量，GUI 还一直显示"受限连接"。
+enabled=false
+
+[device]
+# 不随机化扫描 MAC：这张卡的 MAC 由设备树和 udev 规则决定，随机化只会让
+# 路由器每次扫描都把它当新设备。
+wifi.scan-rand-mac-address=no
+
+[connection]
+# 关无线省电（3=开 2=关）。见上面 第③条。
+wifi.powersave = 2
+EOF
+
+# 有线写成固定 keyfile，不让 NM 首次启动去"猜" eth0 该怎么配：
+# 猜错（比如只生成一条 link-local）在无人值守的盒子上等于没网，而盒子没键盘，
+# 只能接串口救。DHCP + autoconnect 是这里唯一稳妥的选择。
+# 权限必须是 600：NM 拒绝加载 group/other 可读的 keyfile（会打 "insufficient
+# file permissions" 并跳过这个连接，症状就是"有线配了却不生效"）。
+cat > "$R/etc/NetworkManager/system-connections/eth0-dhcp.nmconnection" <<'EOF'
+[connection]
+id=eth0-dhcp
+uuid=e0d0c8a4-3188-4c0e-9d3f-1a2b3c4d5e6f
+type=ethernet
+interface-name=eth0
+autoconnect=true
+autoconnect-priority=100
+
+[ipv4]
+method=auto
+
+[ipv6]
+method=auto
+EOF
+chmod 600 "$R/etc/NetworkManager/system-connections/eth0-dhcp.nmconnection"
+
+# DHCP 没下发 DNS 时（纯内网、路由器不给 DNS 都很常见），NM 写出来的 resolv.conf
+# 里一个 nameserver 都没有 —— 网是通的，域名全解析不了。
+# 用 NM 自己的 dispatcher 补一手：链路 up 之后发现没有 nameserver 就落公共 DNS。
+# 注意：networkd 那套的 dns-sync.timer 在 NM 模式下必须不装 —— 它读的是
+# /run/systemd/netif/links（NM 不写那里），留着只会每 30 秒把 NM 写好的 DNS 覆盖掉。
+cat > "$R/etc/NetworkManager/dispatcher.d/90-rk3188-dns-fallback" <<'EOF'
+#!/bin/sh
+# 由 build_rootfs.sh 生成：DHCP 没给 DNS 时补公共 DNS
+# $1 = 接口名，$2 = 动作（up / dhcp4-change / vpn-up ...）
+case "${2:-}" in
+  up|dhcp4-change|dhcp6-change|vpn-up|connectivity-change) ;;
+  *) exit 0 ;;
+esac
+[ -f /etc/resolv.conf ] || exit 0
+grep -q '^[[:space:]]*nameserver' /etc/resolv.conf 2>/dev/null && exit 0
+logger -t rk3188-net "DHCP 没下发 DNS，补公共 DNS（接口 ${1:-?}）" 2>/dev/null || true
+{
+  echo "# rk3188: DHCP 没下发 DNS，用公共 DNS 兜底"
+  echo "nameserver 223.5.5.5"
+  echo "nameserver 119.29.29.29"
+  echo "options timeout:2 attempts:2"
+} >> /etc/resolv.conf
+exit 0
+EOF
+# NM 只执行 root 所有、且 group/other 不可写的 dispatcher 脚本，
+# 权限不对会静默跳过（日志里只有一句 "ignoring script"）。
+chmod 0755 "$R/etc/NetworkManager/dispatcher.d/90-rk3188-dns-fallback"
+chown root:root "$R/etc/NetworkManager/dispatcher.d/90-rk3188-dns-fallback" 2>/dev/null || true
+
+# 开机顺序与"等网络就绪"：
+# NetworkManager.service 的 [Install] 段带 Also=NetworkManager-wait-online.service，
+# 所以 systemctl enable 会把 wait-online 一起 enable。那个单元是"启动时死等网络就绪"，
+# 本板 WiFi 是 USB 卡，没插卡就恒不就绪 —— 与 4.3.14 那次"开机 2 分 12 秒"是同一个坑
+# （当时是 networkd 的 wait-online 死等 wlan0）。Armbian 的 net-network-manager
+# 扩展也是这么处理的：enable NM，同时把 wait-online 关掉。
+run systemctl enable NetworkManager.service
+run systemctl mask   NetworkManager-wait-online.service >/dev/null 2>&1 || true
+rm -f "$R/etc/systemd/system/network-online.target.wants/NetworkManager-wait-online.service" 2>/dev/null || true
+
+# networkd 彻底让位：不仅不 enable，还要 mask 掉三件套。
+# 只"不 enable"是不够的 —— systemd-networkd.socket 会被 socket 激活重新拉起，
+# 一插网线它就去配一遍，和 NM 抢同一张卡。
+for _u in systemd-networkd.service systemd-networkd.socket systemd-networkd-wait-online.service; do
+  run systemctl mask "$_u" >/dev/null 2>&1 || true
+done
+
+# enable 的兜底：chroot 里 systemctl 偶尔因为 dbus 没跑而 enable 失败，
+# 手工补 symlink，保证开机一定起得来（与本脚本其它服务的做法一致）。
+mkdir -p "$R/etc/systemd/system/multi-user.target.wants"
+ln -sfn /lib/systemd/system/NetworkManager.service \
+        "$R/etc/systemd/system/multi-user.target.wants/NetworkManager.service"
+ln -sfn /lib/systemd/system/NetworkManager-dispatcher.service \
+        "$R/etc/systemd/system/multi-user.target.wants/NetworkManager-dispatcher.service"
+
+echo "  → NetworkManager 已 enable，NetworkManager-wait-online / networkd 三件套已 mask"
+echo "  → eth0 用 keyfile（DHCP + autoconnect，priority 100）；无线交给 NM"
+echo "  → DNS 由 NM 写 resolv.conf，DHCP 不给 DNS 时由 dispatcher 兜底"
+
+else
+# ---------------------------------------------------------------- systemd-networkd（4.3.18 原样）
+echo "  → 网络管理：systemd-networkd（4.3.18 原样，有线+无线同一个进程）"
 mkdir -p "$R/etc/systemd/network"
 cat > "$R/etc/systemd/network/20-wired.network" <<'EOF'
 [Match]
@@ -1331,23 +1720,6 @@ RequiredForOnline=no
 UseDNS=yes
 EOF
 run systemctl enable systemd-networkd.service
-# Debian 的 LXC 基础包里常带 ifupdown（networking.service）。两套网管同时上会各自
-# 配一遍 eth0，DHCP 抢地址还会互相打断。有就关掉，没有就算了。
-if [ -e "$R/lib/systemd/system/networking.service" ] || \
-   [ -e "$R/usr/lib/systemd/system/networking.service" ]; then
-  echo "  → 关掉 ifupdown 的 networking.service（改用 networkd）"
-  run systemctl disable networking.service >/dev/null 2>&1 || true
-  run systemctl mask    networking.service >/dev/null 2>&1 || true
-fi
-# 不用 systemd-resolved（理由见第 2 段）。它要是本来就装着并 enable 了，
-# /etc/resolv.conf 可能被指到它的 stub，而它一旦不起 DNS 就全断 —— 直接 mask 掉。
-for _u in systemd-resolved.service; do
-  if [ -e "$R/lib/systemd/system/$_u" ] || [ -e "$R/usr/lib/systemd/system/$_u" ]; then
-    run systemctl mask "$_u" >/dev/null 2>&1 || true
-    echo "  → mask $_u（DNS 交给 dns-sync）"
-  fi
-done
-rm -rf "$R/etc/systemd/resolved.conf.d" 2>/dev/null || true
 
 # ---- DNS 落地：把 DHCP 下发的 DNS 写进 /etc/resolv.conf ----
 # 归档基线（-开关版）就是这么干的：自己跑 dhclient、成功就保留它写的 nameserver，
@@ -1421,6 +1793,8 @@ WantedBy=timers.target
 EOF
 
 run systemctl enable rk3188-dns-sync.timer
+echo "  → dns-sync 已就位（开机 5 秒后跑，之后每 30 秒一次；内容不变不写盘）"
+fi   # ← NET_STACK 分叉到此结束，下面两种栈共用
 
 # ---- eth0 开机自愈：极少数次开机网口没载波，复位一次链路 ----
 # 现象：偶发几次开机后 eth0 一直是 NO-CARRIER，DHCP 根本没机会跑，等多久都没地址。
@@ -1430,6 +1804,8 @@ run systemctl enable rk3188-dns-sync.timer
 cat > "$SH/eth0-recover.sh" <<'EOF'
 #!/bin/sh
 # eth0 开机自愈：不改变任何网络配置，只在"没载波"时把网口复位一次
+# NET_STACK=networkmanager 时这张卡归 NM 管，down/up 会让 NM 重新跑一遍 DHCP，
+# 效果正是我们要的（NM 自己也会在 carrier 变化后重试），所以两栈共用同一份脚本。
 IF=eth0
 log() { logger -t rk3188-net "$*" 2>/dev/null || true; }
 c=$(cat /sys/class/net/$IF/carrier 2>/dev/null || echo x)
@@ -1445,11 +1821,19 @@ exit 0
 EOF
 chmod +x "$SH/eth0-recover.sh"
 
-cat > "$S/eth0-recover.service" <<'EOF'
+# After/Wants 指向谁，取决于谁在管网卡：NM 模式下写 systemd-networkd 会变成
+# "依赖一个被 mask 的单元"，systemd 会在日志里报 Failed to add dependency，
+# 定时器也可能因此不触发。
+if [ "$NET_STACK" = "networkmanager" ]; then
+  NET_AFTER="NetworkManager.service"
+else
+  NET_AFTER="systemd-networkd.service"
+fi
+cat > "$S/eth0-recover.service" <<EOF
 [Unit]
 Description=eth0 无载波时复位一次链路
-After=systemd-networkd.service
-Wants=systemd-networkd.service
+After=$NET_AFTER
+Wants=$NET_AFTER
 
 [Service]
 Type=oneshot
@@ -1470,8 +1854,7 @@ Unit=eth0-recover.service
 WantedBy=timers.target
 EOF
 run systemctl enable eth0-recover.timer
-echo "  → dns-sync 已就位（开机 5 秒后跑，之后每 30 秒一次；内容不变不写盘）"
-echo "  → eth0 自愈已就位（开机 60 秒查一次载波，没载波才复位）"
+echo "  → eth0 自愈已就位（开机 60 秒查一次载波，没载波才复位；依赖 $NET_AFTER）"
 
 # ---- 硬件 RTC（AT8563S / hym8563 @ i2c1 0x51）：开机读、关机写 ----
 # 实机 dmesg 把这事说得很清楚：
@@ -2486,14 +2869,26 @@ echo "===== 20. 收尾 ====="
 # 127.0.0.53 或者云厂商内网 DNS —— 原样打进镜像，板子一换网络就解析不了。
 # 这里只写"第一口"的兜底值：保证没网、DHCP 没起来时也能解析。
 # 真值由 rk3188-dns-sync.timer 在开机 5 秒后用 DHCP 下发的 DNS 覆盖（见第 5 段）。
+# 4.3.19：写成哪种注释按栈区分，不然板上 cat 一眼看到"由 dns-sync 覆盖"，
+# 而 NM 档根本没装 dns-sync，会误导现场排查。
 rm -f "$R/etc/resolv.conf"
-cat > "$R/etc/resolv.conf" <<'EOF'
+if [ "$NET_STACK" = "networkmanager" ]; then
+  cat > "$R/etc/resolv.conf" <<'EOF'
+# 构建期兜底值；开机后由 NetworkManager（dns=default）按 DHCP 下发的 DNS 重写
+nameserver 223.5.5.5
+nameserver 119.29.29.29
+options timeout:2 attempts:2
+EOF
+  echo "  → resolv.conf 先写公共 DNS 兜底，开机后由 NetworkManager 按 DHCP 重写"
+else
+  cat > "$R/etc/resolv.conf" <<'EOF'
 # 兜底值；开机后由 rk3188-dns-sync 用 DHCP 下发的 DNS 覆盖
 nameserver 223.5.5.5
 nameserver 119.29.29.29
 options timeout:2 attempts:2
 EOF
-echo "  → resolv.conf 先写公共 DNS 兜底，开机后由 dns-sync 换成 DHCP 下发的"
+  echo "  → resolv.conf 先写公共 DNS 兜底，开机后由 dns-sync 换成 DHCP 下发的"
+fi
 run apt-get clean || true
 # 源索引（/var/lib/apt/lists）：4.3.18 起默认**随镜像走**。
 # 理由：这是台离线可用的 NAS 盒子，刷完机想装个东西（docker/htop/python3-xxx）
@@ -2541,6 +2936,7 @@ log "脚本 $(head -1 VERSION 2>/dev/null || echo '?')  sha256=$(sha256sum "$SEL
 log "开始构建 rootfs.img"
 log "distro=${DISTRO} ${DISTRO_VER:-$CODENAME} codename=$CODENAME arch=${UBUNTU_ARCH}"
 log "hostname=${TARGET_HOSTNAME} rootfs=${ROOTFS_SIZE} mesa=${INSTALL_MESA} cpu_max=${CPU_MAX_MHZ:-full} governor=${GOVERNOR}"
+log "网络栈=${NET_STACK}（networkd=省内存 / networkmanager=NM 管有线和无线）"
 
 fetch_base
 mk_fs_img
@@ -2564,7 +2960,7 @@ $SUDO chroot "$MNT" /usr/bin/env \
     MIRROR="$MIRROR" MIRROR_FALLBACK="$MIRROR_FALLBACK" \
     HOSTNAME_T="$TARGET_HOSTNAME" TIMEZONE="$TIMEZONE" ROOT_PASSWORD="$ROOT_PASSWORD" \
     INSTALL_MESA="$INSTALL_MESA" INSTALL_SSH="$INSTALL_SSH" CPU_MAX_MHZ="$CPU_MAX_MHZ" \
-    GOVERNOR="$GOVERNOR" WITH_WIFI="$WITH_WIFI" \
+    GOVERNOR="$GOVERNOR" WITH_WIFI="$WITH_WIFI" NET_STACK="$NET_STACK" \
     KEEP_APT_LISTS="$KEEP_APT_LISTS" \
     /bin/bash /tmp/build_rootfs.sh --inner
 
@@ -2586,7 +2982,7 @@ fi
 # ---- 版本信息：/etc/rk3188-release（机器可读）+ /etc/issue（登录横幅）----
 # 三处版本必须一致：workflow 的 SYSTEM_VERSION、仓库 VERSION 首行、这里的文件内容。
 # 构建第一步已经核对过前两处，这里把第三个写进去。
-SYSTEM_VERSION="kygs-RK3188_V 4.3.18"
+SYSTEM_VERSION="kygs-RK3188_V 4.3.19"
 SYS_NAME="${SYSTEM_VERSION%_V *}"         # kygs-RK3188_V 4.3.7  →  kygs-RK3188
 SYS_VER="${SYSTEM_VERSION##* }"           # kygs-RK3188_V 4.3.7  →  4.2.0
 case "${INSTALL_MESA}" in yes|YES|true|1) GPU_ONOFF=on ;; *) GPU_ONOFF=off ;; esac
@@ -2611,6 +3007,7 @@ CPU_AUTO_FREQ="${FREQ_ONOFF}"
 CPU_MAX="${CPU_MAX_MHZ:-full}"
 CPU_MODE="${GOVERNOR}"
 USB_WIFI="${WIFI_ONOFF}"
+NETWORK="${NET_STACK}"
 REL
 $SUDO chmod 644 "$MNT/etc/rk3188-release"
 # 验收脚本的“期望版本”：由构建时写入，syscheck 读它比对。
