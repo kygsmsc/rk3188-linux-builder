@@ -23,7 +23,7 @@ name: kygs-RK3188
 #      写 =y 会被 olddefconfig 降回 m；模块由 rootfs 里的 modorder 开机加载。
 #   4) boot.img 不带 ramdisk（ramdisk_size=0），cmdline 全部由 parameter.txt 给。
 #
-# 页面上能改的 17 项见 workflow_dispatch.inputs，每一项都在下面写了"改了会怎样"。
+# 页面上能改的 19 项见 workflow_dispatch.inputs，每一项都在下面写了"改了会怎样"。
 # =============================================================================
 
 on:
@@ -91,6 +91,11 @@ on:
         description: "USB 无线网卡：勾选=编译常见无线驱动并装固件与联网工具；不勾=只有有线"
         type: boolean
         default: false
+      network_stack:
+        description: "网卡管理方式：networkd=4.3.18 原样(省内存)；networkmanager=NM 管有线和无线(CWNAS WiFi 页可用)"
+        type: choice
+        default: "networkd"
+        options: ["networkd", "networkmanager"]
       cpu_auto_freq:
         description: "CPU 自动调频：勾选=按负载升降频；不勾=固定频率（更稳，推荐不勾）"
         type: boolean
@@ -124,8 +129,8 @@ env:
   # 系统版本：这三处必须一致 —— 本文件的 SYSTEM_VERSION、仓库里的 VERSION 首行、
   # 打进系统的 /etc/rk3188-release。改版本只改这两行 + VERSION，构建第一步会核对。
   # 文件名里不能带空格，所以另有 SYSTEM_SLUG（少一个空格，其它完全相同）。
-  SYSTEM_VERSION: "kygs-RK3188_V 4.3.18"
-  SYSTEM_SLUG: "kygs-RK3188_V4.3.18"
+  SYSTEM_VERSION: "kygs-RK3188_V 4.3.19"
+  SYSTEM_SLUG: "kygs-RK3188_V4.3.19"
 
 jobs:
   # ---------------------------------------------------------------- 构建矩阵
@@ -295,7 +300,7 @@ jobs:
       # 页面勾选为什么要单独固化：boolean 输入在表达式里是 true/false，在 shell 里是字符串，
       # 中间任何一环（旧版 workflow、Re-run 沿用旧参数、UI 没提交）都会让"勾了"变成"没勾"，
       # 而构建本身不会报错 —— 只会安静地出一个 891MHz 的包。所以这里一次定死，后面全用 $CPUFREQ。
-      - name: 固化五个开关（严格校验）
+      - name: 固化五个开关 + 网络方案（严格校验）
         run: |
           set -euo pipefail
           # 五个布尔输入统一在这里归一化成 on/off：后面所有判断只读这五个变量。
@@ -327,7 +332,32 @@ jobs:
             eval "val=\$$v"
             echo "$v=$val" >> "$GITHUB_ENV"
           done
+
+          # ---- 网卡管理方式（choice，不是布尔，所以不走 set_onoff）----
+          # 4.3.19：把"谁管网卡"做成显式选项，而不是悄悄改默认。
+          #   networkd       = 4.3.18 原样，一个进程管有线和无线，省内存；
+          #   networkmanager = 按 Armbian 带界面镜像的做法，NM 同时管两张卡，
+          #                    上层只认 NetworkManager 的应用（CWNAS 的 WiFi 页）才可用。
+          # 空值同样硬失败：Re-run 沿用旧参数，静默退回默认值就会出跟页面不符的包。
+          case "$(norm '${{ inputs.network_stack }}')" in
+            networkd)       NET_STACK=networkd ;;
+            networkmanager) NET_STACK=networkmanager ;;
+            "")
+              echo "❌ network_stack 没被传进来（空值）。"
+              echo "   常见原因：这次 run 是「Re-run jobs」，它沿用最初那次的参数。"
+              echo "   处理：回 Actions 页面重新点 Run workflow。"
+              exit 1 ;;
+            *)
+              echo "❌ network_stack=[${{ inputs.network_stack }}] 不是 networkd / networkmanager"
+              exit 1 ;;
+          esac
+          echo "NET_STACK=$NET_STACK" >> "$GITHUB_ENV"
           echo "===== 本次开关：CPU 调频=$CPUFREQ GPU=$GPU_ON 硬解=$VDEC_ON 无线=$WIFI_ON HDMI兼容=$HDMI_ON ====="
+          if [ "$NET_STACK" = "networkmanager" ]; then
+            echo "===== 网卡管理：NetworkManager（有线和无线都归它管，CWNAS 的 WiFi 页可改）====="
+          else
+            echo "===== 网卡管理：systemd-networkd（4.3.18 原样，省内存；CWNAS 的 WiFi 页不可改）====="
+          fi
           if [ "$CPUFREQ" = "on" ]; then
             echo "===== CPU 调频：开（保留 OPP 表，最高 ${{ inputs.cpu_max_speed }}，策略 ${{ inputs.cpu_mode }}）====="
           else
@@ -798,7 +828,7 @@ jobs:
           for sym in CONFIG_BRIDGE_NETFILTER CONFIG_NF_CONNTRACK CONFIG_NF_NAT \
                      CONFIG_IP_NF_IPTABLES CONFIG_IP_NF_FILTER CONFIG_IP_NF_NAT \
                      CONFIG_IP_NF_TARGET_MASQUERADE CONFIG_NF_TABLES CONFIG_NFT_COMPAT \
-                     CONFIG_NFT_NAT CONFIG_NFT_MASQ CONFIG_NFT_CT \
+                     CONFIG_NFT_NAT CONFIG_NFT_MASQ CONFIG_NFT_CT CONFIG_NFT_REJECT \
                      CONFIG_NETFILTER_XTABLES CONFIG_NETFILTER_XT_MARK \
                      CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_CONNTRACK \
                      CONFIG_CGROUP_FREEZER; do
@@ -1170,6 +1200,7 @@ jobs:
           GOVERNOR="${{ inputs.cpu_mode }}" \
           HANTRO_MOD="$([ "$VDEC_ON" = "on" ] && echo yes || echo no)" \
           WITH_WIFI="$([ "$WIFI_ON" = "on" ] && echo yes || echo no)" \
+          NET_STACK="$NET_STACK" \
             bash build_rootfs.sh
 
           ls -l out/rootfs.img
@@ -1210,6 +1241,33 @@ jobs:
             [ "$REGDB" = "yes" ] || { echo "❌ 缺 regulatory.db（wireless-regdb 没取到）：5G 信道会被判非法"; exit 1; }
             echo "   ✓ 无线固件在位（$FWDIRS + regulatory.db）"
           fi
+          # ---- 网络方案自检（4.3.19）----
+          # build_rootfs.sh 里的 audit_rootfs 已经在挂载状态下查过一遍，这里再从
+          # 成品镜像里查一遍：防的是"审计通过、但文件没进最终镜像"这种错位。
+          # 两个方向都查：该有的要在，该没的必须不在。
+          if [ "${NET_STACK:-}" = "networkmanager" ]; then
+            for f in /etc/NetworkManager/NetworkManager.conf \
+                     /etc/NetworkManager/system-connections/eth0-dhcp.nmconnection \
+                     /etc/NetworkManager/dispatcher.d/90-rk3188-dns-fallback; do
+              if ! sudo debugfs -R "stat $f" out/rootfs.img 2>/dev/null | grep -q "Inode:"; then
+                echo "❌ NET_STACK=networkmanager，但 rootfs.img 里缺 $f"
+                exit 1
+              fi
+              echo "   ✓ $f"
+            done
+            if sudo debugfs -R "stat /etc/systemd/network/20-wired.network" out/rootfs.img 2>/dev/null | grep -q "Inode:"; then
+              echo "❌ NET_STACK=networkmanager，镜像里却还有 networkd 的 20-wired.network（两个网管会抢 eth0）"
+              exit 1
+            fi
+            echo "   ✓ 无 networkd 残留（20-wired.network 不在）"
+          else
+            if ! sudo debugfs -R "stat /etc/systemd/network/20-wired.network" out/rootfs.img 2>/dev/null | grep -q "Inode:"; then
+              echo "❌ NET_STACK=networkd，但 rootfs.img 里缺 20-wired.network"
+              exit 1
+            fi
+            echo "   ✓ /etc/systemd/network/20-wired.network"
+          fi
+
           echo "✅ rootfs.img 就绪（label=rootfs，关键文件齐全）"
 
       - name: 归档说明与产物
@@ -1236,6 +1294,8 @@ jobs:
           rootfs   : ${{ inputs.rootfs_size }} ext4，label=rootfs
           root 密码 : ${{ inputs.root_password }}（串口 / SSH 直登）
           eth0 MAC : ${{ inputs.mac_address }}（写在 dtb 的 local-mac-address 里）
+          网络管理 : $NET_STACK（networkd = 一个 networkd 管有线和无线，省内存；
+                     networkmanager = NM 管有线和无线，CWNAS 的 WiFi 页面可以改设置）
           GPU 加速 : $GPU_ON（off = lima 驱动与 &gpu 节点一起关）
           视频硬解 : $VDEC_ON（off = 没有 /dev/video*）
           HDMI 补丁 : $HDMI_ON（off 只在排查显示问题时用）
@@ -1259,6 +1319,27 @@ jobs:
           串口     : 不用 keep_bootcon、不加 loglevel，启动日志全量可见（dmesg -w）
           抢占     : CONFIG_PREEMPT=y（驱动长循环不再冻住整机）
           音频     : 首次开机设 90% 音量并落盘，之后按落盘值恢复（本板只有 3.5mm 耳机口）
+          WiFi 使用 :
+            前提：构建时勾了「USB 无线网卡」，插上 USB 无线网卡后开机（ls /sys/class/net 应出现 wlan0）
+            ① 本次是 networkd 版（默认）：
+                 wifi-connect.sh "你的SSID" "你的密码"      # 连上并记住，重启自动重连
+                 iw dev wlan0 link                          # 看是否真连上
+                 ip -br addr show wlan0                     # 看拿到什么地址
+               配置落在 /etc/wpa_supplicant/wpa_supplicant-wlan0.conf（仅 root 可读）
+               注意：CWNAS 的 WiFi 设置页在这种模式下点不动 —— 它只会调 NetworkManager，
+                     系统里没有 NM 就报 500。换 SSID/密码请继续用 wifi-connect.sh。
+            ② 本次是 networkmanager 版：
+                 wifi-connect.sh "你的SSID" "你的密码"      # 内部走 nmcli，一样记住
+                 nmcli device status                        # 看 NM 认不认这张卡
+                 nmcli -f GENERAL.STATE,IP4.ADDRESS device show wlan0
+               也可以 nmtui 图形化配置，或直接在 CWNAS 的 WiFi 页面里改 —— 两边是同一份配置
+            查自己是哪一档： cat /etc/rk3188-release | grep NETWORK
+            注：networkmanager 版会无条件装 wpasupplicant（NM 靠它认无线设备），
+                但要真的出现 wlan0，仍然必须勾「USB 无线网卡」编进内核驱动。
+            两版共用排障：
+                 rfkill list                有 Soft blocked: yes 就 rfkill unblock wifi
+                 dmesg | grep -i firmware   出现 Direct firmware load failed = 固件没落地
+                 lsusb                      确认卡被认到（RTL8188/8192/8821、MT7601、AR9271 等）
           刷写     : boot.img 或 boot-720p.img 二选一 → boot 分区；rootfs.img → rootfs 分区；
                      parameter.txt → loader 参数区（三种方式见 移植技术手册.md 第 9 章）
           版本查看 : 板上执行 cat /etc/rk3188-release
